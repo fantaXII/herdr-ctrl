@@ -779,6 +779,24 @@ async function discardDraft() {
 // "-<new tab id>" (coder → coder-login); the orchestrator follows the tab id. Role details come along
 // on save (S.copies: from another member's file, S.roleTexts: template text). The new tab can work in
 // its own git worktree so two teams do not edit the same files.
+// flows owned by a tab: `tab:` pinned, or untabbed with every step on its members (templates.tab_flows)
+function tabFlowNames(d, tid) {
+  const mine = new Set(allMembers(d).filter((m) => m.tab === tid).map((m) => m.name)), out = [];
+  for (const [f, fl] of Object.entries(d.flows || {})) {
+    if (!fl || typeof fl !== "object") continue;
+    const steps = Array.isArray(fl.steps) ? fl.steps : [];
+    if (fl.tab ? fl.tab === tid : steps.length > 0 && steps.every((st) => st && mine.has(st.agent || st.shell))) out.push(f);
+  }
+  return out;
+}
+// flow name -> id of the ended tab it belongs to
+function endedFlowTabs(d) {
+  const out = {};
+  for (const id of Object.keys(d.tabs || {})) {
+    if (d.tabs[id] && d.tabs[id].closed === true) for (const f of tabFlowNames(d, id)) if (!(f in out)) out[f] = id;
+  }
+  return out;
+}
 function tabSource(tid) {
   const d = S.data, mine = new Set(allMembers(d).filter((m) => m.tab === tid).map((m) => m.name)), flows = {};
   for (const [f, fl] of Object.entries(d.flows || {})) {
@@ -1396,18 +1414,28 @@ function renderNav() {
       h("span", { class: "grow" }, (open ? "▾" : "▸") + " 종료된 탭 (" + archived.length + ")")));
     if (open) tabs.push(...archived.map(tabItem));
   }
-  const flows = Object.keys(d.flows || {}).map((fname) => {
+  const endedOf = endedFlowTabs(d);
+  const flowItem = (fname) => {
     const f = d.flows[fname];
     return h("button", { class: "nav-item", onclick: () => { S.flash = fname; go("flows"); } },
       h("span", { class: "dot flow" }), h("span", { class: "grow" }, fname),
       h("span", { class: "muted small" }, ((f && f.steps) || []).length + "단계"), markFor("flows." + fname));
-  });
+  };
+  const flows = Object.keys(d.flows || {}).filter((n) => !(n in endedOf)).map(flowItem);
+  const endedFlows = Object.keys(endedOf);
+  const flowsAll = flows.slice();
+  if (endedFlows.length) {
+    const open = S.showEndedFlows;
+    flowsAll.push(h("button", { class: "nav-item muted small", "aria-expanded": String(!!open), onclick: () => { S.showEndedFlows = !open; render(); } },
+      h("span", { class: "grow" }, (open ? "▾" : "▸") + " 종료된 탭의 flow (" + endedFlows.length + ")")));
+    if (open) flowsAll.push(...endedFlows.map(flowItem));
+  }
   return h("nav", { class: "nav", "aria-label": "설정 단계" },
     h("div", { class: "nav-group" }, head(1, "프로젝트", "project", markFor("session")),
       h("div", { class: "nav-item", style: "cursor:default" }, h("span", { class: "grow muted" }, "세션 " + (d.session || "-")))),
     h("div", { class: "nav-group" }, head(2, "탭 구성", "tab"), tabs,
       h("button", { class: "nav-item add", onclick: () => { addTab(); S.view = "tab"; render(); } }, "+ 탭 추가")),
-    h("div", { class: "nav-group" }, head(3, "flow", "flows"), flows,
+    h("div", { class: "nav-group" }, head(3, "flow", "flows"), flowsAll,
       h("button", { class: "nav-item add", onclick: () => go("flows") }, flows.length ? "+ flow 추가" : "+ 예제로 시작")),
     h("div", { class: "nav-group" }, head(4, "템플릿", "templates", h("span", { class: "muted small", style: "font-weight:400" }, "(" + (S.templates || []).length + ")"))),
     h("div", { class: "nav-legend" },
@@ -1859,16 +1887,23 @@ function renderFlows() {
     renderSamples());
   const names = Object.keys(d.flows);
   if (!names.length) sec.append(h("p", { class: "muted small", style: "margin:0" }, "flow가 없습니다. 위 예제를 누르거나 [+ 빈 flow]로 직접 만드세요."));
-  for (const fname of names) {
+  const endedOf = endedFlowTabs(d);
+  const endedBox = h("details", { class: "ended-flows", open: !!S.showEndedFlows, ontoggle: (e) => { S.showEndedFlows = e.target.open; } },
+    h("summary", { class: "muted" }, "종료된 탭의 flow (" + Object.keys(endedOf).length + ")"),
+    desc("종료된 탭의 flow입니다. 탭을 다시 열면(hctrl tab reopen) 원래 목록으로 돌아오고, 그 전에는 hctrl run으로 실행할 수 없습니다."));
+  const ordered = names.filter((n) => !(n in endedOf)).concat(names.filter((n) => n in endedOf));
+  for (const fname of ordered) {
     const f = d.flows[fname];
     if (!f || typeof f !== "object") continue;
     f.steps = Array.isArray(f.steps) ? f.steps : [];
+    const endedTab = endedOf[fname];
     const card = h("div", { class: "card flowcard", id: "flow-" + fname }, h("h3", {}, h("span", { class: "dot flow" }), h("span", { class: "muted" }, "flow 이름"),
       h("input", { value: fname, "aria-label": "flow 이름", style: "width:220px", onchange: (e) => {
         const nv = e.target.value.trim();
         if (!nv || (nv !== fname && d.flows[nv])) { e.target.value = fname; toast("비어 있거나 이미 있는 flow 이름입니다"); return; }
         d.flows = renameKey(d.flows, fname, nv); changed(); } }),
       h("span", { class: "muted small", style: "font-weight:400" }, "실행: ", code("hctrl run " + fname)),
+      endedTab ? h("span", { class: "tag" }, "종료된 탭: " + endedTab) : null,
       h("span", { class: "grow" }),
       h("button", { class: "danger", onclick: () => { if (confirm("flow '" + fname + "'을 삭제할까요?")) { delete d.flows[fname]; changed(); } } }, "flow 삭제")));
     card.append(renderPipe(fname, f, members));
@@ -1881,8 +1916,9 @@ function renderFlows() {
         const ag = (prev && prev.agent) || (members.find((m) => m.type === "agent") || {}).name || "";
         f.steps.push({ agent: ag, prompt: "{prev} 를 읽고 이어서 작업하세요. 요약은 {out}" }); changed(); } }, "+ 단계"),
       h("span", { class: "muted" }, "{out} = 이번 단계 결과 파일, {prev} = 직전 단계 결과 파일")));
-    sec.append(card);
+    if (endedTab) endedBox.append(card); else sec.append(card);
   }
+  if (Object.keys(endedOf).length) sec.append(endedBox);
   if (S.flash) {  // bring a just-added flow into view
     const name = S.flash; S.flash = null;
     setTimeout(() => { const el = document.getElementById("flow-" + name); if (el && el.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" }); });

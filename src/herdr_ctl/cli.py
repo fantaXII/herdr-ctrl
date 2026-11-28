@@ -506,12 +506,25 @@ def _finish(ctx, rec, detach: bool) -> int:
     return 0 if rec["status"] == "done" else 1
 
 
+def ended_tab_of_flow(cfg, flow_name: str) -> str | None:
+    """The ended (closed: true) tab this flow belongs to (templates.tab_flows rule), else None."""
+    from .templates import tab_flows
+    for t in cfg.tabs:
+        if t.closed and flow_name in tab_flows(cfg.raw, t.name):
+            return t.name
+    return None
+
+
 def cmd_run(args) -> int:
     from .runner import create_run
     ctx = load_ctx(args)
     flow = ctx.cfg.flows.get(args.flow)
     if flow is None:
         raise Fail(f"flow '{args.flow}'이 없습니다 (있는 flow: {', '.join(ctx.cfg.flows) or '-'})")
+    ended = ended_tab_of_flow(ctx.cfg, args.flow)
+    if ended:
+        raise Fail(f"flow '{args.flow}'은 종료된 탭 '{ended}'의 flow라 실행할 수 없습니다. "
+                   f"먼저 탭을 다시 여세요: hctrl tab reopen {ended}")
     actor = current_actor(ctx)
     enforce(ctx, actor, sorted({s.target for s in flow.steps}), None)
     rec = create_run(ctx.project, flow, actor=str(actor))
