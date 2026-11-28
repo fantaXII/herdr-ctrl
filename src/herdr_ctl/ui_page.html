@@ -775,10 +775,31 @@ async function discardDraft() {
 
 // ------------------------------------------------------------- tab copy / team templates
 // A source is a team to add as a new tab: another tab of this project (tab copy) or a team template
-// (templates.py, kept outside every project). Members keep their names when free, else get
-// "-<new tab id>" (coder → coder-login); the orchestrator follows the tab id. Role details come along
+// (templates.py, kept outside every project). Members keep their names when free; a taken name gets the
+// new tab's suffix (design-review-team → design-review-team2 makes designer → designer2) or the next
+// free number (copyName); the orchestrator follows the tab id. Role details come along
 // on save (S.copies: from another member's file, S.roleTexts: template text). The new tab can work in
 // its own git worktree so two teams do not edit the same files.
+// A name for a copy of `n` that is not in `used` (a Set of lowercase names); srcId/newId are the source and
+// new tab ids. 1) n itself when free and valid. 2) n holds the source id as a whole piece (start/-/_ before, end/-/_ after) → that piece becomes the new id.
+// 3) the new id is the source id + suffix → n + suffix. 4) else (or when taken) the first free number
+// 2, 3, … after n without its trailing digits. Lowercase compare, `max` characters at most, `ok` = valid-name test.
+function copyName(n, used, srcId, newId, max, ok) {
+  const free = (x) => x && x.length <= max && !used.has(x.toLowerCase()) && (!ok || ok.test(x));
+  if (free(n)) return n;
+  const s = String(srcId || "").toLowerCase(), nw = String(newId || "").toLowerCase(), low = n.toLowerCase();
+  let cand = null;
+  const esc = s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), part = s && new RegExp("(^|[-_])" + esc + "(?=$|[-_])", "g");
+  if (s && part.test(low)) cand = low.replace(part, (m, pre) => pre + nw);  // the source id as a whole piece only
+  else if (s && nw.length > s.length && nw.startsWith(s)) cand = n + nw.slice(s.length);
+  if (cand && free(cand)) return cand;
+  let base = (cand || n).replace(/\d+$/, "").replace(/[-_]+$/, "");
+  if (ok && !ok.test(base.slice(0, max - 1) + "2")) base = base.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z]+/, "") || "member";
+  for (let k = 2; ; k++) {
+    const out = base.slice(0, max - String(k).length) + k;
+    if (free(out)) return out;
+  }
+}
 // flows owned by a tab: `tab:` pinned, or untabbed with every step on its members (templates.tab_flows)
 function tabFlowNames(d, tid) {
   const mine = new Set(allMembers(d).filter((m) => m.tab === tid).map((m) => m.name)), out = [];
@@ -811,16 +832,16 @@ function tplSource(t) {
 }
 function copyPlan(src, id, base) {
   const t = src.tab, low = id.toLowerCase();
-  const used = new Set(allMembers(base || S.data).map((m) => m.name)), names = {};
+  const members = allMembers(base || S.data), owner = Object.fromEntries(members.map((m) => [m.name, m.tab]));
+  const used = new Set(members.map((m) => m.name)), names = {}, clash = {};
   const fresh = (n) => {
-    if (!used.has(n) && NAME_RE.test(n)) { used.add(n); return n; }
-    let base = (n + "-" + low).slice(0, 32).replace(/[-_]+$/, ""), out = base;
-    for (let k = 2; used.has(out) || !NAME_RE.test(out); k++) out = base.slice(0, 32 - String(k).length - 1) + "-" + k;
+    const out = copyName(n, used, src.id, id, 32, NAME_RE);
+    if (out !== n && owner[n]) clash[n] = owner[n];  // the original name is taken by this tab's member
     used.add(out); return out;
   };
   if (hasOrch(t)) { names[src.orchKey] = low + "-orch"; used.add(low + "-orch"); }
   for (const n of [...Object.keys(t.agents || {}), ...Object.keys(t.shells || {})]) names[n] = fresh(n);
-  return { names, flows: Object.keys(src.flows) };
+  return { names, clash, flows: Object.keys(src.flows) };
 }
 function copyNamesError(names, base) {
   const used = new Set(allMembers(base || S.data).map((m) => m.name)), seen = new Set();
@@ -871,18 +892,26 @@ function copyBody(o) {
   const check = (key, label, extra) => h("label", { class: "row" }, h("input", { type: "checkbox", checked: o[key], disabled: extra && extra.disabled,
     onchange: (e) => { o[key] = e.target.checked; rerender(); } }), label, extra && extra.hint ? h("span", { class: "muted small" }, extra.hint) : null);
   const note = (a, b) => !tpl || a === o.src.orchKey ? null
-    : h("td", { class: "muted" }, a === b ? "(그대로)" : o.names && a in o.names ? "" : "(겹침)");
+    : h("td", { class: "muted" }, a === b ? "(그대로)" : "");
+  // why the suggested name differs: the ORIGINAL name is already used by a member of another tab (not shown once the user types a name)
+  const clashNote = (a) => {
+    const tid = plan.clash && plan.clash[a];
+    if (!tid || (o.names && a in o.names)) return null;
+    const closed = base.tabs[tid] && base.tabs[tid].closed === true;
+    return h("tr", {}, h("td", { colspan: 4, class: "muted small", style: "padding:0 0 4px 8px" },
+      a + ": " + (closed ? "종료된 탭 " + tid + "에" : tid + " 탭에") + " 이미 있는 이름이라 바꿈"));
+  };
   $("copyBody").replaceChildren(h("div", {},
     h("h3", { style: "margin-top:0" }, (tpl ? "템플릿에서 추가: " : "탭 복사: ") + o.src.id),
     tpl && canReplace() ? check("replace", "기본 탭(" + Object.keys(S.data.tabs).join(", ") + ") 대신 사용", { hint: "새 프로젝트를 이 템플릿으로 시작합니다" }) : null,
     h("label", { class: "field" }, "새 탭 이름", idIn),
     err ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, err) : null,
     plan ? [h("p", { class: "muted small", style: "margin:10px 0 0" }, "멤버 이름"),
-      h("table", { class: "map small" }, Object.entries(plan.names).map(([a, b]) => a === "@orch" || a === o.src.orchKey
-        ? h("tr", {}, h("td", {}, a === "@orch" ? h("b", {}, b) : a), a === "@orch" ? h("td", {}) : h("td", {}, "→"), h("td", {}, a === "@orch" ? null : h("b", {}, b)))
-        : h("tr", {}, h("td", {}, a), h("td", {}, "→"),
+      h("table", { class: "map small" }, Object.entries(plan.names).flatMap(([a, b]) => a === "@orch" || a === o.src.orchKey
+        ? [h("tr", {}, h("td", {}, a === "@orch" ? h("b", {}, b) : a), a === "@orch" ? h("td", {}) : h("td", {}, "→"), h("td", {}, a === "@orch" ? null : h("b", {}, b)))]
+        : [h("tr", {}, h("td", {}, a), h("td", {}, "→"),
           h("td", {}, h("input", { id: "copyName-" + a, value: b, "aria-label": a + "의 새 이름", size: 14,
-            oninput: (e) => { o.names = { ...(o.names || {}), [a]: e.target.value.trim() }; rerender(); } })), note(a, b)))),
+            oninput: (e) => { o.names = { ...(o.names || {}), [a]: e.target.value.trim() }; rerender(); } })), note(a, b)), clashNote(a)])),
       namesErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, namesErr) : null] : null,
     check("roles", tpl ? "역할 상세(prompt)도 가져오기" : "역할 상세(prompt)도 복사", { hint: "추가한 뒤 ✎ 역할 상세에서 바로 고칠 수 있고, 저장할 때 파일로 만들어집니다" }),
     check("flows", tpl ? "flow 가져오기" : "이 탭의 flow 복사", { hint: plan ? (plan.flows.length ? plan.flows.join(", ") : "없음") : "" }),
@@ -917,8 +946,7 @@ function copyTab(o, plan, quiet) {
   const orchName = o.id.toLowerCase() + "-orch";
   const flowNames = {};
   if (o.flows) for (const f of plan.flows) {
-    let n = f in d.flows ? f + "-" + o.id.toLowerCase() : f;
-    for (let k = 2; n in d.flows; k++) n = f + "-" + o.id.toLowerCase() + "-" + k;
+    const n = copyName(f, new Set(Object.keys(d.flows).map((x) => x.toLowerCase())), src.id, o.id, 64, null);
     flowNames[f] = n; d.flows[n] = null;  // reserve the name for the next flow
   }
   const refs = src.kind === "tpl" ? { ...Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith("@"))), ...flowNames } : {};

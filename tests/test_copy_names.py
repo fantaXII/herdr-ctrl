@@ -1,0 +1,86 @@
+"""Tab copy / team template: how a taken member or flow name gets its new name (copyName in ui_page.html)."""
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+PAGE = Path(__file__).parent.parent / "src" / "herdr_ctl" / "ui_page.html"
+NAME_RE = "/^[a-z][a-z0-9_-]{0,31}$/"
+
+pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node가 없습니다")
+
+
+def run(cases):
+    """cases: [(n, used, srcId, newId, max, useNameRe)] -> results."""
+    m = re.search(r"^function copyName\(.*?^}\n", PAGE.read_text(), re.S | re.M)
+    assert m, "copyName not found"
+    js = (m.group(0) + f"const NAME_RE = {NAME_RE};\n"
+          + f"const cases = {json.dumps(cases)};\n"
+          + "console.log(JSON.stringify(cases.map(([n, used, s, nw, max, re]) => "
+            "copyName(n, new Set(used), s, nw, max, re ? NAME_RE : null))));")
+    out = subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def one(n, used, src, new, max=32, re_=True):
+    return run([[n, used, src, new, max, re_]])[0]
+
+
+def test_free_name_stays():
+    assert one("designer", ["coder"], "a", "b") == "designer"
+
+
+def test_new_id_suffix_is_appended():
+    assert one("designer", ["designer"], "design-review-team", "design-review-team2") == "designer2"
+
+
+def test_source_id_inside_name_is_replaced():
+    assert one("designer-design-review-team", ["designer-design-review-team"],
+               "design-review-team", "design-review-team2") == "designer-design-review-team2"
+    assert one("coder-Old", ["coder-old"], "old", "new") == "coder-new"
+
+
+def test_source_id_only_replaced_as_a_whole_piece():
+    assert one("manager", ["manager"], "a", "b") == "manager2"  # 'a' inside a word is left alone
+    assert one("qa-lead", ["qa-lead"], "qa", "qa2") == "qa2-lead"
+    assert one("lead_qa", ["lead_qa"], "qa", "new") == "lead_new"
+    assert one("qatester", ["qatester"], "qa", "qa2") == "qatester2"  # suffix rule, not a mid-word replace
+    assert one("a-b-a", ["a-b-a"], "a", "x") == "x-b-x"
+
+
+def test_number_goes_up_when_candidate_taken_or_no_suffix():
+    assert one("designer", ["designer", "designer2"], "design-review-team", "design-review-team2") == "designer3"
+    assert one("designer", ["designer"], "a", "totally-other") == "designer2"
+    assert one("designer", ["designer", "designer2", "designer3"], "a", "b") == "designer4"
+    assert one("coder2", ["coder2"], "a", "b") == "coder3"  # trailing digits are replaced, not stacked
+
+
+def test_32_char_limit():
+    long = "a" * 32
+    out = one(long, [long], "x", "y")
+    assert out == "a" * 31 + "2" and len(out) == 32
+    out = one(long, [long, "a" * 31 + "2"], "x", "y")
+    assert out == "a" * 31 + "3"
+    # suffix candidate too long → falls back to numbering
+    assert one(long, [long], "t", "t9") == "a" * 31 + "2"
+
+
+def test_invalid_name_gets_a_valid_one():
+    assert one("Designer", [], "a", "b") == "designer2"  # uppercase is not a valid member name; no endless loop
+
+
+def test_flow_names():
+    used = ["design-draft"]
+    assert one("design-draft", used, "design-review-team", "design-review-team2", 64, False) == "design-draft2"
+    assert one("design-draft", used + ["design-draft2"], "design-review-team", "design-review-team2", 64, False) == "design-draft3"
+    assert one("free-flow", used, "a", "b", 64, False) == "free-flow"
+
+
+def test_no_duplicate_top_level_function_names():
+    """A second `function x(` silently replaces the first in the page script."""
+    names = re.findall(r"^(?:async )?function\s+([A-Za-z_$][\w$]*)\s*\(", PAGE.read_text(), re.M)
+    dups = sorted({n for n in names if names.count(n) > 1})
+    assert not dups, f"ui_page.html에 중복된 함수 선언: {dups}"
