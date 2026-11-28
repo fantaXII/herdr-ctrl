@@ -2014,6 +2014,7 @@ async function tabOp(tname, action, body) {
 async function afterTabOp(tname, res) {
   toast((res.lines || []).join(" · ") || "완료");
   const keep = tname;
+  S.data = null; S.saved = null;  // the op rewrote config.yaml (closed: true / tab removed): reload it
   await openProject(S.project);
   if (S.data && S.data.tabs[keep]) { S.tab = keep; S.view = "tab"; render(); }
 }
