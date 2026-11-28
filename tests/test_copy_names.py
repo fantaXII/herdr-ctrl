@@ -84,3 +84,19 @@ def test_no_duplicate_top_level_function_names():
     names = re.findall(r"^(?:async )?function\s+([A-Za-z_$][\w$]*)\s*\(", PAGE.read_text(), re.M)
     dups = sorted({n for n in names if names.count(n) > 1})
     assert not dups, f"ui_page.html에 중복된 함수 선언: {dups}"
+
+
+def test_redraw_keeps_the_caret():
+    """redrawKeepCaret puts the caret back where it was (cut to the new value; trimmed leading spaces shift it)."""
+    m = re.search(r"^function redrawKeepCaret\(.*?^}\n", PAGE.read_text(), re.S | re.M)
+    assert m
+    js = m.group(0) + """
+let cur;
+const $ = () => cur;
+const mk = (value, s, e) => ({ id: "x", value, selectionStart: s, selectionEnd: e, focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; } });
+const run = (before, after, s, e) => { const el = mk(before, s, e); cur = el; global.document = { activeElement: el };
+  redrawKeepCaret(() => { cur = mk(after, 0, 0); }); return [cur.selectionStart, cur.selectionEnd]; };
+console.log(JSON.stringify([run("abXcd", "abXcd", 3, 3), run("abc ", "abc", 4, 4), run(" ab", "ab", 2, 2), run("abcd", "abcd", 1, 3)]));
+"""
+    out = subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out) == [[3, 3], [3, 3], [1, 1], [1, 3]]

@@ -878,6 +878,20 @@ function openAddTeam(src, id) {
   copyBody(o);
   $("copyDialog").showModal();
 }
+// Redraw a dialog but keep the typing position: the focused field (or `el`) is found again by id, gets focus back
+// and its caret/selection, cut to the new value. Leading spaces that the handler trimmed away shift the caret left.
+function redrawKeepCaret(redraw, el) {
+  el = el || document.activeElement;
+  const id = el && el.id, raw = el && typeof el.value === "string" ? el.value : "";
+  const s = el ? el.selectionStart : null, e = el ? el.selectionEnd : null;
+  redraw();
+  const now = id && $(id);
+  if (!now) return;
+  now.focus();
+  if (typeof now.value !== "string" || !now.setSelectionRange || s === null) return;
+  const lead = now.value === raw ? 0 : raw.length - raw.trimStart().length, n = now.value.length;
+  now.setSelectionRange(Math.min(n, Math.max(0, s - lead)), Math.min(n, Math.max(0, e - lead)));
+}
 function copyBody(o) {
   const tpl = o.src.kind === "tpl", base = o.replace ? { tabs: {}, flows: {} } : S.data;
   const err = copyIdError(o.id, base), plan = err ? null : copyPlan(o.src, o.id, base);
@@ -885,7 +899,7 @@ function copyBody(o) {
   if (plan && o.names) for (const [a, b] of Object.entries(o.names)) if (a in plan.names && a !== "@orch") plan.names[a] = b;
   const namesErr = plan ? copyNamesError(plan.names, base) : "";
   const branchErr = o.wt && !/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/.test(o.branch) ? "브랜치 이름을 확인하세요" : "";
-  const rerender = () => { const f = document.activeElement && document.activeElement.id; copyBody(o); if (f && $(f)) { $(f).focus(); const v = $(f).value; if (typeof v === "string" && $(f).setSelectionRange) $(f).setSelectionRange(v.length, v.length); } };
+  const rerender = () => redrawKeepCaret(() => copyBody(o));
   const idIn = h("input", { id: "copyId", value: o.id, oninput: (e) => {
     const auto = o.branch === "feat/" + o.id.toLowerCase();
     o.id = e.target.value.trim(); if (auto) o.branch = "feat/" + o.id.toLowerCase(); rerender(); } });
@@ -1008,7 +1022,7 @@ function saveTplBody(o, msg) {
     ...Object.keys(t.shells || {}).map((n) => h("tr", {}, h("td", {}, "■ " + n), h("td", {}, "쉘"), h("td", {})))];
   const nameErr = TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
   const nameIn = h("input", { id: "tplName", value: o.name, oninput: (e) => {
-    o.name = e.target.value.trim(); saveTplBody(o); $("tplName").focus(); $("tplName").setSelectionRange(o.name.length, o.name.length); } });
+    o.name = e.target.value.trim(); redrawKeepCaret(() => saveTplBody(o), e.target); } });
   const savedTabs = Object.keys(S.saved.tabs);
   const tabSel = savedTabs.length > 1 ? h("label", { class: "field" }, "저장할 탭",
     h("select", { "aria-label": "저장할 탭", onchange: (e) => { const auto = o.name === tplName(o.tab); o.tab = e.target.value; if (auto) o.name = tplName(o.tab); saveTplBody(o); } },
