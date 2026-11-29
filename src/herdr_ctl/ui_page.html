@@ -683,7 +683,7 @@ function groupIssues(issues) {
   for (const g of groups) {
     g.names = g.paths.map(issueName).filter((n, k, all) => all.indexOf(n) === k);
     g.first = g.paths[0];
-    g.text = g.names.join(", ") + ": " + g.message;
+    g.text = (g.paths.length > 1 ? g.paths.length + "개 · " : "") + g.names.join(", ") + ": " + g.message;
     g.title = g.paths.join("\n");
   }
   return groups;

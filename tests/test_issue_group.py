@@ -21,7 +21,7 @@ def w(path, msg=MSG, level="warning"):
 @needs_node
 def test_same_level_and_message_become_one_line_with_all_paths_in_the_title():
     g, = group([w("tabs.X.orchestrator.permission"), w("tabs.X.agents.coder.permission"), w("tabs.X.agents.tester.permission")])
-    assert g["text"] == f"orchestrator, coder, tester: {MSG}" and g["first"] == "tabs.X.orchestrator.permission"
+    assert g["text"] == f"3개 · orchestrator, coder, tester: {MSG}" and g["first"] == "tabs.X.orchestrator.permission"
     assert g["title"].split("\n") == g["paths"] and len(g["paths"]) == 3
 
 
@@ -65,7 +65,7 @@ def test_sections_count_both_levels_and_group_only_inside_a_tab():
            w("tabs.a.agents.z.permission", "e", "error")]
     a, b = sections(iss)
     assert (a["nErr"], a["nWarn"]) == (1, 2) and (b["nErr"], b["nWarn"]) == (0, 1)
-    assert [g["text"] for g in a["groups"]] == [f"x, y: {MSG}", "z: e"]  # no tab prefix; b's x is its own line
+    assert [g["text"] for g in a["groups"]] == [f"2개 · x, y: {MSG}", "z: e"]  # no tab prefix; b's x is its own line
     assert [g["text"] for g in b["groups"]] == [f"x: {MSG}"]
     assert a["first"] == "tabs.a.agents.x.permission"  # the head and its click go to the section's first path
 
@@ -79,3 +79,11 @@ def test_bottom_panel_is_collapsed_by_default_and_errors_are_emphasised():
     assert SRC.count("S.issuesOpen = true") == 2
     assert 'issueList("", otherIssues())' in SRC
     assert "issueSections(S.issues" in SRC and "tabMenuOrder()" in SRC
+
+
+@needs_node
+def test_count_prefix_only_when_several_paths_are_joined():
+    r = group([w("tabs.X.agents.a.permission"), w("tabs.X.agents.a.model"), w("tabs.X.agents.b.permission", "다른"),
+               w("tabs.X.agents.c.permission", MSG, "error"), w("tabs.X.agents.d.permission", MSG, "error")])
+    # the count is the number of joined paths (two paths of one member = 2); a single path has no prefix
+    assert [g["text"] for g in r] == [f"2개 · a: {MSG}", "b: 다른", f"2개 · c, d: {MSG}"]
