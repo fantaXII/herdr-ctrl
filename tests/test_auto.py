@@ -198,14 +198,63 @@ def test_downgrade_to_questions_closes_a_waiting_permission(actx):
 
 
 # ------------------------------------------------------------- 2-6 two answer phases
-def test_unseen_question_times_out_after_answer_timeout(actx):
+def late_notes(ctx):
+    return [n for n in ctx.h.notifications if "답변이 늦습니다" in n[0]]
+
+
+def test_unseen_question_past_answer_timeout_tells_the_user_once_and_keeps_waiting(actx):
     tab(actx).policy["answer_timeout"] = 0.2
     actx.h.agents["x1"].status = "blocked"
-    assert ua.run_hook(actx, "x1", payload("Bash", {"command": "ls"})) == ""
-    q = ua.all_questions(actx.project)[-1]
-    assert q["status"] == "expired" and "확인하지 않음" in q["closed_reason"]
+    t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
+    cur = until(lambda: (c := ua.load(actx.project, q["id"])) and c.get("escalated_at") and c)
+    assert cur["status"] == "pending"
+    time.sleep(0.3)  # still waiting, and no second notice
+    assert not box and ua.load(actx.project, q["id"])["status"] == "pending"
+    assert [n[0] for n in late_notes(actx)] == [f"hctrl: 질문 {q['id']}: orchestrator 답변이 늦습니다"]
+    assert "화면에서 직접 처리해도 되고, orchestrator가 답하면 자동으로 이어집니다" in late_notes(actx)[0][1]
+    ua.answer(actx, ORCH_X, q["id"], "allow")  # the late answer: delivered, budget and scope rules unchanged
+    t.join(5)
+    assert decision(box["out"]) == {"behavior": "allow"}
     rows = [json.loads(l) for l in ua.audit_path(actx.project).read_text().splitlines()]
-    assert [r["phase"] for r in rows if r["event"] == "timeout"] == ["확인"]
+    esc = [r for r in rows if r["event"] == "escalated"]
+    assert len(esc) == 1 and esc[0]["late"] is True and esc[0]["phase"] == "확인"
+    assert [r["event"] for r in rows if r["event"] == "late_answer"] == ["late_answer"]
+    assert ua.load(actx.project, q["id"])["status"] == "resolved"
+
+
+def test_late_answers_still_count_against_the_budget_and_scope(actx):
+    tab(actx).policy["answer_timeout"] = 0.1
+    actx.h.agents["x1"].status = "blocked"
+    ua.start_interval(actx, tab(actx), "user", "approve", answers=1, flood_guard=False)
+    t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
+    until(lambda: ua.load(actx.project, q["id"]).get("escalated_at"))
+    with pytest.raises(ScopeError):
+        ua.answer(actx, AGENT_X1, q["id"], "allow")  # a work agent still cannot answer
+    ua.answer(actx, ORCH_X, q["id"], "allow")
+    t.join(5)
+    assert decision(box["out"])["behavior"] == "allow" and ua.read_mode(actx.project, "X")["used"]["answers"] == 1
+
+
+def test_late_wait_ends_when_a_person_handles_the_dialog(actx):
+    tab(actx).policy["answer_timeout"] = 0.1
+    actx.h.agents["x1"].status = "blocked"
+    t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
+    until(lambda: ua.load(actx.project, q["id"]).get("escalated_at"))
+    actx.h.agents["x1"].status = "working"  # the person pressed a key on the screen
+    t.join(5)
+    cur = ua.load(actx.project, q["id"])
+    assert box["out"] == "" and cur["status"] == "expired" and "화면" in cur["closed_reason"]
+
+
+def test_late_wait_ends_when_the_interval_ends(actx):
+    tab(actx).policy["answer_timeout"] = 0.1
+    actx.h.agents["x1"].status = "blocked"
+    ua.start_interval(actx, tab(actx), "user", "approve", for_s=600)
+    t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
+    until(lambda: ua.load(actx.project, q["id"]).get("escalated_at"))
+    ua.end_interval(actx, tab(actx), "사용자가 껐습니다", by="user")
+    t.join(5)
+    assert box["out"] == "" and "무인 모드 off" in ua.load(actx.project, q["id"])["closed_reason"]
 
 
 def test_seen_question_gets_the_longer_answer_work_timeout(actx):
@@ -223,15 +272,18 @@ def test_seen_question_gets_the_longer_answer_work_timeout(actx):
     assert "seen" in rows
 
 
-def test_work_phase_ends_at_answer_work_timeout(actx):
-    tab(actx).policy.update(answer_timeout=60.0, answer_work_timeout=0.3)
+def test_work_phase_timeout_also_only_escalates(actx):
+    tab(actx).policy.update(answer_timeout=60.0, answer_work_timeout=0.2)
     actx.h.agents["x1"].status = "blocked"
     actx.h.agents["x-orch"].status = "working"
     t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
     ua.mark_seen(actx.project, [q["id"]])
+    cur = until(lambda: (c := ua.load(actx.project, q["id"])) and c.get("escalated_at") and c)
+    assert cur["status"] == "pending"
+    ua.answer(actx, ORCH_X, q["id"], "deny 나중에 하자")
     t.join(5)
-    cur = ua.load(actx.project, q["id"])
-    assert box["out"] == "" and cur["status"] == "expired" and "작성 시간 초과" in cur["closed_reason"]
+    assert decision(box["out"])["behavior"] == "deny"
+    assert [r["phase"] for r in (json.loads(l) for l in ua.audit_path(actx.project).read_text().splitlines()) if r["event"] == "escalated"] == ["작성"]
 
 
 def test_idle_orchestrator_that_has_seen_it_hands_over_after_the_grace(actx, monkeypatch):
@@ -278,6 +330,8 @@ def test_text_question_wait_ends_when_mode_goes_off(actx, monkeypatch):
     box = {}
     t = in_thread(lambda: box.update(rec=execute(actx, create_run(actx.project, actx.cfg.flows["one"]))))
     q = until(lambda: ua.pending(actx.project))[0]
+    from herdr_ctl.runner import QUESTION, load_run
+    until(lambda: load_run(actx.project, "r0001")["status"] == QUESTION)  # the runner is in its wait (it read the mode as on)
     ua.end_interval(actx, tab(actx), "사용자가 껐습니다", by="user", include_answered=True)
     t.join(10)
     assert box["rec"]["status"] == "blocked"
@@ -645,3 +699,14 @@ def test_opencode_orchestrator_rules_send_the_user_to_the_ui_or_terminal(tmp_pat
     c = make(tmp_path / "cl", "off")
     t2 = render_orchestrator_rules(c.project, c.cfg, c.cfg.tab("X")).read_text()
     assert "`/hctrl:auto`를 안내하세요" in t2 and "확인창을 띄울 수 없음" not in t2
+
+
+def test_summary_counts_late_answers_apart_from_policy_hand_overs():
+    rows = [{"ts": 10, "event": "escalated", "tab": "X", "id": "q0001", "agent": "x1", "phase": "확인", "late": True},
+            {"ts": 11, "event": "answered", "tab": "X", "id": "q0001", "by": "x-orch", "answer": {"decision": "allow"}, "what": "Bash: ls"},
+            {"ts": 12, "event": "late_answer", "tab": "X", "id": "q0001", "by": "x-orch", "waited_s": 190},
+            {"ts": 13, "event": "escalated", "tab": "X", "agent": "x1", "tool_name": "Bash", "reason": "정책 deny 목록 'git push'"}]
+    out = ua.summarize(rows, [], "X", since=0)
+    assert "- 사용자에게 넘긴 요청: 1개" in out and "    · x1 Bash: 정책 deny 목록 'git push'" in out  # policy only
+    assert "- 늦은 답으로 처리: 1건" in out and "    · q0001 (x-orch): 알림 뒤 3분 만에 답" in out
+    assert not [l for l in ua.summarize(rows[:2], [], "X", since=0) if "늦은 답" in l]

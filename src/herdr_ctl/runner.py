@@ -414,9 +414,17 @@ class Runner:
                     if time.time() > q["created"] + 300.0:
                         return None
                 else:
-                    why = clock.check(cur)
-                    if why:  # stays pending: the user may still answer (hctrl answer + resume)
-                        ua.audit(self.project, "timeout", cur, phase=why[0])
+                    res = clock.check(cur)
+                    if res and res[2]:  # the orchestrator saw it and went idle without answering
+                        ua.audit(self.project, "timeout", cur, phase=res[0])
+                        return None
+                    if res and was_on and not cur.get("escalated_at"):
+                        # time is up while an unattended interval runs: tell the user once and keep waiting; a late
+                        # answer from the orchestrator is still delivered. (Mode off from the start: nobody is
+                        # expected to answer in time, so the run ends as `blocked`, as before.)
+                        ua.escalate_late(self.ctx, tab, cur, res[0])
+                    elif res and not was_on:
+                        ua.audit(self.project, "timeout", cur, phase=res[0])
                         return None
                 now = time.time()
                 self._q_wait += now - last

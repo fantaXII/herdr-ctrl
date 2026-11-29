@@ -687,7 +687,7 @@ tabs:
     orchestrator: { kind: claude, model: opus }
     unattended: off              # 시작 기본 모드: off(기본) | questions | approve
     unattended_policy:           # 선택 (아래는 기본값)
-      answer_timeout: 10m        # 확인 대기: 질문이 생긴 뒤 orchestrator가 질문을 확인하기까지 (넘기면 사용자에게)
+      answer_timeout: 10m        # 확인 대기: 질문이 생긴 뒤 orchestrator가 질문을 확인하기까지 (넘기면 사용자에게 알리고 계속 기다림)
       answer_work_timeout: 30m   # 답변 작성: 확인한 뒤 답을 쓰기까지
       max_answers_per_ask: 30    # 구간이 아닐 때 hctrl ask 1회당 orchestrator 답변 상한
       deny: ["git push"]         # 포함되면 무조건 사용자에게
@@ -852,9 +852,9 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 
 - `hctrl wait <id>`는 질문이 생기면 **exit 3**으로 돌아옵니다. 답한 뒤 다시 `hctrl wait <id>`을 실행하세요. 실행 자체는 멈추지 않고 답을 기다립니다.
 - **두 구간 대기**(느린 LLM 대응): orchestrator가 질문을 `hctrl pending`이나 `hctrl wait`로 확인하기 전에는 `answer_timeout`(확인 대기, 기본 10분)이 적용되고, 확인한 뒤에는 `answer_work_timeout`(답변 작성, 기본 30분)이 적용됩니다. 확인했는데 orchestrator가 답하지 않고 idle/done이 되면 1분 뒤 사용자에게 넘어갑니다. 질문을 기다리는 동안은 단계의 timeout 시계가 멈춥니다.
-- 시간 안에 답이 오지 않으면 사용자에게 넘어갑니다. 늦게 온 답은 **전달하지 않습니다**(화면 키를 대신 눌러 주지 않습니다).
-  - 권한과 선택 질문: 화면의 대화상자가 그대로 있으므로 직접 처리합니다.
-  - 텍스트 질문: 실행이 `blocked`로 멈춥니다. `hctrl answer`로 답한 뒤 `hctrl resume <id>`를 실행하세요.
+- **늦은 답도 받습니다.** 시간 안에 답이 오지 않아도 질문을 닫지 않습니다. herdr 알림 `hctrl: 질문 q0041: orchestrator 답변이 늦습니다`("화면에서 직접 처리해도 되고, orchestrator가 답하면 자동으로 이어집니다")를 **한 번** 보내고 계속 기다립니다. 화면의 대화상자도 그대로 떠 있으니 **먼저 온 쪽**이 처리합니다: 사용자가 화면에서 처리하거나, orchestrator가 `hctrl answer`로 답하면(답변 상한·실행자 규칙은 그대로) 자동으로 이어집니다. 구간 요약에는 "늦은 답으로 처리 N건"이 나옵니다.
+- 기다림이 끝나는 경우: 사람이 화면에서 처리함, 무인 구간 종료(`auto off`, 시간·횟수, 폭주), orchestrator가 확인한 뒤 답 없이 idle/done이 되어 1분 경과, 훅 프로세스 자체 timeout(최대 구간 24시간 + 여유). 끝나면 권한·선택 질문은 대화상자를 직접 처리하고, 텍스트 질문은 실행이 `blocked`로 멈추므로 `hctrl answer`로 답한 뒤 `hctrl resume <id>`를 실행하세요.
+- 무인 모드가 처음부터 off인 탭의 텍스트 질문(사용자가 답하는 경우)은 기존처럼 `answer_timeout` 뒤 `blocked`로 멈춥니다.
 - 화면에서 사람이 먼저 대화상자에 답해도 됩니다. 그러면 그 질문은 만료됩니다.
 - hctrl이 처리하지 않는 승인 요청(예: `answer` 모드의 명령 실행 승인, 사용자에게 넘긴 요청)이 생기면, 실행은 끝나지 않고 알림을 띄운 채 기다립니다. 화면에서 직접 승인하면 그대로 이어집니다. 무인 모드가 off인 탭은 지금처럼 `blocked`로 멈추며, `hctrl resume`으로 이어갑니다.
 
@@ -899,9 +899,9 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 ### 알려진 한계
 
 - `hctrl auto on`의 확인창은 `hctrl`/`herdr_ctl`로 시작하는 명령(`hctrl --project X auto on` 포함)에 걸립니다. `/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 같은 우회 형태는 orchestrator 권한이 readonly/ask/edit이면 일반 Bash 확인창이 뜨지만, **auto 권한**에서는 분류기가 확인 없이 허용할 수 있어 orchestrator의 `on`을 거부합니다.
-- 늦게 온 답은 전달하지 않습니다. 시간이 지나면 화면의 대화상자를 사용자가 직접 처리해야 합니다.
+- 훅은 구간 최대(24시간) + 여유 동안 살아 있습니다(`timeout` 86400초 이상을 claude가 받아들이는 것은 실측으로 확인했습니다). 사람이 화면에서 **허용**으로 처리하면 훅 프로세스가 곧바로 끝나지 않고 hctrl이 그것을 감지해 정리하며(claude는 그 뒤의 훅 출력을 무시합니다), 거절하면 claude가 훅을 즉시 종료합니다.
 - 진행 신호는 화면 변화만 봅니다. 화면이 계속 바뀌는 오류 루프는 멈춤으로 보지 않고, 화면이 안 바뀌는 정상적인 긴 작업은 멈춤 의심으로 알릴 수 있습니다. 알림만 보내고 아무것도 중단하지 않습니다.
-- 훅 프로세스의 timeout은 agent를 시작한 시점의 정책으로 정해집니다. `answer_timeout`/`answer_work_timeout`을 크게 늘렸다면 agent를 재시작하세요.
+- 훅 프로세스의 timeout은 agent를 시작한 시점의 정책으로 정해집니다. 훅 timeout은 항상 구간 최대(24시간) + 여유라 `answer_timeout`/`answer_work_timeout`을 바꿔도 재시작이 필요 없습니다.
 - 구간이 끝난 뒤 모드는 off이며 설정 파일의 시작 기본 모드로 돌아가지 않습니다(다시 켜려면 `hctrl auto on`).
 - 설정 파일의 시작 기본 모드를 직접 고친 경우에는 다음 **`hctrl up`** 때 반영됩니다(agent 재시작으로는 반영되지 않습니다). UI에서 저장하면 바로 반영됩니다. 이 기능이 들어간 버전으로 올린 직후에도 시작 모드를 쓰려면 `hctrl up`을 한 번 실행하세요.
 - opencode는 지원하지 않습니다(6장 첫머리 안내). opencode 작업 agent의 선택 질문·권한 승인은 사용자에게 넘어갑니다(텍스트 질문 `## QUESTION`만 orchestrator가 답함). opencode orchestrator는 `hctrl auto on`을 직접 실행할 수 없고(확인창을 띄울 수 없어 hctrl이 거부), 규칙 문서도 "UI나 터미널에서 켜도록 안내"로 바뀝니다. 사용자가 터미널·UI에서 켜면 그 탭의 claude 작업 agent 질문은 처리됩니다.

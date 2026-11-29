@@ -601,7 +601,7 @@ tabs:
 | 선택 질문 (AskUserQuestion) | claude PermissionRequest 훅 (`tool_name == AskUserQuestion`) | 훅이 `allow` + `updatedInput.answers` 반환 |
 | 권한 승인 (A형) | claude PermissionRequest 훅 | 훅이 `allow` 또는 `deny`(+사유) 반환 |
 
-orchestrator가 있는 탭의 claude 작업 agent에는 모드와 관계없이 `hctrl up`이 `--settings <훅 설정>`을 주입한다(matcher는 항상 `*`, timeout은 max(answer_timeout, answer_work_timeout)+60초). 훅은 요청마다 런타임 모드를 읽어 off이거나 questions 모드의 권한 요청이면 무출력으로 평소 확인창에 넘긴다(실측: 무출력 훅은 확인창을 그대로 띄우고 지연은 python 기동 0.05초 수준). 훅 명령은 `PYTHONPATH=… python -m herdr_ctl.cli --project <root> _perm-hook <agent>`이고, 프로젝트와 agent 이름을 명령에 고정해 둔다.
+orchestrator가 있는 탭의 claude 작업 agent에는 모드와 관계없이 `hctrl up`이 `--settings <훅 설정>`을 주입한다(matcher는 항상 `*`, timeout은 구간 최대 24시간 + 1시간: 늦은 답을 받으려면 훅이 살아 있어야 한다). 훅은 요청마다 런타임 모드를 읽어 off이거나 questions 모드의 권한 요청이면 무출력으로 평소 확인창에 넘긴다(실측: 무출력 훅은 확인창을 그대로 띄우고 지연은 python 기동 0.05초 수준). 훅 명령은 `PYTHONPATH=… python -m herdr_ctl.cli --project <root> _perm-hook <agent>`이고, 프로젝트와 agent 이름을 명령에 고정해 둔다.
 
 ### 10.3 보안 규칙
 
@@ -644,7 +644,7 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
   - 사용자가 누구인지(actor)는 프로젝트 밖의 창 등록 정보(`<state home>/panes.json`, `hctrl up`/`down`이 갱신)로 판단한다. 창 정보는 자기 환경 변수가 없으면 상위 프로세스 환경에서 찾는다. 다른 프로젝트에 등록된 창은 `foreign`으로 보고 모든 권한 작업을 거부한다.
 - B형은 결과 파일 첫 줄이 `## QUESTION`이면 파일을 옮긴 뒤 질문 기록을 만들고 `question` 상태로 답을 기다린다.
   - 답이 오면 "[hctrl] 질문에 대한 답: …" 후속 지시를 보내고 같은 단계를 계속한다.
-  - `answer_timeout`이 지나면 단계와 run을 `blocked`(TERMINAL)로 끝내고 사용자에게 알린다. 질문 기록은 pending으로 남는다. 이후 `hctrl answer <qid>`로 답을 저장하고 `hctrl resume <run>`을 실행하면, runner가 저장된 답을 후속 지시로 보내고 이어간다.
+  - (무인 모드가 꺼진 상태에서) `answer_timeout`이 지나면 단계와 run을 `blocked`(TERMINAL)로 끝내고 사용자에게 알린다. 무인 구간 중이면 시간이 지나도 끝내지 않고 알림 후 계속 기다리며(10.7 늦은 답), 구간이 끝나면 그때 `blocked`가 된다. 질문 기록은 pending으로 남는다. 이후 `hctrl answer <qid>`로 답을 저장하고 `hctrl resume <run>`을 실행하면, runner가 저장된 답을 후속 지시로 보내고 이어간다.
 - `hctrl stop`은 `question` 상태의 run도 중단한다. agent에 esc를 보내 대화상자를 닫으면, 훅은 agent가 더 이상 blocked가 아님을 보고 종료한다.
 
 ### 10.6 변경 감지
@@ -668,7 +668,9 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
 
 **orchestrator 쪽.** claude orchestrator는 `--settings`로 `permissions.ask: [Bash(hctrl auto on:*), Bash(hctrl * auto on*), herdr_ctl 두 형태]`를 받는다(실측: `ask`는 `--allowedTools Bash(hctrl:*)`보다 우선하고 모든 권한 모드에서 확인창을 띄운다. `:*`는 리터럴 접두사라 `hctrl --project X auto on`은 `*` 형태로 따로 걸어야 한다). `--plugin-dir <secure_dir>/plugin`으로 플러그인 `hctrl`(`.claude-plugin/plugin.json`, `commands/auto.md`, `disable-model-invocation: true`)을 주입해 `/hctrl:auto`를 제공한다(플러그인 명령에는 네임스페이스가 붙는다). 명령 본문의 `!` 사전 실행은 deny 아래에서 막혀 쓰지 않는다. orchestrator 규칙에는 무인 모드 절이 항상 들어가고 "켜져 있을 때"로 적용된다.
 
-**두 구간 대기.** 질문에 `seen_at`을 둔다(orchestrator가 `hctrl pending`으로 조회하거나 `hctrl wait`가 exit 3으로 qid를 돌려준 때, orchestrator 실행자일 때만). 확인 대기는 `created → seen_at`에 `answer_timeout`(기본 10분), 답변 작성은 `seen_at →` 답에 `answer_work_timeout`(기본 30분)이며, orchestrator가 idle/done인데 답이 없으면 1분(`HC_ORCH_IDLE_S`) 뒤 사용자에게 넘긴다. 질문을 기다리는 시간 동안은 단계 deadline이 멈춘다. 늦은 답은 전달하지 않는다(실측: 훅 종료 후에도 확인창은 남지만 외부 전달 수단은 화면 키뿐이고, 영구 허용 선택지가 있는 화면에 키를 보내는 위험이 되살아난다).
+**두 구간 대기.** 질문에 `seen_at`을 둔다(orchestrator가 `hctrl pending`으로 조회하거나 `hctrl wait`가 exit 3으로 qid를 돌려준 때, orchestrator 실행자일 때만). 확인 대기는 `created → seen_at`에 `answer_timeout`(기본 10분), 답변 작성은 `seen_at →` 답에 `answer_work_timeout`(기본 30분)이며, orchestrator가 idle/done인데 답이 없으면 1분(`HC_ORCH_IDLE_S`) 뒤 사용자에게 넘긴다. 질문을 기다리는 시간 동안은 단계 deadline이 멈춘다.
+
+**늦은 답 (2026-11-29, 이전의 "전달하지 않음"을 대체).** 확인 대기·답변 작성 시간이 지나도 질문을 만료하지 않는다. `escalated_at`을 기록하고(`escalate_late`, CAS 1회) herdr 알림 "질문 qXXXX: orchestrator 답변이 늦습니다 …"를 한 번 보낸 뒤 훅(또는 runner의 텍스트 질문 대기)이 계속 기다린다. 화면 확인창이 함께 떠 있어 먼저 온 쪽(사람의 화면 처리, `hctrl answer`)이 처리하며 `hctrl answer`는 기존 실행자·예산 규칙 그대로다. 훅이 끝나는 경우: 화면에서 사람이 처리(agent가 blocked를 벗어남), 무인 구간 종료, orchestrator가 확인 뒤 idle/done이고 1분 경과(`AnswerClock`의 final), 훅 자체 timeout. 텍스트 질문은 구간이 끝나면 이전처럼 `blocked`(답 + resume)이며, 처음부터 off인 탭의 텍스트 질문은 기존대로 `answer_timeout` 뒤 `blocked`다. 기록: `answers.jsonl`의 `escalated`(`late: true`, `phase`)와 `late_answer`(`waited_s`), 구간 요약 "늦은 답으로 처리 N건". 실측 Q1(docs/unattended-probe.md): claude는 `timeout: 86400`을 받아들이고, 훅이 도는 동안에도 확인창이 떠 있으며, 사람이 허용하면 훅 프로세스는 살아남지만 그 출력은 무시되고(그래서 hctrl 훅이 화면 처리를 감지해 스스로 끝낸다), 거절하면 claude가 훅을 즉시 종료한다.
 
 **표시 (2026-11-29).** 모드가 켜져 있으면 orchestrator가 든 herdr 탭의 제목 뒤에 ` [무인 approve|answer]`를 붙이고(`up.sync_mode_titles`; 남은 시간은 넣지 않음), `hctrl status` 탭 줄에 `무인 approve · 남은 42분`(횟수 기준은 남은 답변·지시), 켤 때와 꺼질 때 herdr 알림을 보낸다. 꼬리표는 `strip_tag`로 떼고 비교하므로 설정 title·`tab_titles.json`에 들어가지 않고, 사용자가 herdr에서 제목을 바꿔도 중복되지 않는다. 자동 종료는 `effective_mode`가 감지하며 watch 루프(30초)가 실제 제목과 기대 제목을 맞춘다.
 

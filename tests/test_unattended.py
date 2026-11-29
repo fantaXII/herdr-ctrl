@@ -167,7 +167,7 @@ def test_hook_injected_only_for_claude_workers(tmp_path):
     assert entry["matcher"] == "*"  # always `*`: the runtime mode decides per request (PLAN 2-2)
     hook = entry["hooks"][0]
     assert "_perm-hook x1" in hook["command"] and str(ctx.project.root) in hook["command"]
-    assert hook["timeout"] == 1800 + 60  # max(answer_timeout, answer_work_timeout) + 60
+    assert hook["timeout"] == 24 * 3600 + 3600  # longest interval + margin: a late answer must still find the hook alive
 
 
 def test_hook_matcher_approve_and_off(tmp_path):
@@ -335,11 +335,16 @@ def test_hook_falls_through(actx, tmp_path):
 
 
 def test_hook_timeout_and_screen_handled(actx, monkeypatch):
-    actx.cfg.tab("X").policy["answer_timeout"] = 0.2
+    actx.cfg.tab("X").policy["answer_timeout"] = 0.1
     actx.h.agents["x1"].status = "blocked"
-    assert ua.run_hook(actx, "x1", payload("Bash", {"command": "ls"})) == ""
+
+    def person_after_the_late_notice(_):  # time is up: the user is told (the question stays open) ... then acts on screen
+        last = ua.all_questions(actx.project)[-1]
+        if last.get("escalated_at"):
+            actx.h.agents["x1"].status = "working"
+    assert ua.run_hook(actx, "x1", payload("Bash", {"command": "ls"}), sleep=person_after_the_late_notice) == ""
     q = ua.all_questions(actx.project)[-1]
-    assert q["status"] == "expired" and "시간 초과" in q["closed_reason"]
+    assert q["status"] == "expired" and "화면" in q["closed_reason"] and q["escalated_at"]
     actx.cfg.tab("X").policy["answer_timeout"] = 30
     actx.h.agents["x1"].status = "blocked"
 
@@ -423,17 +428,40 @@ def test_text_question_answered_during_run(actx):
     assert "DB는 postgres" in q["question"]
 
 
-def test_text_question_timeout_then_resume(actx):
+def test_text_question_past_the_answer_time_keeps_the_run_waiting_for_a_late_answer(actx):
     actx.cfg.tab("X").policy["answer_timeout"] = 0.1
     actx.h.on_prompt["x1"] = question_then_result()
-    rec = execute(actx, create_run(actx.project, actx.cfg.flows["one"]))
-    assert rec["status"] == "blocked" and "hctrl answer q0001" in rec["steps"][0]["error"]
-    assert rec["steps"][0]["question"] == "q0001"
-    ua.answer(actx, USER, "q0001", "mysql")
-    rec = execute(actx, prepare_resume(actx.project, rec["id"]), resume=True)
+    box = {}
+    t = in_thread(lambda: box.update(rec=execute(actx, create_run(actx.project, actx.cfg.flows["one"]))))
+    q = until(lambda: ua.pending(actx.project))[0]
+    cur = until(lambda: (c := ua.load(actx.project, q["id"])) and c.get("escalated_at") and c)
+    time.sleep(0.3)
+    assert t.is_alive() and not box and cur["status"] == "pending"  # not `blocked`: the run holds on
+    assert len([n for n in actx.h.notifications if "답변이 늦습니다" in n[0]]) == 1
+    ua.answer(actx, ORCH_X, "q0001", "mysql")  # the late answer
+    t.join(10)
+    rec = box["rec"]
     assert rec["status"] == "done", rec
     assert "mysql" in Path(rec["steps"][0]["out"]).read_text()
     assert ua.load(actx.project, "q0001")["status"] == "resolved"
+    assert [json.loads(l)["event"] for l in ua.audit_path(actx.project).read_text().splitlines()].count("late_answer") == 1
+
+
+def test_text_question_late_wait_ends_as_blocked_when_the_interval_ends(actx):
+    actx.cfg.tab("X").policy["answer_timeout"] = 0.1
+    ua.start_interval(actx, actx.cfg.tab("X"), "user", "approve", for_s=600)
+    actx.h.on_prompt["x1"] = question_then_result()
+    box = {}
+    t = in_thread(lambda: box.update(rec=execute(actx, create_run(actx.project, actx.cfg.flows["one"]))))
+    q = until(lambda: ua.pending(actx.project))[0]
+    until(lambda: ua.load(actx.project, q["id"]).get("escalated_at"))
+    ua.end_interval(actx, actx.cfg.tab("X"), "사용자가 껐습니다", by="user")
+    t.join(10)
+    rec = box["rec"]
+    assert rec["status"] == "blocked" and "hctrl answer q0001" in rec["steps"][0]["error"]  # as before: answer + resume
+    ua.answer(actx, USER, "q0001", "mysql")
+    rec = execute(actx, prepare_resume(actx.project, rec["id"]), resume=True)
+    assert rec["status"] == "done", rec
 
 
 def test_text_question_off_mode_user_answers(tmp_path, monkeypatch):
@@ -444,6 +472,17 @@ def test_text_question_off_mode_user_answers(tmp_path, monkeypatch):
     in_thread(lambda: ua.answer(ctx, USER, until(lambda: ua.pending(ctx.project))[0]["id"], "그대로"))
     rec = execute(ctx, rec)
     assert rec["status"] == "done"
+
+
+def test_text_question_without_an_unattended_mode_still_ends_blocked_after_the_answer_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    ctx = make(tmp_path, "off")
+    ctx.cfg.tab("X").policy["answer_timeout"] = 0.1
+    ctx.h.on_prompt["x1"] = question_then_result()
+    rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))  # nobody is expected to answer in time: as before
+    assert rec["status"] == "blocked" and "hctrl answer q0001" in rec["steps"][0]["error"]
+    ua.answer(ctx, USER, "q0001", "mysql")
+    assert execute(ctx, prepare_resume(ctx.project, rec["id"]), resume=True)["status"] == "done"
 
 
 def test_text_question_limit(actx):

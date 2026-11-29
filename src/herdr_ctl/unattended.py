@@ -603,25 +603,26 @@ def mark_seen(project: Project, qids) -> None:
 
 
 class AnswerClock:
-    """Two-phase answer time (PLAN 2-6). check(q) -> (phase, reason) once the question's time is up.
-    확인: created -> seen_at, `answer_timeout`. 작성: seen_at -> answer, `answer_work_timeout`; an
-    orchestrator that is idle/done without answering gets `idle_grace_s` more, then the user."""
+    """Two-phase answer time (PLAN 2-6). check(q) -> (phase, reason, final) once the question's time is up.
+    확인: created -> seen_at, `answer_timeout`. 작성: seen_at -> answer, `answer_work_timeout`.
+    Running out of time is NOT the end (final=False): the user is told once (escalate_late) and the question
+    keeps waiting, so a late answer from the orchestrator is still delivered (whoever comes first: a person on
+    the screen or `hctrl answer`). final=True: an orchestrator that has seen the question and then sits
+    idle/done for `idle_grace_s` without answering — nobody is going to answer, the user takes over."""
 
     def __init__(self, ctx, tab):
         self.ctx, self.tab = ctx, tab
         self.idle_since: float | None = None
 
-    def check(self, q: dict) -> tuple[str, str] | None:
+    def check(self, q: dict) -> tuple[str, str, bool] | None:
         from .herdr import HerdrError, agent_status
         t1, t2 = answer_limits(self.ctx, self.tab)
         now = time.time()
         seen = q.get("seen_at")
         if not seen:
             if now >= q["created"] + t1:
-                return "확인", "답변 시간 초과 (orchestrator가 질문을 확인하지 않음) → 사용자"
+                return "확인", "답변 시간 초과 (orchestrator가 질문을 확인하지 않음)", False
             return None
-        if now >= seen + t2:
-            return "작성", "답변 작성 시간 초과 → 사용자"
         try:
             st = agent_status(self.ctx.h, orch_name(self.tab.name))
         except HerdrError:
@@ -629,10 +630,33 @@ class AnswerClock:
         if st in ("idle", "done"):
             self.idle_since = self.idle_since or now
             if now - self.idle_since >= idle_grace_s():
-                return "작성", "orchestrator가 답하지 않고 끝났습니다 → 사용자"
+                return "작성", "orchestrator가 답하지 않고 끝났습니다 → 사용자", True
         else:
             self.idle_since = None
+        if now >= seen + t2:
+            return "작성", "답변 작성 시간 초과", False
         return None
+
+
+def escalate_late(ctx, tab, q: dict, phase: str) -> bool:
+    """The answer time is up: tell the user ONCE and keep the question open (PLAN A, late answers)."""
+    done = {}
+
+    def fn(c):
+        if c.get("status") != "pending" or c.get("escalated_at"):
+            return False
+        c["escalated_at"] = time.time()
+        done["x"] = True
+    cur = update(ctx.project, q["id"], fn)
+    if not done:
+        return False
+    audit(ctx.project, "escalated", cur, phase=phase, late=True)
+    try:
+        ctx.h.notify(f"hctrl: 질문 {q['id']}: orchestrator 답변이 늦습니다",
+                     f"{q.get('agent')}: 화면에서 직접 처리해도 되고, orchestrator가 답하면 자동으로 이어집니다")
+    except Exception:  # noqa: BLE001
+        pass
+    return True
 
 
 def summarize(rows: list[dict], open_qs: list[dict], tab: str, since: float, until: float | None = None,
@@ -643,7 +667,8 @@ def summarize(rows: list[dict], open_qs: list[dict], tab: str, since: float, unt
     ans = [r for r in rs if r["event"] == "answered" and r.get("by") not in (None, "user")]
     allow = [r for r in ans if (r.get("answer") or {}).get("decision") == "allow"]
     deny = [r for r in ans if (r.get("answer") or {}).get("decision") == "deny"]
-    esc = [r for r in rs if r["event"] == "escalated"]
+    esc = [r for r in rs if r["event"] == "escalated" and not r.get("late")]  # policy hand-overs (late ones are below)
+    late = [r for r in rs if r["event"] == "late_answer"]
     tmo = [r for r in rs if r["event"] == "timeout"]
     scr = [r for r in rs if r["event"] == "handled_on_screen"]
     out = [f"무인 구간 요약 (탭 {tab})",
@@ -658,6 +683,10 @@ def summarize(rows: list[dict], open_qs: list[dict], tab: str, since: float, unt
     out.append(f"- 아직 대기 중인 질문: {len(open_qs)}개")
     for q in open_qs:
         out.append(f"    · {q['id']} [{q['kind']}] {q['agent']}: {(describe(q) or '-')[:120]}")
+    if late:
+        out.append(f"- 늦은 답으로 처리: {len(late)}건")
+        for r in late:
+            out.append(f"    · {r.get('id')} ({r.get('by')}): 알림 뒤 {int(r.get('waited_s', 0)) // 60}분 만에 답")
     retries = [r for r in rs if r["event"] == "llm_retry"]
     ended = [r for r in rs if r["event"] in ("llm_giveup", "llm_auth")]
     if retries or ended:
@@ -831,6 +860,8 @@ def answer(ctx, actor, qid: str, text: str, json_answers: str | None = None) -> 
     if q is None or state.get("was") != "pending":
         raise RuntimeError(f"질문 {qid}은 이미 {state.get('was')} 상태입니다")
     audit(ctx.project, "answered", q, by=str(actor), answer=parsed, what=describe(q)[:200])
+    if q.get("escalated_at"):  # the user was told it was late; the answer came anyway and is delivered
+        audit(ctx.project, "late_answer", q, by=str(actor), waited_s=time.time() - q["escalated_at"])
     return q
 
 
@@ -902,7 +933,7 @@ def hook_settings(ctx, tab, m) -> Path | None:
     src = str(Path(__file__).resolve().parent.parent)
     cmd = (f"PYTHONPATH={shlex.quote(src)} {shlex.join(self_cmd())} "
            f"--project {shlex.quote(str(ctx.project.root))} _perm-hook {shlex.quote(m.name)}")
-    timeout = int(max(tab.policy["answer_timeout"], tab.policy["answer_work_timeout"])) + 60
+    timeout = int(MAX_INTERVAL_S + 3600)  # the longest interval + margin: a late answer must still find the hook alive
     data = {"hooks": {HOOK_EVENT: [{"matcher": "*",
                                     "hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]}}
     path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
@@ -1013,9 +1044,13 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
                 audit(ctx.project, "mode_closed", cur, reason=cur.get("closed_reason"))
                 return ""
             continue  # it was answered meanwhile: deliver it
-        timed_out = clock.check(cur) or []
-        if timed_out:
-            break
+        res = clock.check(cur)
+        if res:
+            if res[2]:
+                timed_out = res[:2]  # the orchestrator saw it and went idle: nobody will answer
+                break
+            if not cur.get("escalated_at"):
+                escalate_late(ctx, tab, cur, res[0])  # once; keeps waiting
         if time.time() >= grace_end:
             try:
                 st = agent_status(ctx.h, agent)

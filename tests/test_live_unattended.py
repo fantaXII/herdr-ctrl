@@ -36,17 +36,33 @@ tabs:
   X:
     orchestrator: {{ kind: claude, model: haiku }}
     unattended: {mode}
-    unattended_policy: {{ answer_timeout: 240s }}
+    unattended_policy: {{ answer_timeout: {timeout} }}
     agents:
       x1: {{ kind: claude, model: haiku, role: "지시받은 작업만 정확히 수행" }}
 """
 
 
-def make_live(tmp_path, mode):
-    session = f"hctrl-un-{os.getpid()}"
+import itertools
+
+_COUNT = itertools.count(1)
+
+
+def real_secure_dir(session, root):
+    """The agent's hook and the child hctrl use the REAL state home; conftest points this process at a temp one."""
+    import herdr_ctl.project as project_mod
+    saved = project_mod.STATE_HOME_OVERRIDE
+    project_mod.STATE_HOME_OVERRIDE = None
+    try:
+        return project_mod.Project(session, root).secure_dir
+    finally:
+        project_mod.STATE_HOME_OVERRIDE = saved
+
+
+def make_live(tmp_path, mode, timeout="240s"):
+    session = f"hctrl-un-{os.getpid()}-{next(_COUNT)}"  # one session per test: a slow teardown cannot meet the next test
     root = REPO / ".hctrl-livetest" / session
     (root / ".herdr-flow").mkdir(parents=True)
-    (root / ".herdr-flow" / "config.yaml").write_text(textwrap.dedent(CONFIG.format(session=session, mode=mode)))
+    (root / ".herdr-flow" / "config.yaml").write_text(textwrap.dedent(CONFIG.format(session=session, mode=mode, timeout=timeout)))
     env = {k: v for k, v in REAL_ENV.items() if not k.startswith("HERDR_")}
     env.update(PYTHONPATH=SRC, HC_CONFIG_HOME=str(tmp_path / "cfg"), HC_READY_GRACE_S="8")
 
@@ -69,8 +85,7 @@ def teardown_live(h, session, root):
         h.session_delete(session)
     except Exception:
         pass
-    from herdr_ctl.project import Project
-    shutil.rmtree(Project(session, root).secure_dir, ignore_errors=True)
+    shutil.rmtree(real_secure_dir(session, root), ignore_errors=True)
     shutil.rmtree(root, ignore_errors=True)
 
 
@@ -101,6 +116,20 @@ def live(tmp_path):
 
 
 @pytest.fixture
+def live_short(tmp_path):
+    """answer_timeout 10s (the config minimum): the answer time runs out quickly."""
+    session, root, hctrl = make_live(tmp_path, "approve", timeout="10s")
+    h = Herdr(session=session)
+    try:
+        r = hctrl("up", "--no-watch")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert not wait_ready(h, ["x1", "x-orch"]), "agents did not become ready"
+        yield hctrl, h, root, session
+    finally:
+        teardown_live(h, session, root)
+
+
+@pytest.fixture
 def live_off(tmp_path):
     session, root, hctrl = make_live(tmp_path, "off")
     h = Herdr(session=session)
@@ -125,7 +154,12 @@ def ask_and_answer(hctrl, h, prompt, kind, answer):
     assert m, r.stdout
     r = hctrl("answer", m.group(1), *answer)
     assert r.returncode == 0, r.stdout + r.stderr
-    r = hctrl("wait", rid, "--timeout", "300")
+    for _ in range(4):  # the model may double-check with one more command: that is another (permission) question
+        r = hctrl("wait", rid, "--timeout", "300")
+        if r.returncode != 3:
+            break
+        for extra in re.findall(r"(q\d{4}) \[권한\]", hctrl("pending").stdout):
+            assert hctrl("answer", extra, "allow").returncode == 0
     assert r.returncode == 0, r.stdout + r.stderr + "\n--- pane ---\n" + h.agent_read("x1", lines=40)
     out = re.search(r"(step-1\.md)", r.stdout)
     assert out, r.stdout
@@ -152,7 +186,7 @@ def test_unattended_three_kinds(live):
 
 
 PERM_TASK = ("Bash 도구로 정확히 이 명령을 실행하세요: python3 -c \"open('{f}','w').write('LIVE')\" . "
-             "다른 방법을 쓰지 말고, 실행 후 결과 요약을 결과 파일에 쓰세요.")
+             "다른 방법을 쓰지 말고, 다른 명령으로 확인하지도 말고, 실행 후 결과 요약을 결과 파일에 쓰세요.")
 
 
 def wait_agent(h, name, states, timeout=120.0):
@@ -195,3 +229,37 @@ def test_runtime_switch_without_restart(live_off):
     assert r.returncode == 0 and "껐습니다" in r.stdout and "무인 구간 요약" in r.stdout, r.stdout + r.stderr
     assert "무인 모드 off" in hctrl("auto").stdout
     blocked_for_the_user(hctrl, h, root, "off_after.txt")
+
+
+def test_late_answer_after_the_time_is_up_still_continues(live_short):
+    """The answer time (10s) runs out: the user is told, the dialog and the hook stay, and an answer that comes
+    afterwards (here `hctrl answer` as the orchestrator's stand-in) is delivered — no hand-over to the screen."""
+    import json
+    hctrl, h, root, session = live_short
+    r = hctrl("send", "x1", PERM_TASK.format(f="live_late.txt"), "--detach")
+    assert r.returncode == 0, r.stderr
+    rid = r.stdout.strip().splitlines()[-1]
+    r = hctrl("wait", rid, "--timeout", "240")
+    assert r.returncode == 3, r.stdout + r.stderr + h.agent_read("x1", lines=30)
+    qid = re.search(r"(q\d{4}) \[권한\]", hctrl("pending").stdout).group(1)
+    qfile = real_secure_dir(session, root) / "questions" / f"{qid}.json"
+    end = time.time() + 90
+    while time.time() < end and not json.loads(qfile.read_text()).get("escalated_at"):
+        time.sleep(1)
+    q = json.loads(qfile.read_text())
+    assert q.get("escalated_at") and q["status"] == "pending", q
+    assert h.agent_get("x1").get("agent_status") == "blocked"  # the dialog is still on the screen
+    assert not (root / "live_late.txt").exists()
+    assert hctrl("answer", qid, "allow").returncode == 0  # late
+    for _ in range(4):  # the model may check its work with one more command (a new question): allow that too
+        r = hctrl("wait", rid, "--timeout", "300")
+        if r.returncode != 3:
+            break
+        more = re.findall(r"(q\d{4}) \[권한\]", hctrl("pending").stdout)
+        assert more, r.stdout
+        for extra in more:
+            assert hctrl("answer", extra, "allow").returncode == 0
+    assert r.returncode == 0, r.stdout + r.stderr + h.agent_read("x1", lines=30)
+    assert (root / "live_late.txt").read_text() == "LIVE"
+    rows = [json.loads(l) for l in (real_secure_dir(session, root) / "answers.jsonl").read_text().splitlines()]
+    assert [r["event"] for r in rows if r["event"] in ("escalated", "late_answer")] == ["escalated", "late_answer"]
