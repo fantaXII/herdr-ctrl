@@ -80,6 +80,7 @@ button.primary { background: var(--accent); color: var(--accent-ink); border-col
 button.danger { color: var(--err); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.link { border: none; background: none; color: var(--accent); padding: 0; }
+.toast button.link { color: inherit; text-decoration: underline; font-weight: 700; }
 input, select, textarea { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
   border-radius: 6px; padding: 5px 8px; min-width: 0; }
 textarea { width: 100%; resize: vertical; }
@@ -338,10 +339,11 @@ async function api(method, path, body) {
   if (!r.ok) { const err = new Error((data && data.error) || ("HTTP " + r.status)); err.status = r.status; throw err; }
   return data;
 }
-function toast(msg) {
+function toast(msg, action) {  // action: {label, fn} → a link button in the toast (kept a bit longer)
   const t = h("div", { class: "toast" }, msg);
+  if (action) t.append(" ", h("button", { class: "link", onclick: () => { t.remove(); action.fn(); } }, action.label));
   document.body.append(t);
-  setTimeout(() => t.remove(), 4000);
+  setTimeout(() => t.remove(), action ? 8000 : 4000);
 }
 const code = (t) => h("code", {}, t);
 const desc = (...parts) => h("p", { class: "desc" }, ...parts);
@@ -1023,10 +1025,66 @@ function tplSaved(r, fallbackName) {  // a save/import/copy answered: remember t
   S.templates = r.templates; S.tplCache = {}; S.tplPick = r.scope + ":" + (r.name || fallbackName);
   if (r.git_ignored && r.hint) toast("⚠ git이 .herdr-flow/ 를 무시하고 있습니다. " + r.hint);
 }
-function openSaveTpl(tname) {
-  const tabs = Object.keys((S.saved && S.saved.tabs) || {});
-  if (!tabs.includes(tname)) tname = tabs[0] || tname;
-  const o = { tab: tname, name: tplName(tname || "team"), description: "", scope: "user" };
+// Deterministic summary of what overwriting a saved template with a tab would change (no LLM).
+// old: template detail {tab, flows, roles: {key: detail line count}, description}; nu: the same shape for the tab to save.
+// Role detail text of a saved tab is not on the page (S.roles only holds line counts), so role details compare by line count.
+// Returns [{group, sym: "+" | "−" | "~" | "=", text, warn}].
+function tplDiff(old, nu) {
+  const out = [], add = (group, sym, text, warn) => out.push({ group, sym, text, warn: !!warn });
+  const orch = (t) => t && t.orchestrator && typeof t.orchestrator === "object" ? t.orchestrator : null;
+  const model = (m) => ((m && m.kind) || "claude") + (m && m.model ? "/" + m.model : "");
+  const members = (t) => {
+    const m = new Map(), o = orch(t);
+    if (o) m.set("@orch", { label: "◆ orchestrator", spec: o, one: o.goal || "", rk: "@orch" });
+    for (const [n, s] of Object.entries((t && t.agents) || {})) m.set("a:" + n, { label: "● " + n, spec: s || {}, one: (s && s.role) || "", rk: n });
+    for (const n of Object.keys((t && t.shells) || {})) m.set("s:" + n, { label: "■ " + n, shell: true });
+    return m;
+  };
+  const om = members(old.tab), nm = members(nu.tab), oR = old.roles || {}, nR = nu.roles || {};
+  for (const [k, n] of nm) {
+    const o = om.get(k);
+    if (!o) { add("멤버", "+", n.label + (n.shell ? " · 쉘" : " · " + model(n.spec))); continue; }
+    if (n.shell) continue;
+    if (model(o.spec) !== model(n.spec)) add("멤버", "~", n.label + ": " + model(o.spec) + " → " + model(n.spec));
+    if (o.one !== n.one) add("멤버", "~", n.label + " 역할 한 줄: \"" + o.one + "\" → \"" + n.one + "\"");
+    const a = oR[o.rk] || 0, b = nR[n.rk] || 0;
+    if (a !== b) add("역할 상세", "~", n.label + ": 변경됨 (" + a + "줄 → " + b + "줄)");
+  }
+  for (const [k, o] of om) if (!nm.has(k)) add("멤버", "−", o.label + (o.shell ? " · 쉘" : " · " + model(o.spec)));
+  const steps = (f) => Array.isArray(f && f.steps) ? f.steps : [];
+  const shellN = (f) => steps(f).filter((s) => s && s.shell !== undefined).length;
+  const of = old.flows || {}, nf = nu.flows || {};
+  for (const [name, f] of Object.entries(nf)) {
+    if (!(name in of)) {
+      add("flow", "+", name + " · " + steps(f).length + "단계");
+      if (shellN(f)) add("flow", "+", name + ": ⚠ shell " + shellN(f) + "단계 (이 PC에서 실행되는 명령)", true);
+      continue;
+    }
+    const a = steps(of[name]).length, b = steps(f).length;
+    if (a !== b) add("flow", "~", name + ": " + a + " → " + b + "단계");
+    const sa = shellN(of[name]), sb = shellN(f);
+    if (sb > sa) add("flow", "~", name + ": ⚠ shell 단계 " + sa + " → " + sb + " (이 PC에서 실행되는 명령)", true);
+  }
+  for (const name of Object.keys(of)) if (!(name in nf)) add("flow", "−", name + " · " + steps(of[name]).length + "단계");
+  const d0 = old.description || "", d1 = nu.description || "";
+  if (d0 !== d1) add("설명", "~", "\"" + d0 + "\" → \"" + d1 + "\"");
+  return out.length ? out : [{ group: "", sym: "=", text: "구성 변화 없음", warn: false }];
+}
+// the tabs of the SAVED config (templates are built from it): active first, ended ("closed") after
+function tplTabs() {
+  const tabs = (S.saved && S.saved.tabs) || {}, ids = Object.keys(tabs);
+  const ended = (id) => !!(tabs[id] && tabs[id].closed === true);
+  return { active: ids.filter((i) => !ended(i)), closed: ids.filter(ended) };
+}
+const tplTabLabel = (id) => {
+  const t = (S.saved.tabs || {})[id] || {}, n = allMembers(S.saved).filter((m) => m.tab === id).length;
+  return (t.title ? t.title + " (" + id + ")" : id) + " · 멤버 " + n;
+};
+// fixed: the tab is already decided (opened from the tab's own page) → shown as text instead of a select
+function openSaveTpl(tname, fixed) {
+  const { active, closed } = tplTabs();
+  if (!fixed) tname = active.includes(S.tab) ? S.tab : (active[0] || closed[0] || tname);
+  const o = { tab: tname, fixed: !!fixed, name: tplName(tname || "team"), description: "", scope: "user", mode: "new", target: null, step: "form", old: null };
   saveTplBody(o);
   $("tplDialog").showModal();
 }
@@ -1039,44 +1097,110 @@ function saveTplBody(o, msg) {
       h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close)));
     return;
   }
+  if (o.step === "confirm") { saveTplConfirm(o); return; }
   const src = tabSource(o.tab), t = src.tab, lines = (n) => S.roles[n] ? "역할 상세 " + S.roles[n] + "줄" : "역할 상세 없음";
   const model = (m) => (m.kind || "claude") + (m.model ? "/" + m.model : "");
   const rows = [hasOrch(t) ? h("tr", {}, h("td", {}, "◆ " + src.orchKey), h("td", {}, model(t.orchestrator)), h("td", { class: "muted" }, lines(src.orchKey))) : null,
     ...Object.entries(t.agents || {}).map(([n, m]) => h("tr", {}, h("td", {}, "● " + n), h("td", {}, model(m || {})), h("td", { class: "muted" }, lines(n)))),
     ...Object.keys(t.shells || {}).map((n) => h("tr", {}, h("td", {}, "■ " + n), h("td", {}, "쉘"), h("td", {})))];
-  const nameErr = TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
+  const over = o.mode === "over";
+  const nameErr = over ? "" : TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
   const nameIn = h("input", { id: "tplName", value: o.name, oninput: (e) => {
     o.name = e.target.value.trim(); redrawKeepCaret(() => saveTplBody(o), e.target); } });
-  const savedTabs = Object.keys(S.saved.tabs);
-  const tabSel = savedTabs.length > 1 ? h("label", { class: "field" }, "저장할 탭",
-    h("select", { "aria-label": "저장할 탭", onchange: (e) => { const auto = o.name === tplName(o.tab); o.tab = e.target.value; if (auto) o.name = tplName(o.tab); saveTplBody(o); } },
-      savedTabs.map((x) => h("option", { value: x, selected: x === o.tab }, x)))) : null;
+  const { active, closed } = tplTabs();
+  const tabSel = o.fixed ? h("p", { class: "small", style: "margin:4px 0" }, "탭: " + (S.saved.tabs[o.tab] && S.saved.tabs[o.tab].title ? S.saved.tabs[o.tab].title + " (" + o.tab + ")" : o.tab))
+    : h("label", { class: "field" }, "저장할 탭",
+      h("select", { "aria-label": "저장할 탭", onchange: (e) => { const auto = o.name === tplName(o.tab); o.tab = e.target.value; if (auto && !over) o.name = tplName(o.tab); saveTplBody(o); } },
+        [["활성 탭", active], ["종료된 탭", closed]].filter(([, ids]) => ids.length).map(([lab, ids]) =>
+          h("optgroup", { label: lab }, ids.map((x) => h("option", { value: x, selected: x === o.tab }, tplTabLabel(x)))))));
   const descIn = h("input", { "aria-label": "설명", value: o.description, placeholder: "예: 결제 기능용 구현+테스트 팀", maxlength: 200,
     oninput: (e) => { o.description = e.target.value; } });
   const where = (key, title, help) => h("label", { class: "opt" }, h("input", { type: "radio", name: "tplscope", checked: o.scope === key,
     onchange: () => { o.scope = key; saveTplBody(o); } }), h("b", {}, title), h("span", { class: "muted small" }, help));
+  const mode = (key, title) => h("label", { class: "opt" }, h("input", { type: "radio", name: "tplmode", checked: o.mode === key,
+    onchange: () => { o.mode = key; if (key === "new") { o.target = null; o.name = tplName(o.tab); } saveTplBody(o); } }), h("b", {}, title), h("span", {}));
+  const targets = (S.templates || []).filter((x) => x.scope !== "builtin");
+  const pickTarget = (key) => {
+    const x = targets.find((y) => tplKey(y) === key); o.target = x ? tplKey(x) : null;
+    if (x) { o.name = x.name; o.scope = x.scope; o.description = x.description || ""; }
+    saveTplBody(o);
+  };
+  const targetSel = h("label", { class: "field" }, "덮어쓸 템플릿",
+    h("select", { "aria-label": "덮어쓸 템플릿", onchange: (e) => pickTarget(e.target.value) },
+      h("option", { value: "", selected: !o.target }, "— 고르세요 —"),
+      targets.map((x) => h("option", { value: tplKey(x), selected: tplKey(x) === o.target },
+        "[" + TPL_SCOPE_LABEL[x.scope] + "] " + x.name + (x.saved_at ? " · " + x.saved_at.replace("T", " ") : "")))));
+  const scopeBlock = over ? (o.target ? h("p", { class: "small", style: "margin:6px 0" }, "저장 위치: " + TPL_SCOPE_LABEL[o.scope] + " · 이름: " + o.name) : null)
+    : [h("label", { class: "field" }, "템플릿 이름", nameIn),
+      nameErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, nameErr) : null];
+  const scopeRadios = over ? null : [h("p", { class: "muted small", style: "margin:10px 0 0" }, "저장 위치"),
+    where("user", "내 템플릿", "~/.config/herdr_ctl/templates/ 에 저장. 이 PC의 모든 프로젝트에서 나만 씁니다."),
+    where("project", "프로젝트 템플릿", ".herdr-flow/templates/ 에 저장. 커밋하면 팀과 공유됩니다. 역할 상세에 개인 경로·비밀값이 없는지 확인하세요.")];
+  const go2 = () => over ? (o.step = "confirm", saveTplBody(o), tplLoadOld(o)) : saveTpl(o, false);
   $("tplBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, "템플릿으로 저장: " + o.tab),
     tabSel,
-    h("label", { class: "field" }, "템플릿 이름", nameIn),
-    nameErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, nameErr) : null,
+    h("p", { class: "muted small", style: "margin:10px 0 0" }, "저장 방식"),
+    mode("new", "새 템플릿으로 저장"), mode("over", "기존 템플릿 덮어쓰기"),
+    over ? (targets.length ? targetSel : h("p", { class: "muted small" }, "덮어쓸 내 템플릿·프로젝트 템플릿이 아직 없습니다 (기본 템플릿은 덮어쓸 수 없습니다).")) : null,
+    scopeBlock,
     h("label", { class: "field", style: "margin-top:8px" }, "설명 (선택)", descIn),
-    h("p", { class: "muted small", style: "margin:10px 0 0" }, "저장 위치"),
-    where("user", "내 템플릿", "~/.config/herdr_ctl/templates/ 에 저장. 이 PC의 모든 프로젝트에서 나만 씁니다."),
-    where("project", "프로젝트 템플릿", ".herdr-flow/templates/ 에 저장. 커밋하면 팀과 공유됩니다. 역할 상세에 개인 경로·비밀값이 없는지 확인하세요."),
+    scopeRadios,
     h("p", { class: "muted small", style: "margin:10px 0 0" }, "담기는 것"),
     h("table", { class: "map small" }, rows),
     h("p", { class: "small", style: "margin:4px 0" }, "flow: " + (Object.keys(src.flows).join(", ") || "없음")),
     h("p", { class: "muted small" }, "빼는 것: 작업 폴더(cwd), worktree, 표시 이름."),
+    h("p", { class: "muted small" }, "새 구성부터 만들려면 → ", h("button", { class: "link small", onclick: () => {
+      $("tplDialog").close(); addTab(); S.view = "tab"; render(); } }, "탭 추가")),
     msg ? h("p", { class: "small", style: "color:var(--err)" }, msg) : null,
     h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close,
-      h("button", { class: "primary", disabled: !!nameErr, onclick: () => saveTpl(o, false) }, "저장"))));
+      h("button", { class: "primary", disabled: !!nameErr || (over && !o.target), onclick: go2 }, over ? "다음: 변화 확인" : "저장"))));
+}
+// overwrite: the saved template's detail (GET /api/templates/<name>?scope) to compare with, then the confirm step
+async function tplLoadOld(o) {
+  const x = (S.templates || []).find((y) => tplKey(y) === o.target);
+  try {
+    const full = (S.tplCache || {})[o.target] && !S.tplCache[o.target].error ? S.tplCache[o.target]
+      : await api("GET", "/api/templates/" + encodeURIComponent(x.name) + tplScopeQuery(x));
+    if (S.tplCache) S.tplCache[o.target] = full;
+    o.old = full; o.oldErr = "";
+  } catch (e) { o.old = null; o.oldErr = e.message; }
+  if (o.step === "confirm" && $("tplDialog").open) saveTplBody(o);
+}
+function saveTplConfirm(o) {
+  const back = h("button", { onclick: () => { o.step = "form"; saveTplBody(o); } }, "뒤로");
+  const head = h("h3", { style: "margin-top:0" }, "덮어쓰기 확인");
+  if (o.oldErr) { $("tplBody").replaceChildren(h("div", {}, head, h("p", { class: "small", style: "color:var(--err)" }, o.oldErr),
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, back))); return; }
+  if (!o.old) { $("tplBody").replaceChildren(h("div", {}, head, h("p", { class: "muted" }, "기존 템플릿을 불러오는 중…"),
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, back))); return; }
+  const src = tabSource(o.tab), old = o.old, src0 = old.source || {};
+  const roles = (src.tab && hasOrch(src.tab) ? { "@orch": S.roles[src.orchKey] || 0 } : {});
+  for (const n of Object.keys((src.tab && src.tab.agents) || {})) roles[n] = S.roles[n] || 0;
+  const oldRoles = Object.fromEntries(Object.entries(old.roles || {}).map(([k, v]) => [k, detailLines(splitRole(v).detail)]));
+  const diff = tplDiff({ tab: old.tab, flows: old.flows, roles: oldRoles, description: old.description },
+    { tab: src.tab, flows: src.flows, roles, description: o.description });
+  const groups = [...new Set(diff.map((d) => d.group))];
+  const list = groups.map((g) => h("div", {}, g ? h("p", { class: "muted small", style: "margin:6px 0 2px" }, g) : null,
+    h("ul", { class: "small tplmem" }, diff.filter((d) => d.group === g).map((d) =>
+      h("li", { class: d.warn ? "shellstep" : "" }, d.sym + " " + d.text)))));
+  $("tplBody").replaceChildren(h("div", { class: "tplimport" }, head,
+    h("p", { class: "small", style: "margin:0 0 4px" }, h("b", {}, TPL_SCOPE_LABEL[o.scope] + " · " + o.name), " 을(를) 덮어씁니다."),
+    h("p", { class: "muted small", style: "margin:0 0 6px" }, [old.saved_at ? "기존 저장: " + old.saved_at.replace("T", " ") : null,
+      src0.project ? "원본: " + src0.project + " / " + src0.tab : src0.imported ? "가져온 템플릿" : null,
+      "새 원본: 이 탭 " + o.tab].filter(Boolean).join(" · ")),
+    list,
+    h("p", { class: "muted small", style: "margin:6px 0 0" }, "역할 상세는 내용이 아니라 줄 수로 비교합니다."),
+    o.scope === "project" ? h("div", { class: "warnbox small" }, "⚠ 프로젝트 템플릿입니다. git 변경으로 남고, 커밋하면 팀원에게도 바뀝니다.") : null,
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, back,
+      h("button", { class: "primary", onclick: () => saveTpl(o, true) }, "덮어쓰기"))));
 }
 async function saveTpl(o, overwrite) {
   try {
     const r = await api("POST", "/api/templates", { project: S.project, tab: o.tab, name: o.name, description: o.description, scope: o.scope, overwrite });
     tplSaved(r, o.name); $("tplDialog").close();
-    toast("템플릿 '" + o.name + "'을 " + (o.scope === "project" ? "프로젝트 템플릿" : "내 템플릿") + "으로 저장했습니다." +
-      (o.scope === "project" ? " 팀과 공유하려면 커밋하세요." : " 다른 프로젝트에서도 왼쪽 [4 템플릿]에서 쓸 수 있습니다."));
+    toast("템플릿 '" + o.name + "'을 " + (o.scope === "project" ? "프로젝트 템플릿" : "내 템플릿") + (overwrite && o.mode === "over" ? "으로 덮어썼습니다." : "으로 저장했습니다.") +
+      (o.scope === "project" ? " 팀과 공유하려면 커밋하세요." : " 다른 프로젝트에서도 왼쪽 [4 템플릿]에서 쓸 수 있습니다."),
+      { label: "템플릿 보기 →", fn: () => go("templates") });
     render();
   } catch (e) {
     if (e.status === 409 && !overwrite) {
@@ -1085,7 +1209,7 @@ async function saveTpl(o, overwrite) {
       const what = !same && base ? "같은 이름의 기본 템플릿이 있습니다. 덮어쓸까요? (지우면 기본 템플릿이 돌아옵니다)"
         : "'" + o.name + "'이 이미 있습니다" + (same && same.saved_at ? " (" + same.saved_at.replace("T", " ") + " 저장)" : "") + ". 덮어쓸까요?";
       if (confirm(what)) saveTpl(o, true);
-    } else saveTplBody(o, e.message);
+    } else { o.step = "form"; saveTplBody(o, e.message); }
   }
 }
 // template view (nav "4 템플릿"): list (project, mine, built-in) + the picked one's details
@@ -1133,13 +1257,13 @@ function renderTemplates() {
       S.tplQuery = e.target.value; const at = e.target.selectionStart; render();
       const el = document.querySelector('[aria-label="템플릿 검색"]'); if (el) { el.focus(); el.setSelectionRange(at, at); } } });
   const list = [...((F === "all" || F === "project") ? group("project", "프로젝트 템플릿", proj, true,
-      "아직 없습니다. [☆ 현재 탭을 템플릿으로 저장]에서 저장 위치를 \"프로젝트 템플릿\"으로 고르거나, 내 템플릿의 [→ 프로젝트 템플릿으로 복사]를 쓰세요. 팀과 공유하려면 커밋하세요.") || [] : []),
+      "아직 없습니다. [＋ 템플릿 만들기]에서 저장 위치를 \"프로젝트 템플릿\"으로 고르거나, 내 템플릿의 [→ 프로젝트 템플릿으로 복사]를 쓰세요. 팀과 공유하려면 커밋하세요.") || [] : []),
     ...((F === "all" || F === "mine") ? group("mine", "내 템플릿", mine, true) || [] : []),
     ...((F === "all" || F === "base") ? group("base", "기본 템플릿", base, !hasOwn) || [] : [])];  // the built-ins fold away once you have your own
   const empty = !list.length;
   return h("section", {},
     viewTitle(4, "템플릿", h("span", { class: "grow" }),
-      h("button", { title: "저장된 탭 하나를 템플릿으로 저장합니다", onclick: () => openSaveTpl(S.tab) }, "☆ 현재 탭을 템플릿으로 저장"),
+      h("button", { title: "저장된 탭 하나를 템플릿으로 저장합니다 (새로 만들거나 기존 템플릿을 덮어씁니다)", onclick: () => openSaveTpl(S.tab) }, "＋ 템플릿 만들기"),
       h("button", { title: "공유받은 템플릿 파일(.yaml)을 가져옵니다", onclick: openImportTpl }, "⇩ 가져오기")),
     desc("자주 쓰는 팀 구성(멤버·모델·역할 상세 prompt·flow)을 템플릿으로 저장해 두고, 고른 템플릿을 [이 프로젝트에 추가]하면 탭으로 들어옵니다."),
     h("ul", { class: "muted small tpldesc" }, h("li", {}, TPL_PROJECT_DESC), h("li", {}, TPL_USER_DESC), h("li", {}, TPL_BUILTIN_DESC),
@@ -1212,7 +1336,7 @@ function renderTplDetail() {
       t.saved_at ? "저장: " + t.saved_at.replace("T", " ") : null].filter(Boolean).join(" · ")) : null,
     h("table", { class: "tplmembers small" }, rows),
     flows.length ? h("div", {}, h("p", { class: "muted small", style: "margin:6px 0 2px" }, "flow (⚠ shell 단계는 이 PC에서 실행되는 명령입니다)"), flows) : h("p", { class: "muted small" }, "flow 없음"),
-    t.scope === "builtin" ? h("p", { class: "muted small", style: "margin-bottom:0" }, "기본 템플릿은 고칠 수 없습니다. 추가한 뒤 고치고 [☆ 현재 탭을 템플릿으로 저장]하면 내 템플릿이 됩니다.") : null,
+    t.scope === "builtin" ? h("p", { class: "muted small", style: "margin-bottom:0" }, "기본 템플릿은 고칠 수 없습니다. 추가한 뒤 고치고 [＋ 템플릿 만들기]로 저장하면 내 템플릿이 됩니다.") : null,
     h("p", { class: "row small tplactions", style: "margin-bottom:0" },
       h("button", { onclick: () => exportTpl(t) }, "⇪ 내보내기"), copyBtns, h("span", { class: "grow" }),
       t.scope === "builtin" ? null : [h("button", { onclick: rename }, "이름 바꾸기"),
@@ -1817,6 +1941,7 @@ function renderTabView(tname, t) {
   } });
   const title = viewTitle(2, "탭 · " + (t.title ? t.title + " (" + tname + ")" : tname), h("span", { class: "grow" }),
     h("button", { title: "같은 구성의 탭을 하나 더 만듭니다 (멤버 이름은 새 탭 이름이 붙어 바뀝니다)", onclick: () => openCopyTab(tname) }, "⧉ 탭 복사"),
+    h("button", { title: "이 탭의 구성을 템플릿으로 저장합니다", onclick: () => openSaveTpl(tname, true) }, "☆ 템플릿으로 저장"),
     h("button", { class: "danger", onclick: () => {
       if (!confirm("탭 '" + tname + "'을 삭제할까요?")) return;
       if (!dropSteps(allMembers(d).filter((m) => m.tab === tname).map((m) => m.name))) return;
