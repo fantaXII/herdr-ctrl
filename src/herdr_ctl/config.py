@@ -473,7 +473,7 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                 c.err(f"{tpath}.orchestrator.permission",
                       "무인 모드 탭의 orchestrator에는 opencode auto(--auto)를 쓸 수 없습니다 (승인 창이 뜨지 않음)")
             for m in agents:
-                if m.kind and m.kind != "claude":
+                if m.kind and m.kind not in ("claude", "opencode"):  # opencode: depends on its version (hctrl check)
                     c.warn(f"{tpath}.agents.{m.name}",
                            f"'{m.kind}'는 무인 응답을 지원하지 않습니다. 이 agent의 질문/승인은 사용자에게 넘어갑니다")
         policy = dict(DEFAULT_POLICY, deny=[], flood_guard=dict(DEFAULT_FLOOD_GUARD), llm_error_patterns=[])

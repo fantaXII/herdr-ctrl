@@ -1,0 +1,495 @@
+"""opencode adapters (PLAN B-0): one per major version, only what differs between versions lives here.
+
+Version first: `opencode --version` of the executable that will actually run (cached by its path, mtime and
+size), then the adapter for that major version. No adapter (2.x not implemented yet, version unknown) means
+"unattended mode not supported": nothing is installed, the agent's questions and approvals stay with the
+user, and `hctrl check`/`hctrl status` say so.
+
+An adapter owns (B-0 1~5): the plugin code it generates and how it answers (1), the config keys that load
+the plugin (2), the confirmation-dialog rules (3, orchestrator side, later), the translation of an opencode
+request into hctrl's common request format and back (4), and what the screen looks like (5).
+Everything else — question store, `hctrl _perm-hook` judgement (`policy_escalation`), who is running a
+command, intervals, late answers, summaries — is the common code in unattended.py.
+
+1.x (measured on 1.19.4, docs/unattended-probe.md): the plugin hook `permission.ask` is never called, so the
+generated plugin listens to the events `permission.asked` / `question.asked`, asks `hctrl _oc-hook`, and
+answers through the SDK client: permission once|reject, question reply|reject. "always" is never sent.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from .project import Project
+from .selfcmd import PKG_PARENT, self_cmd
+from .state import read_json, write_json
+
+ADAPTER_VERSION = 1  # part of the work agents' fingerprint: bump when the generated plugin changes
+VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+# permission kinds an orchestrator may decide (everything else, e.g. external_directory, webfetch, goes to the user)
+DECIDABLE = {"bash": "Bash", "edit": "Edit", "write": "Write", "patch": "Edit", "multiedit": "Edit"}
+FILE_PERMS = ("edit", "write", "patch", "multiedit")
+
+
+# ------------------------------------------------------------------- version
+def version_cache_path(project: Project | None = None) -> Path:
+    """One cache for every project (the executable is the same): `opencode --version` takes ~2.5 s."""
+    from .project import state_home
+    return state_home() / "opencode-version.json"
+
+
+def find_binary() -> str | None:
+    return shutil.which("opencode")
+
+
+def detect(project: Project, binary: str | None = None, run=subprocess.run) -> dict:
+    """{path, mtime, size, version, major} of the opencode that would run (version None when unknown).
+    Cached by path + mtime + size: replacing the executable re-checks."""
+    path = binary or find_binary()
+    if not path:
+        return {"path": None, "version": None, "major": None}
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return {"path": path, "version": None, "major": None}
+    cache = read_json(version_cache_path(project))
+    if isinstance(cache, dict) and cache.get("path") == real and cache.get("mtime") == st.st_mtime \
+            and cache.get("size") == st.st_size:
+        return cache
+    ver = None
+    try:
+        r = run([real, "--version"], capture_output=True, text=True, timeout=20)
+        m = VERSION_RE.search(r.stdout or "")
+        ver = m.group(0) if m else None
+    except (OSError, subprocess.SubprocessError):
+        ver = None
+    rec = {"path": real, "mtime": st.st_mtime, "size": st.st_size, "version": ver,
+           "major": int(ver.split(".")[0]) if ver else None}
+    try:
+        write_json(version_cache_path(project), rec)
+    except OSError:
+        pass
+    return rec
+
+
+def adapter_for(project: Project, binary: str | None = None):
+    """The adapter for the installed opencode, or None (unsupported: 2.x, or the version could not be read)."""
+    cls = ADAPTERS.get(detect(project, binary).get("major"))
+    return cls() if cls else None
+
+
+def support_line(project: Project, binary: str | None = None) -> tuple[bool, str]:
+    """(supported, text) for `hctrl check` / `hctrl status`."""
+    d = detect(project, binary)
+    if d.get("version") is None:
+        return False, ("opencode 버전을 확인하지 못했습니다: 무인 모드를 적용하지 않습니다 "
+                       "(opencode agent의 질문/승인은 사용자에게 넘어갑니다)")
+    if d["major"] in ADAPTERS:
+        return True, f"opencode {d['version']}: 무인 모드 지원 ({d['major']}.x)"
+    return False, (f"opencode {d['version']}: 무인 모드 미지원 (지원: {', '.join(f'{k}.x' for k in sorted(ADAPTERS))}). "
+                   "opencode agent의 질문/승인은 사용자에게 넘어갑니다")
+
+
+def support_notes(cfg, project: Project) -> list[str]:
+    """Version and support line for `hctrl check` / `hctrl status`: only when an opencode work agent sits in a tab
+    with an orchestrator (where unattended mode would matter)."""
+    if not any(m.kind == "opencode" for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents):
+        return []
+    ok, text = support_line(project)
+    return [("" if ok else "⚠ ") + text]
+
+
+# ---------------------------------------------------------------- 1.x adapter
+class OpenCodeV1:
+    major = 1
+    # screen (B-0 5): the bottom row animates (`⬝⬝■■ esc interrupt`) and counts down `[retrying in 9s attempt #3]`
+    MASK_RE = re.compile(r"esc interrupt|retrying (in \d+s )?attempt|^\s*[⬝■]+\s")
+
+    # -- 1. plugin
+    @staticmethod
+    def dir(project: Project) -> Path:
+        return project.secure_dir / "opencode"
+
+    def plugin_path(self, project: Project, m) -> Path:
+        return self.dir(project) / f"{m.name}-plugin.js"
+
+    def llm_path(self, project: Project, name: str) -> Path:
+        return self.dir(project) / f"{name}-llm.json"
+
+    def ready_path(self, project: Project, name: str) -> Path:
+        return self.dir(project) / f"{name}-ready"
+
+    def plugin_source(self, ctx, m, tab) -> str:
+        """The JS file loaded through OPENCODE_CONFIG. It lives in the private state home (never in the project or
+        ~/.config/opencode) and is rewritten at every agent start."""
+        p = ctx.project
+        hook = ["env", f"PYTHONPATH={PKG_PARENT}", *self_cmd(), "--project", str(p.root), "_oc-hook", m.name]
+        cfg = {"agent": m.name, "hook": hook, "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
+               "llm_file": str(self.llm_path(p, m.name)), "ready_file": str(self.ready_path(p, m.name)),
+               "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
+        return PLUGIN_JS.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+
+    def write_plugin(self, ctx, m, tab) -> Path:
+        path = self.plugin_path(ctx.project, m)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        src = self.plugin_source(ctx, m, tab)
+        if not path.exists() or path.read_text() != src:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(src)
+            os.replace(tmp, path)
+        try:
+            self.ready_path(ctx.project, m.name).unlink()  # a fresh start must show a fresh marker
+        except FileNotFoundError:
+            pass
+        return path
+
+    # -- 2. config keys
+    @staticmethod
+    def config_entries(plugin: Path) -> dict:
+        return {"plugin": [f"file://{plugin}"]}
+
+    # -- 3. confirmation-dialog rules (orchestrator): `hctrl auto on` always asks; every other hctrl command stays
+    # as the user's own permission config has it (last matching rule wins; these keys come after the user's)
+    ASK_PATTERNS = ("hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*")
+
+    def orch_plugin_path(self, project: Project, m) -> Path:
+        return self.dir(project) / f"{m.name}-plugin.js"
+
+    def orch_entries(self, ctx, m, tab) -> dict:
+        """OPENCODE_CONFIG keys for an opencode orchestrator: the guard plugin, the ask rules, and the /hctrl:auto command."""
+        p = ctx.project
+        block = (m.permission or "") == "auto"  # --auto answers every dialog itself: only the plugin can stop `hctrl auto on`
+        cfg = {"block_auto_on": block, "ready_file": str(self.ready_path(p, m.name)),
+               "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
+        path = self.orch_plugin_path(p, m)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        src = ORCH_PLUGIN_JS.replace("__CFG__", json.dumps(cfg))
+        if not path.exists() or path.read_text() != src:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(src)
+            os.replace(tmp, path)
+        try:
+            self.ready_path(p, m.name).unlink()
+        except FileNotFoundError:
+            pass
+        return {"plugin": [f"file://{path}"],
+                "permission": {"bash": {pat: "ask" for pat in self.ASK_PATTERNS}},
+                "command": {"hctrl:auto": {"description": "무인 모드를 켭니다 (hctrl auto on). 인자 예: approve 6h, answer 3h, approve 답변 50회 지시 40회",
+                                           "template": AUTO_COMMAND}}}
+
+    # -- 4. opencode request -> common request (and back)
+    def to_common(self, kind: str, props: dict, directory: str | None) -> dict | None:
+        """The PermissionRequest-shaped payload `unattended.run_hook` judges, or None when this request must
+        stay with the user (a kind an orchestrator does not decide)."""
+        if kind == "question":
+            items = []
+            for q in props.get("questions") or []:
+                if not isinstance(q, dict):
+                    return None
+                items.append({"question": q.get("question"), "header": q.get("header"),
+                              "multiSelect": bool(q.get("multiple")),
+                              "options": [{"label": o.get("label"), "description": o.get("description")}
+                                          for o in q.get("options") or [] if isinstance(o, dict)]})
+            return {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+                    "tool_input": {"questions": items}, "cwd": directory}
+        perm = props.get("permission")
+        tool = DECIDABLE.get(perm)
+        if tool is None:
+            return None
+        meta = props.get("metadata") if isinstance(props.get("metadata"), dict) else {}
+        pats = [x for x in props.get("patterns") or [] if isinstance(x, str)]
+        if perm == "bash":
+            cmd = meta.get("command") or (pats[0] if pats else None)
+            if not isinstance(cmd, str) or not cmd:
+                return None
+            return {"hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": {"command": cmd},
+                    "cwd": directory}
+        path = meta.get("filepath") or meta.get("path") or (pats[0] if pats else None)
+        return {"hook_event_name": "PermissionRequest", "tool_name": tool,
+                "tool_input": {"file_path": path} if path else {}, "cwd": directory}
+
+    @staticmethod
+    def from_decision(kind: str, out: str) -> dict:
+        """hctrl's decision (the claude-shaped JSON run_hook prints, "" = the user decides) -> what the plugin sends."""
+        if not out:
+            return {}
+        try:
+            dec = json.loads(out)["hookSpecificOutput"]["decision"]
+        except (ValueError, KeyError, TypeError):
+            return {}
+        allow = dec.get("behavior") == "allow"
+        if kind == "permission":
+            return {"reply": "once" if allow else "reject"}  # never "always"
+        if not allow:
+            return {"reject": True}
+        ans = (dec.get("updatedInput") or {}).get("answers") or {}
+        qs = (dec.get("updatedInput") or {}).get("questions") or []
+        try:
+            return {"answers": [[p for p in str(ans[q["question"]]).split(", ") if p] for q in qs]}
+        except (KeyError, TypeError):
+            return {}
+
+    # -- 5. LLM errors from the plugin's record
+    def llm_status(self, project: Project, name: str, since: float) -> tuple[str, str] | None:
+        """('auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
+        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume."""
+        rec = read_json(self.llm_path(project, name))
+        events = rec.get("events") if isinstance(rec, dict) else None
+        if not isinstance(events, list):
+            return None
+        last = [e for e in events if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
+        if not last:
+            return None
+        e = last[-1]
+        code, msg = e.get("statusCode"), str(e.get("message") or e.get("name") or "")
+        reason = f"{e.get('name') or 'error'} {code or ''} {msg}".strip()
+        if code in (401, 403):
+            return "auth", reason
+        if e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):
+            return "retry", reason
+        return None
+
+
+ADAPTERS = {1: OpenCodeV1}
+
+def unattended_capable(ctx, m) -> bool:
+    """Can this work agent's questions/approvals be handled by hctrl? claude (hook), or opencode whose version has an
+    adapter and whose plugin is installed for this start."""
+    if m is None or m.type != "agent":
+        return False
+    if m.kind == "claude":
+        return True
+    if m.kind == "opencode":
+        ad = adapter_for(ctx.project)
+        return ad is not None and ad.plugin_path(ctx.project, m).exists()
+    return False
+
+
+# ---------------------------------------------------------------- the hook entry (hctrl _oc-hook <agent>)
+def handle_hook(ctx, agent: str, text: str) -> str:
+    """stdin of `_oc-hook`: {"kind": "permission"|"question", "properties": {...}, "directory": "..."}.
+    Returns the JSON the plugin acts on ("{}" = leave it to the user). Never raises."""
+    from . import unattended as ua
+    try:
+        data = json.loads(text)
+        kind = data["kind"]
+        if kind not in ("permission", "question"):
+            return "{}"
+        ad = adapter_for(ctx.project)
+        if ad is None:
+            return "{}"
+        common = ad.to_common(kind, data.get("properties") or {}, data.get("directory"))
+        if common is None:
+            m = ctx.cfg.member(agent)
+            tab = ctx.cfg.tab(m.tab) if m else None
+            if tab is not None and ua.effective_mode(ctx, tab) == "approve":
+                perm = (data.get("properties") or {}).get("permission")
+                ua.audit(ctx.project, "escalated", {"agent": agent, "tab": tab.name, "tool_name": perm},
+                         reason=f"opencode 권한 종류 '{perm}'은 사용자가 처리합니다")
+            return "{}"
+        out = ua.run_hook(ctx, agent, json.dumps(common), kinds=("opencode",))
+        return json.dumps(ad.from_decision(kind, out), ensure_ascii=False)
+    except Exception:  # noqa: BLE001 - any doubt: the user's dialog stays
+        return "{}"
+
+
+AUTO_COMMAND = """사용자가 `/hctrl:auto`를 직접 실행했습니다. 무인 모드를 켜는 일만 합니다. 인자: $ARGUMENTS
+
+1. 필요한 값을 정합니다.
+   - 모드: `answer`(작업 agent의 질문에만 대신 답) 또는 `approve`(질문과 권한 승인 모두).
+   - 끝나는 기준은 하나만: 시간(`--for 1h`, 최대 24h) 또는 횟수(`--answers N --steps N`, 답변 N회·지시 N회).
+   - 인자에 모드와 기준이 모두 있으면 묻지 않고 2단계로 갑니다. 예: `approve 6h` → `hctrl auto on approve --for 6h`,
+     `answer 답변 50회 지시 40회` → `hctrl auto on answer --answers 50 --steps 40`.
+   - 일부만 있거나 인자가 없으면 모자란 것만 묻습니다. `question` 도구가 있으면 그것으로 한 번(질문 2개)에 묻고, 없으면 질문 문장으로 묻고
+     답을 기다립니다. 모드: answer / approve. 끝나는 기준: 1시간(추천) / 3시간 / 6시간 / 직접 입력(시간, 예 90m·12h, 또는 "답변 N회, 지시 N회").
+2. `hctrl auto on <모드> (--for <시간> | --answers N --steps N)`를 **한 번만** bash로 실행합니다.
+   실행 전에 "확인창이 뜹니다. 화면에서 허용해 주세요"라고 알립니다. 확인창은 hctrl이 아니라 사용자가 처리합니다.
+   거절되거나 오류가 나면 다시 시도하지 말고 그대로 보고합니다. 오류가 "권한이 auto" 때문이라면 이 창에서는 켤 수 없습니다.
+   사용자에게 "UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on …`으로 켜세요"라고 안내하고 끝냅니다 (다른 경로로 우회하지 않습니다).
+3. `hctrl auto`를 실행해 결과(모드, 남은 시간이나 예산, 폭주 감지)를 짧게 보고합니다.
+4. 이 명령에서는 그 밖의 명령을 실행하지 않습니다.
+"""
+
+# ------------------------------------------------------------------ the plugin
+PLUGIN_JS = r'''// generated by hctrl (unattended mode, opencode 1.x adapter). Rewritten at every agent start: do not edit.
+import fs from "node:fs";
+const CFG = __CFG__;
+
+const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
+const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+const modeOn = () => { const m = readJSON(CFG.mode_file); return !!m && (m.mode === "questions" || m.mode === "approve"); };
+
+function record(rec) {  // what an LLM failure looked like (hctrl's auto-resume reads it)
+  try {
+    const cur = readJSON(CFG.llm_file) || { events: [] };
+    cur.events = [...(cur.events || []), { ts: Date.now() / 1000, ...rec }].slice(-20);
+    const tmp = CFG.llm_file + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(cur));
+    fs.renameSync(tmp, CFG.llm_file);
+  } catch (e) { log("record failed: " + e); }
+}
+
+export default {
+  id: "hctrl.unattended",
+  server: async (input) => {
+    try { fs.writeFileSync(CFG.ready_file, String(Date.now() / 1000)); } catch {}
+    const waiting = new Map();  // request id -> the hctrl process that is deciding it
+
+    async function decide(kind, props) {
+      const id = props.id;
+      let proc;
+      try {
+        proc = Bun.spawn(CFG.hook, { stdin: new Blob([JSON.stringify({ kind, properties: props, directory: input.directory })]),
+                                      stdout: "pipe", stderr: "ignore", env: process.env });
+        waiting.set(id, proc);
+        const out = (await new Response(proc.stdout).text()).trim();
+        await proc.exited;
+        if (!waiting.has(id)) return;      // a person answered first (killed below)
+        waiting.delete(id);
+        const r = out ? JSON.parse(out) : {};
+        if (kind === "permission" && (r.reply === "once" || r.reply === "reject")) {  // "always" is never sent
+          const res = await input.client.postSessionIdPermissionsPermissionId({
+            path: { id: props.sessionID, permissionID: id }, body: { response: r.reply } });
+          if (res && res.error) log("permission reply: " + JSON.stringify(res.error).slice(0, 200));  // NotFound: handled on screen
+        } else if (kind === "question" && Array.isArray(r.answers)) {
+          const res = await input.client._client.post({ url: "/question/{requestID}/reply", path: { requestID: id }, body: { answers: r.answers } });
+          if (res && res.error) log("question reply: " + JSON.stringify(res.error).slice(0, 200));
+        } else if (kind === "question" && r.reject) {
+          const res = await input.client._client.post({ url: "/question/{requestID}/reject", path: { requestID: id } });
+          if (res && res.error) log("question reject: " + JSON.stringify(res.error).slice(0, 200));
+        }
+      } catch (e) {
+        log(kind + " failed: " + e);          // never stop opencode: the dialog simply stays for the user
+      } finally {
+        waiting.delete(id);
+        try { if (proc && proc.exitCode === null) proc.kill(); } catch {}
+      }
+    }
+
+    function cancel(id) {  // answered on screen (or by anyone else): stop waiting
+      const p = waiting.get(id);
+      if (p) { waiting.delete(id); try { p.kill(); } catch {} }
+    }
+
+    return {
+      event: async ({ event }) => {
+        try {
+          const t = event && event.type, p = (event && event.properties) || {};
+          if (t === "permission.asked" && modeOn()) void decide("permission", p);
+          else if (t === "question.asked" && modeOn()) void decide("question", p);
+          else if (t === "permission.replied" || t === "question.replied" || t === "question.rejected") cancel(p.requestID);
+          else if (t === "session.status" && p.status && p.status.type === "retry")
+            record({ type: "retry", attempt: p.status.attempt, message: p.status.message });
+          else if (t === "session.error" && p.error)
+            record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
+                     statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
+        } catch (e) { log("event failed: " + e); }
+      },
+    };
+  },
+};
+'''
+
+
+# the orchestrator's plugin (1.x): it answers no questions, it only keeps `hctrl auto on` behind the user.
+# A model cannot run /hctrl:auto by itself (opencode has no tool for commands), but oh-my-openagent's `skill` tool
+# tries: any non-bash tool call naming hctrl:auto is refused. For bash: the confirmation dialog comes from the ask
+# patterns `hctrl auto on*` / `hctrl * auto on*` (command fragments starting exactly with `hctrl ` or `herdr_ctl `).
+# Whatever else would run `auto on` (/usr/bin/hctrl, python3 -m herdr_ctl.cli, env X=1 hctrl, sh -c "…") would not match
+# them, and with a permissive bash default would run without any dialog, so the plugin refuses those under every
+# permission. Under --auto (every dialog answered by opencode itself) all forms are refused. `hctrl auto`,
+# `hctrl auto off` and a mere mention inside quotes (echo, grep …) are fine.
+ORCH_PLUGIN_JS = r'''// generated by hctrl (unattended mode, opencode 1.x adapter, orchestrator). Rewritten at every start: do not edit.
+import fs from "node:fs";
+const CFG = __CFG__;
+const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
+
+const AUTO_ON = /(^|[\s\/])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;   // an invocation
+const AUTO_ON_QUOTED = /(^|[\s\/(`])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;  // inside quotes, `$(` and ` start a command
+const INTERP = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "xargs", "exec", "python", "python3",
+  "node", "bun", "perl", "ruby", "php", "lua", "env", "nohup", "time", "command", "builtin", "sudo", "su", "timeout", "watch"]);
+const MENTION_OK = new Set(["echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "less", "head", "tail", "man", "which", "type", "ls", "diff", "wc"]);
+
+// split into command fragments: at unquoted ; & | newline ( ) ` and $( ; keep what was quoted apart from the rest
+function fragments(cmd) {
+  const out = [];
+  let raw = "", bare = "", quoted = "", q = null, subst = false;
+  const flush = () => { if (raw.trim()) out.push({ raw: raw.trim(), bare: bare.trim(), quoted, subst }); raw = bare = quoted = ""; subst = false; };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q === "'") { if (c === "'") { q = null; raw += c; bare += '""'; } else { raw += c; quoted += c; } continue; }
+    if (q === '"') {
+      if (c === "\\") { raw += c + (cmd[i + 1] || ""); quoted += cmd[i + 1] || ""; i++; continue; }
+      if (c === '"') { q = null; raw += c; bare += '""'; continue; }
+      if (c === "`" || (c === "$" && cmd[i + 1] === "(")) subst = true;   // runs inside double quotes
+      raw += c; quoted += c; continue;
+    }
+    if (c === "\\") { raw += c + (cmd[i + 1] || ""); bare += c + (cmd[i + 1] || ""); i++; continue; }
+    if (c === "'" || c === '"') { q = c; raw += c; continue; }
+    if (c === "$" && cmd[i + 1] === "(") { flush(); i++; continue; }
+    if (";&|\n()`".includes(c)) { flush(); continue; }
+    raw += c; bare += c;
+  }
+  flush();
+  return out;
+}
+function word(f) {   // the command word: first token that is not VAR=value, without its directory
+  for (const t of f.bare.split(/\s+/)) { if (!t || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue; return t.replace(/^.*\//, ""); }
+  return "";
+}
+// "ok" | "ask" (only the dialog form: allowed) | "refuse" (a form the dialog does not cover)
+function classify(cmd) {
+  if (!/auto\s*on/.test(cmd)) return "ok";
+  const frags = fragments(cmd);
+  const dynamic = frags.some((f) => INTERP.has(word(f)) && /auto\s+on/.test(cmd));
+  let res = "ok";
+  for (const f of frags) {
+    const direct = AUTO_ON.test(f.bare);
+    const mention = !direct && AUTO_ON_QUOTED.test(" " + f.quoted);
+    if (direct) {
+      const askForm = /^(hctrl|herdr_ctl)\s/.test(f.raw) && /^(hctrl|herdr_ctl)\s+(\S+\s+)*auto\s+on\b/.test(f.bare);
+      if (!askForm) return "refuse";
+      res = "ask";
+    } else if (mention) {
+      if (!(MENTION_OK.has(word(f)) && !f.subst && !dynamic)) return "refuse";   // sh -c "…", env -S "…", echo "…" | sh
+    }
+  }
+  return res;
+}
+
+export default {
+  id: "hctrl.orchestrator",
+  server: async () => {
+    try { fs.writeFileSync(CFG.ready_file, String(Date.now() / 1000)); } catch {}
+    return {
+      "tool.execute.before": async (input, output) => {
+        const args = JSON.stringify((output && output.args) || {});
+        if (input.tool !== "bash" && /hctrl:auto/.test(args)) {
+          log("blocked " + input.tool + " naming hctrl:auto");
+          throw new Error("hctrl: /hctrl:auto is a command only the user can run (typed in this window)");
+        }
+        if (input.tool === "bash") {
+          const cmd = String((output.args || {}).command || "");
+          const v = classify(cmd);
+          if (v === "ask" && CFG.block_auto_on) {
+            log("blocked bash (--auto): " + cmd);
+            throw new Error("hctrl: this orchestrator runs with --auto, so `hctrl auto on` cannot be confirmed here. "
+              + "Ask the user to turn it on in the UI tab screen or in a terminal.");
+          }
+          if (v === "refuse") {
+            log("blocked bash: " + cmd);
+            throw new Error("hctrl: 무인 모드는 hctrl auto on …(확인창) 형태로만 켤 수 있습니다");
+          }
+        }
+      },
+    };
+  },
+};
+'''

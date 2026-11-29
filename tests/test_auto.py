@@ -692,7 +692,7 @@ def test_opencode_orchestrator_rules_send_the_user_to_the_ui_or_terminal(tmp_pat
     from herdr_ctl.roles import render_orchestrator_rules
     ctx = oc_ctx(tmp_path)
     text = render_orchestrator_rules(ctx.project, ctx.cfg, ctx.cfg.tab("X")).read_text()
-    assert "`hctrl auto on`이 거부됩니다 (claude가 아니라 확인창을 띄울 수 없음)" in text
+    assert "`hctrl auto on`이 거부됩니다 (opencode 버전이 지원되지 않아 확인창을 띄울 수 없음)" in text  # no 1.x adapter here
     assert "UI의 탭 화면 [무인 모드 켜기]나 터미널" in text and "`/hctrl:auto`가 아니라" in text
     assert "`hctrl auto off`를 실행" in text
     # a claude orchestrator keeps pointing at /hctrl:auto

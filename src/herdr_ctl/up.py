@@ -62,6 +62,10 @@ def fingerprint(project: Project, m: Member) -> dict:
     fp = {"kind": m.kind, "model": m.model, "args": list(m.args), "permission": m.permission,
           "role": role_fingerprint(project, m) if m.is_agent else None, "type": m.type,
           "tab": m.tab, "cwd": m.cwd, "v": 2}
+    if m.kind == "opencode" and (m.type == "orch" or (m.type == "agent" and m.hooked)):
+        from .ocadapter import ADAPTER_VERSION, adapter_for
+        if adapter_for(project) is not None:
+            fp["oc"] = ADAPTER_VERSION  # the unattended-mode plugin (opencode with an adapter); absent otherwise
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
@@ -396,6 +400,23 @@ def arm_line(m: Member, shell: str, target: Path, nonce: str) -> str | None:
     return f"{line}; printf '%s%s\\n' __HC_ARM_ {nonce}"
 
 
+def opencode_plugin_entries(ctx: Ctx, m: Member) -> dict:
+    """Config keys loading hctrl's unattended-mode plugin into an opencode work agent of a tab with an orchestrator
+    (only for an opencode version that has an adapter; otherwise nothing: its questions stay with the user)."""
+    from .ocadapter import adapter_for
+    tab = ctx.cfg.tab(m.tab)
+    if m.kind != "opencode" or tab is None or tab.orchestrator is None:
+        return {}
+    ad = adapter_for(ctx.project)
+    if ad is None:
+        return {}
+    if m.type == "orch":  # the orchestrator: ask rules for `hctrl auto on`, /hctrl:auto, and a plugin guarding it
+        return ad.orch_entries(ctx, m, tab)
+    if m.type != "agent":
+        return {}
+    return ad.config_entries(ad.write_plugin(ctx, m, tab))
+
+
 def arm_pane_shell(ctx: Ctx, m: Member, pane_id: str, sealed: Path) -> bool:
     """Keep `m`'s role in its pane's shell, so it holds for a fresh conversation and for the agent
     started there by hand after an exit (verified on opencode 1.19 / Claude Code 2.1):
@@ -414,7 +435,9 @@ def arm_pane_shell(ctx: Ctx, m: Member, pane_id: str, sealed: Path) -> bool:
         target = sealed
         if m.kind == "opencode":
             target = opencode_config_path(ctx.project, m)
-            write_json(target, {"instructions": [str(sealed)]})
+            cfg = {"instructions": [str(sealed)]}
+            cfg.update(opencode_plugin_entries(ctx, m))
+            write_json(target, cfg)
         nonce = f"{time.time_ns()}"
         # leading space: kept out of history (HISTCONTROL=ignorespace)
         ctx.h.pane_run(pane_id, " " + arm_line(m, shell, target, nonce))
@@ -464,6 +487,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     elif m.kind != "claude":
         prompt = f"[hctrl] {brief} 파일을 읽고 그 역할과 규칙을 따르세요. 확인했으면 '준비됨'이라고만 답하세요."
     if prompt:
+        if m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ:
+            from .runner import wait_plugin_ready  # a first prompt typed before opencode loaded its plugins is dropped
+            wait_plugin_ready(ctx, m, time.time())
         try:
             h.agent_prompt(m.name, prompt, wait=False)
         except HerdrError:
@@ -981,6 +1007,8 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                     extra.append(prog)
                 tag = "orchestrator" if m.type == "orch" else (m.kind or "shell")
                 lines.append(f"  {m.name:<14} {tag:<12} {state:<8} " + "; ".join(extra))
+    from .ocadapter import support_notes
+    lines += support_notes(ctx.cfg, ctx.project)
     from .watch import load_pending
     pending = load_pending(ctx.project)
     if pending:

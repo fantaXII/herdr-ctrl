@@ -29,9 +29,13 @@ def progress_path(project: Project):
     return project.secure_dir / "progress.json"
 
 
-def screen_digest(text: str) -> str:
+def screen_digest(text: str, kind: str = "claude") -> str:
     """Digest of what a screen shows apart from the parts that change on their own."""
     lines = text.splitlines()
+    if kind == "opencode":
+        from .ocadapter import OpenCodeV1
+        keep = [ln.rstrip() for ln in lines if ln.strip() and not OpenCodeV1.MASK_RE.search(ln)]
+        return digest("\n".join(keep[-80:]))
     last = max((i for i, ln in enumerate(lines) if BORDER_RE.match(ln)), default=None)
     if last is not None:
         lines = lines[:last]  # the status line below the input box (usage %, toasts, hints)
@@ -71,7 +75,7 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                     continue
                 pane = (state.member(m.name) or {}).get("pane_id") or a.get("pane_id")
                 try:
-                    cur = screen_digest(h.pane_read(pane, lines=120)) if pane else None
+                    cur = screen_digest(h.pane_read(pane, lines=120), m.kind or "claude") if pane else None
                 except HerdrError:
                     continue
                 if e.get("status") != "working" or cur != e.get("hash") or cur is None:

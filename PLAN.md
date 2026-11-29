@@ -591,7 +591,7 @@ tabs:
 | approve | orchestrator | orchestrator (정책 통과 시) |
 
 - orchestrator가 없는 탭에서 off가 아닌 값을 쓰면 `hctrl check` 오류.
-- opencode 작업 agent는 훅이 없어 항상 사용자에게 넘긴다 (`hctrl check` 경고).
+- opencode 작업 agent: 훅이 없으므로 1.x는 plugin 어댑터로 처리하고(10.10), 2.x나 버전을 읽을 수 없으면 사용자에게 넘긴다 (`hctrl check`/`status` 경고).
 
 ### 10.2 질문의 종류와 감지
 
@@ -663,7 +663,7 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
 **`hctrl auto`.** `auto | auto on <answer|approve> (--for 6h | --answers N --steps N) [--tab T] [--no-flood-guard] | auto off`. CLI의 `answer`는 저장 어휘 `questions`의 별칭이다.
 - 끝나는 기준은 시간(`--for`, 기본 1시간, 1분~24시간) 또는 횟수(답변·지시, 안전 상한 24시간) 중 하나다. 구간은 `max_answers_per_ask`, 지시 횟수, 120분 상한을 대신하고, 같은 지시 반복 상한(`max_retries_per_agent`)은 유지한다.
 - 폭주 감지: 구간 안에서 `window` 동안 답변 또는 지시가 `max`를 넘으면 구간을 **종료**(off, 사유 폭주 감지)하고 그 동작을 거부한다. 일시정지/재개는 만들지 않았다.
-- 실행자: 사용자는 모든 탭, orchestrator는 자기 탭, 작업 agent와 다른 프로젝트는 거부. orchestrator 권한이 bypass이면 누구에게도 거부(설정과 실행 중 프로세스 인자 모두 확인), auto이면 orchestrator 실행자만 거부, orchestrator가 claude가 아니면(확인창용 ask 규칙이 없음) orchestrator 실행자만 거부(`off`와 상태 보기는 허용)(auto 모드 분류기가 `/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 같은 우회 형태를 확인 없이 허용할 수 있음).
+- 실행자: 사용자는 모든 탭, orchestrator는 자기 탭, 작업 agent와 다른 프로젝트는 거부. orchestrator 권한이 bypass이면 누구에게도 거부(설정과 실행 중 프로세스 인자 모두 확인), auto이면 orchestrator 실행자만 거부, orchestrator가 claude도 opencode 1.x(어댑터와 확인 규칙이 설치된 상태)도 아니면 확인창을 띄울 수 없으므로 orchestrator 실행자만 거부(`off`와 상태 보기는 허용). opencode orchestrator는 1.x 어댑터가 있고 권한이 auto(`--auto`)가 아니면 허용(auto 모드 분류기가 `/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 같은 우회 형태를 확인 없이 허용할 수 있음).
 - UI 서버는 실행자가 사용자인 경로로 같은 함수(`auto_on/auto_off/status_data`)를 호출한다(`POST /api/project/<p>/tab/<탭>/auto-on|auto-off`).
 
 **orchestrator 쪽.** claude orchestrator는 `--settings`로 `permissions.ask: [Bash(hctrl auto on:*), Bash(hctrl * auto on*), herdr_ctl 두 형태]`를 받는다(실측: `ask`는 `--allowedTools Bash(hctrl:*)`보다 우선하고 모든 권한 모드에서 확인창을 띄운다. `:*`는 리터럴 접두사라 `hctrl --project X auto on`은 `*` 형태로 따로 걸어야 한다). `--plugin-dir <secure_dir>/plugin`으로 플러그인 `hctrl`(`.claude-plugin/plugin.json`, `commands/auto.md`, `disable-model-invocation: true`)을 주입해 `/hctrl:auto`를 제공한다(플러그인 명령에는 네임스페이스가 붙는다). 명령 본문의 `!` 사전 실행은 deny 아래에서 막혀 쓰지 않는다. orchestrator 규칙에는 무인 모드 절이 항상 들어가고 "켜져 있을 때"로 적용된다.
@@ -685,6 +685,18 @@ agent 단계가 `idle`/`done`으로 끝났는데 결과 파일이 없을 때 `_l
 - 재시도 대상(`API Error`, overloaded, rate limit, too many requests, 연결 오류, 429/5xx(오류 단어와 함께), `llm_error_patterns`) → 간격 1→2→5→10→10→10분(`HC_LLM_RETRY_S`로 테스트에서 조정)에 `[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 <out>에 쓰세요`를 보낸다(재전송 금지 규칙과 충돌하지 않는 "이어서 하라"). `llm_retry_max`(기본 6)를 다 쓰면 `failed` ("LLM 오류 반복"). 대기 시간도 총 상한(step `timeout:`/`--timeout`, 기본 1시간)에 포함되고, 넘으면 `timeout`이다.
 - `working`은 진행 중이다. Claude Code 자체 재시도(`Retrying in`, 실측 약 3분, 요청 11번 뒤 `● API Error:`를 남기고 `done`)는 오류로 보지 않는다. 오류 표시가 없는 idle/done은 기존 처리(실패)다.
 - run 기록 `steps[].llm_resumes`, `answers.jsonl`(`llm_retry`, `llm_giveup`, `llm_auth`), 구간 요약에 남긴다. shell 단계는 그대로다.
+
+### 10.10 opencode 1.x 어댑터 (2026-11-29, `ocadapter.py`)
+
+버전 원칙: **버전 확인 → 그 버전의 어댑터 선택 → 없으면 미지원**. 실제로 실행될 `opencode`의 `--version`을 경로·mtime·크기로 `<state home>/opencode-version.json`에 캐시한다(한 번 묻는 데 2.5초). 지금은 1.x만 등록(`ADAPTERS = {1: OpenCodeV1}`)하고, 2.x와 버전 미확인은 어댑터 없음이라 plugin도 fingerprint 표식도 없고(질문·승인은 사용자에게) orchestrator의 `hctrl auto on`은 거부되며 `hctrl check`/`status`가 경고한다. 어댑터가 가지는 것(B-0 1~5): plugin 코드 생성, 설정 키(`plugin`, `permission.bash`, `command`), 권한 확인창 규칙, 요청 변환(opencode 권한 종류 → Bash/Edit/Write/AskUserQuestion, 응답 once/reject), 화면·오류 판별. 질문 저장소, `run_hook` 판정(`policy_escalation`), 실행자 판별, 구간, 늦은 답, 요약은 공통이다.
+
+**실측(docs/unattended-probe.md)에서 정해진 것.** `permission.ask` 훅은 1.19.4에서 호출되지 않는다 → plugin이 이벤트 `permission.asked`/`question.asked`를 받는다. 응답은 `client.postSessionIdPermissionsPermissionId({path:{id:sessionID, permissionID}, body:{response:"once"|"reject"}})`(이미 화면에서 처리했으면 PermissionNotFound)와 `client._client.post("/question/{id}/reply" {answers:[[label]]} | "/question/{id}/reject")`. 확인창은 15분 뒤에도 유지되고 응답이 먹혔다. `always`는 절대 보내지 않는다.
+
+**작업 agent.** `<secure_dir>/opencode/<agent>-plugin.js`(시작마다 다시 씀)를 agent별 `OPENCODE_CONFIG`(`<secure_dir>/opencode/<agent>.json`, 이미 brief를 `instructions`로 담음)의 `plugin`에 `file://`로 넣는다(프로젝트와 `~/.config/opencode`에는 쓰지 않음). plugin은 모드 파일이 off면 이벤트를 무시하고, 아니면 `env PYTHONPATH=… hctrl --project <root> _oc-hook <agent>`를 `Bun.spawn`으로 실행해 `{kind, properties, directory}`를 넘긴다. `_oc-hook`(`ocadapter.handle_hook`)이 공통 형식으로 바꿔 `run_hook(kinds=("opencode",))`에 넘기고 결과를 `{reply}`/`{answers}`/`{reject}`로 되돌린다. orchestrator가 결정하지 않는 권한 종류(external_directory, webfetch, task, doom_loop 등)는 처음부터 사용자에게 넘기고 `escalated`로 기록한다. 사람이 먼저 처리해 `permission.replied`/`question.replied`/`question.rejected`가 오면 plugin이 대기 프로세스를 kill한다. plugin 오류는 `<agent>-plugin.log`에만 남기고 삼킨다. plugin이 `session.error`(statusCode, isRetryable)와 `session.status retry`를 `<agent>-llm.json`에 기록하고 2-8이 그 기록을 먼저 본다(`step.sent_at` 이후의 것만, 401/403은 인증 오류, `isRetryable`·429·5xx는 재개, 그 밖은 화면 판별로). 진행 신호는 맨 아래 줄(`esc interrupt` 애니메이션, `[retrying in …]`)을 요약에서 뺀다.
+
+**준비 판정.** opencode는 plugin을 불러오기까지 20~25초 걸리고 그 전의 prompt는 버려진다. plugin이 `<agent>-ready`를 쓰고(시작마다 지움), `wait_ready_grace`가 최대 45초 + 3초를 기다린다(`HC_READY_GRACE_S`가 있으면 기존 방식).
+
+**orchestrator.** 같은 `OPENCODE_CONFIG`에 ① `permission.bash`의 `hctrl auto on*`, `hctrl * auto on*`, `herdr_ctl …` 형태를 `ask`로(다른 hctrl 규칙은 사용자의 기존 설정 그대로; 규칙 순서가 마지막 일치 우선이라 이 키들이 뒤에 온다), ② 명령 `hctrl:auto`(claude의 `auto.md`와 같은 흐름: 인자가 있으면 바로, 없으면 `question` 도구나 질문 문장으로 모드와 끝나는 기준을 묻고 `hctrl auto on`을 한 번 실행), ③ 가드 plugin(`tool.execute.before`)을 넣는다. 가드는 ⓐ bash가 아닌 도구가 `hctrl:auto`를 부르려는 시도(oh-my-openagent의 `skill` 등)를 막고, ⓑ bash에서는 명령을 `; & | 줄바꿈 ( ) ` $(`로 조각내(따옴표 안은 따로 모음) `auto on`을 실행하는 조각 중 ask 패턴(`hctrl auto on*`, `hctrl * auto on*`: 조각이 정확히 `hctrl `/`herdr_ctl `로 시작)에 걸리지 않는 형태(`/usr/bin/hctrl …`, `python3 -m herdr_ctl.cli …`, `env X=1 hctrl …`, `sh -c "…"`, `echo "…" | sh`, 따옴표 안의 `$(…)` 등)를 **권한과 관계없이** throw한다("무인 모드는 hctrl auto on …(확인창) 형태로만 켤 수 있습니다"). 사용자의 bash 기본 규칙이 allow여도 확인창 없이 켜지는 길이 없게 하려는 것이다. `hctrl auto`, `hctrl auto off`, 따옴표 안의 단순 언급(echo, grep, cat … 등 MENTION_OK 명령)은 막지 않는다. 권한이 `auto`(`--auto`: ask 규칙까지 즉시 자동 승인되므로 확인창이 없음)이면 ask 형태를 포함한 모든 `auto on` 형태를 막는다. hctrl 쪽은 opencode orchestrator의 `hctrl auto on`을 어댑터와 orchestrator plugin이 있고 권한이 auto(설정 또는 실행 중 `--auto`)가 아닐 때만 허용한다(사용자 실행자는 bypass만 거부). 규칙 문서(`roles.py`)는 종류·버전·권한에 따라 `/hctrl:auto` 안내 또는 UI·터미널 안내를 쓴다. fingerprint 표식 `oc`(작업 agent와 orchestrator 공통)로 업그레이드 후 1회 재시작이 뜬다.
 
 ## 11. 설정 화면 (`hctrl ui`, 2026-11-20 설계)
 

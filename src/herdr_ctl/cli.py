@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
+               "_worker", "_perm-hook", "_oc-hook", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
 
 class Fail(Exception):
@@ -297,7 +297,115 @@ def cmd_check(args) -> int:
         pass
     cfg, issues = check_file(project.config_path, integrations=integrations)
     print(format_issues(issues))
+    if cfg is not None:
+        from .ocadapter import support_notes
+        for line in support_notes(cfg, project):
+            print(line)
     return 1 if any(i.level == "error" for i in issues) else 0
+
+
+def cmd_update(args) -> int:
+    import urllib.error
+    from . import update
+    if _managed_pane():
+        raise ScopeError("agent 창에서는 hctrl update를 사용할 수 없습니다 (사용자 전용)")
+    try:
+        return update.run_update(check_only=args.check)
+    except update.UpdateError as e:
+        raise Fail(str(e)) from e
+    except urllib.error.HTTPError as e:
+        raise Fail(f"릴리스 파일을 받지 못했습니다 ({e.code} {e.url}). 릴리스 직후라면 잠시 뒤 다시 실행하세요") from e
+    except urllib.error.URLError as e:
+        raise Fail(f"GitHub에 연결하지 못했습니다: {e.reason}") from e
+    except OSError as e:  # e.g. no write permission on the install directory
+        raise Fail(f"설치 파일을 바꾸지 못했습니다: {e}") from e
+
+
+def cmd_update_check(args) -> int:
+    from . import update
+    update.check_now()
+    return 0
+
+
+def cmd_init(args) -> int:
+    from .init_cmd import run_init
+    if _managed_pane():
+        raise ScopeError("agent 창에서는 hctrl init을 사용할 수 없습니다 (사용자 전용)")
+    if not herdr_installed():
+        print(HERDR_INSTALL_HELP, file=sys.stderr)
+        return 1
+    project = find_project() if not args.project else find_project(Path(args.project))
+    if project is None:
+        cwd = Path(args.project or Path.cwd()).resolve()
+        project = Project(cwd.name, cwd)
+    if args.template:
+        if args.tab:
+            raise Fail("--template은 새 설정에만 씁니다. 기존 설정에 템플릿 탭을 더하려면 설정 화면의 "
+                       "[+ 템플릿에서 추가]를 쓰세요")
+        from .init_cmd import run_init_template
+        return 0 if run_init_template(project, args.template) else 1
+    ok = run_init(project, add_tab=args.tab)
+    return 0 if ok else 1
+
+
+def cmd_ui(args) -> int:
+    if _managed_pane():
+        raise ScopeError("agent 창에서는 hctrl ui를 사용할 수 없습니다 (사용자 전용)")
+    if args.name and args.name != ".":
+        start = project_by_name(args.name)
+        if start is None:
+            raise Fail(f"등록된 프로젝트 '{args.name}'이 없습니다 (hctrl --list)")
+    else:
+        start = find_project(Path(args.project) if args.project else None)
+    from .ui import run_launcher, run_settings
+    show_update_notice()
+    if os.environ.get("HERDR_ENV") == "1":
+        return run_settings(start)  # inside herdr: settings only, sessions open from a normal terminal
+    chosen = run_launcher(Path.cwd(), start=start)
+    return cmd_open(None, chosen) if chosen else 0
+
+
+SHELL_INIT = """# hctrl: after the herdr session detaches, stay in the project folder that was opened.
+hctrl() {
+  local __hc_cd __hc_rc
+  __hc_cd="$(mktemp)" || { command hctrl "$@"; return; }
+  HC_CD_FILE="$__hc_cd" command hctrl "$@"; __hc_rc=$?
+  if [ -s "$__hc_cd" ]; then cd -- "$(cat -- "$__hc_cd")" || true; fi
+  rm -f -- "$__hc_cd"
+  return $__hc_rc
+}
+"""
+
+
+def cmd_shell_init(args) -> int:
+    print(SHELL_INIT, end="")
+    return 0
+
+
+def cmd_check(args) -> int:
+    project = resolve_project(args.project)
+    integrations = None
+    try:
+        integrations = Herdr().integration_status()
+    except HerdrError:
+        pass
+    cfg, issues = check_file(project.config_path, integrations=integrations)
+    print(format_issues(issues))
+    if cfg is not None:
+        from .ocadapter import support_notes
+        for line in support_notes(cfg, project):
+            print(line)
+    return 1 if any(i.level == "error" for i in issues) else 0
+
+
+def opencode_support_notes(cfg, project) -> list[str]:
+    """The installed opencode's version and whether unattended mode supports it (only when an opencode member
+    sits in a tab with an orchestrator, where it would matter)."""
+    from . import ocadapter
+    if not any(m.kind == "opencode" for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents):
+        return []
+    ok, text = ocadapter.support_line(project)
+    return [("" if ok else "⚠ ") + text]
 
 
 def cmd_up(args) -> int:
@@ -735,6 +843,19 @@ def cmd_auto(args) -> int:
     return 0
 
 
+def cmd_oc_hook(args) -> int:
+    """opencode plugin entry (adapter 1.x): prints the JSON the plugin acts on; "{}" = leave it to the user."""
+    from . import ocadapter
+    try:
+        text = sys.stdin.read()
+        ctx = load_ctx(args)
+        print(ocadapter.handle_hook(ctx, args.agent, text))
+    except Exception as e:  # noqa: BLE001 - never loud: the dialog stays
+        print(f"hctrl _oc-hook: {e}", file=sys.stderr)
+        print("{}")
+    return 0
+
+
 def cmd_perm_hook(args) -> int:
     """claude PermissionRequest hook entry. Never fails loudly: on any doubt print nothing so the
     normal approval dialog (the user) takes over. No actor guard: HERDR_PANE_ID is the worker's."""
@@ -1156,6 +1277,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("_update-check")
     s = sub.add_parser("_perm-hook")
     s.add_argument("agent")
+    s = sub.add_parser("_oc-hook")
+    s.add_argument("agent")
     s = sub.add_parser("_worker")
     s.add_argument("id")
     s.add_argument("--resume", action="store_true")
@@ -1167,7 +1290,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
 
 

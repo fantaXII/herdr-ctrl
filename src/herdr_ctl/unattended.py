@@ -421,9 +421,18 @@ def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
     agent-editable, so the running process's own arguments count as well."""
     from .config import DANGEROUS_ARGS
     o = tab.orchestrator
-    if actor_kind == "orch" and (o.kind or "claude") != "claude":
-        # only claude gets the `permissions.ask` rule that puts a confirmation dialog in front of `hctrl auto on`
-        return f"{o.kind} orchestrator는 확인창을 띄울 수 없습니다"
+    if actor_kind == "orch":
+        kind = o.kind or "claude"
+        if kind == "opencode":
+            # opencode 1.x with its adapter gets the permission.bash ask rules (and the guard plugin); an unsupported or unknown
+            # version, or an orchestrator started before they existed, cannot confirm
+            from .ocadapter import adapter_for
+            ad = adapter_for(ctx.project)
+            if ad is None or not ad.orch_plugin_path(ctx.project, o).exists():
+                return "opencode orchestrator는 확인창을 띄울 수 없습니다 (지원하지 않는 버전이거나 재시작 전)"
+        elif kind != "claude":
+            # only claude and opencode 1.x get a rule that puts a confirmation dialog in front of `hctrl auto on`
+            return f"{kind} orchestrator는 확인창을 띄울 수 없습니다"
     bad = ("bypass", "auto") if actor_kind == "orch" else ("bypass",)
     if o.permission in bad:
         return f"설정(permission: {o.permission})"
@@ -436,7 +445,7 @@ def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
         if any(a in DANGEROUS_ARGS for a in argv):
             return "실행 중인 프로세스의 인자 (bypass)"
         mode = argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv[:-1] else None
-        if actor_kind == "orch" and mode == "auto":
+        if actor_kind == "orch" and (mode == "auto" or (o.kind == "opencode" and "--auto" in argv)):
             return "실행 중인 프로세스의 인자 (auto mode)"
     return None
 
@@ -967,7 +976,7 @@ def _valid_choice_input(ti: dict) -> bool:
     return True
 
 
-def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
+def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("claude",)) -> str:
     """PermissionRequest hook body. Returns the JSON to print, or "" to fall through to the
     normal dialog (the user). Never raises: any doubt falls through to the user."""
     from .herdr import HerdrError, agent_status
@@ -979,7 +988,7 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
         return ""
     m = ctx.cfg.member(agent)
     tab = ctx.cfg.tab(m.tab) if m else None
-    if m is None or tab is None or m.type != "agent" or m.kind != "claude":
+    if m is None or tab is None or m.type != "agent" or m.kind not in kinds:
         return ""
     mode = effective_mode(ctx, tab)
     if mode == "off":

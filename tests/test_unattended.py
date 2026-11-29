@@ -127,8 +127,10 @@ def test_config_policy_validation():
 
 def test_config_warnings_opencode_and_managed_args():
     data = base(unattended="approve")
-    data["tabs"]["T"]["agents"]["o1"] = {"kind": "opencode"}
+    data["tabs"]["T"]["agents"]["o1"] = {"kind": "gemini"}
     assert any("o1" in w and "무인 응답" in w for w in warnings(data))
+    data["tabs"]["T"]["agents"]["o1"] = {"kind": "opencode"}  # opencode: depends on its version (hctrl check / status)
+    assert not any("o1" in w and "무인 응답" in w for w in warnings(data))
     data = base()
     data["tabs"]["T"]["agents"]["a1"]["args"] = ["--permission-mode", "plan"]
     assert any("충돌" in w for w in warnings(data))

@@ -131,3 +131,33 @@ plugin/
 | 사람이 `4`(No)/거절로 처리하면 | 명령은 실행되지 않고 turn이 끝난다. 훅 프로세스는 **즉시 종료**됐다(로그에 end가 없음 = 중단됨). 훅의 늦은 `allow`도 적용되지 않았다 |
 
 결론: **성공**. 긴 timeout을 줘도 되고, 화면 확인창과 훅이 공존하며, 사람이 먼저 처리하면 훅 출력은 무시된다. 단 허용으로 처리한 경우 훅 프로세스가 스스로 끝나지 않으므로, hctrl 훅은 화면 처리를 감지(`blocked`에서 벗어남)하면 직접 종료해야 한다(기존 "화면에서 직접 처리됨" 로직).
+
+## opencode 1.x 실측 (2026-11-29)
+
+환경: opencode 1.19.4 (모델 zai/glm-4.7), oh-my-openagent(전역 plugin)와 herdr plugin(`~/.config/opencode/plugins/herdr-agent-state.js`)이 켜진 상태, herdr 0.9.5. 별도 herdr 세션 `ocprobe`(측정 후 중지), 실험 파일은 `/tmp/ocprobe/`(프로브 plugin `probe-plugin.js`, 설정 `opencode*.json`, 가짜 hctrl, 가짜 API 서버). plugin은 `OPENCODE_CONFIG`로 가리킨 설정에서만 불렀고, `~/.config/opencode`는 수정하지 않았다(파일 시각 불변). 가짜 `hctrl`은 PATH 앞에 두고 호출 기록만 남긴다.
+
+| # | 결과 |
+|---|---|
+| P1 | **`permission.ask` 훅은 1.19.4에서 호출되지 않는다.** `permission.ask`를 정의하고 `output.status`를 allow로 줘도(3회, `allevents` 포함) 호출 기록이 없고 화면 확인창이 그대로 뜬다. 대신 plugin의 `event` 훅으로 `permission.asked` 이벤트가 온다(P2). 확인창은 사용자가 처리할 때까지 떠 있고, 이벤트와 API 응답을 20초 늦춰도 기다렸다(시간 제한 관찰 못 함, 90초 이상은 측정 안 함). |
+| P2 | 이벤트 `permission.asked` = `{id, sessionID, permission:"bash", patterns:["touch …"], metadata:{command}, always:["touch *"], tool:{messageID, callID}}`, 처리되면 `permission.replied` = `{sessionID, requestID, reply:"once"\|"reject"}`. 응답 API: **`client.postSessionIdPermissionsPermissionId({path:{id:<sessionID>, permissionID:<id>}, body:{response:"once"\|"always"\|"reject"}})`** → `{data:true}`. `once`면 확인창이 닫히고 명령이 실행되며 turn이 끝난다(herdr `idle`). `reject`면 실행되지 않는다. **이미 화면에서 처리한 뒤** API를 보내면 `PermissionNotFoundError`(오류 응답, 부작용 없음) → "먼저 온 쪽이 처리" 구조가 그대로 성립한다. v1 client에는 `client.permission.*`이 없다. 대화상자 선택지: Allow once / Allow always / Reject(화면 키 `enter`=once). |
+| P3 | 선택 질문 도구 **`question`이 있다**(`tool.execute.before question`). 이벤트 `question.asked` = `{id, sessionID, questions:[{question, header, options:[{label, description}]}], tool}`, 응답 후 `question.replied` = `{sessionID, requestID, answers:[["Dog"]]}`. 화면에는 선택지 + "Type your own answer". 응답 API: **`client._client.post({url:"/question/{requestID}/reply", path:{requestID}, body:{answers:[[label]]}})`** → `true`, 질문 창이 닫히고 agent가 이어서 진행한다. (`client.question.*`은 v1 client에 없고, `serverUrl`(`http://localhost:4096/`)로의 `fetch`는 응답이 없었다 — plugin 안에서는 `client._client`를 써야 한다.) reject 경로(`/question/{id}/reject`)는 측정하지 않았다. |
+| P4 | `OPENCODE_CONFIG`가 가리키는 설정의 `"plugin": ["file:///절대경로.js"]`를 **불러온다**(`export default {id, server}` 형태). 전역 설정과 **병합**된다: oh-my-openagent(Sisyphus agent)와 herdr plugin(herdr 상태 working/blocked/idle 전환)이 함께 동작했다. 주의: opencode 시작에 약 20~25초가 걸리고(plugin 로드 시각 기준), 그 전에 보낸 prompt는 조용히 버려졌다(`agent prompt`가 성공처럼 보임, 화면에 입력 없음) — 준비 대기가 필요하다. 또 oh-my-openagent가 `--agent build`를 무시하고 Sisyphus로 뜬다. |
+| P5 | 설정 `command`의 이름 **`hctrl:auto`가 허용된다**(`hctrl-auto`도 됨). `/` 메뉴에 둘 다 보이고, `/hctrl:auto approve 6h`를 입력하면 템플릿(`$ARGUMENTS` 치환)대로 실행됐다(첫 Enter는 메뉴 선택, 둘째 Enter가 실행). plugin 훅 `command.execute.before` = `{command:"hctrl:auto", sessionID, arguments:"approve 6h"}`와 이벤트 `command.executed`가 **사용자가 입력했을 때** 온다. 모델 스스로 실행: opencode 자체에는 명령 실행 도구가 없고, oh-my-openagent의 `skill` 도구가 `hctrl:auto`를 시도했지만 자기 목록에 없어 "not found"로 끝났다. 그 시도는 `tool.execute.before skill {name:"hctrl:auto", user_message}`로 plugin에 보인다(막을 수 있음). 프로젝트 `.opencode/command/*.md`가 skill 도구에 노출되는지는 측정하지 않았다. |
+| P6 | `permission.bash = {"*":"ask", "hctrl*":"allow", "hctrl auto on*":"ask", "hctrl * auto on*":"ask"}` (뒤의 규칙이 이김). `hctrl auto`, `hctrl auto off`: **확인창 없이 실행**. `hctrl auto on approve --for 1h`: **ask**(확인창). `hctrl --project /x auto on approve`: **ask**. 절대경로 `/tmp/.../hctrl auto on`: `*` 규칙으로 ask(허용 목록 밖). `cd /tmp && hctrl auto on approve`: 하위 명령으로 쪼개 `hctrl auto on approve`가 ask. **`opencode --auto`**: ask 패턴이 있어도 `permission.asked`가 뜬 직후 `permission.replied once`가 자동으로 오고 **확인창 없이 실행**된다 → `--auto` orchestrator에서는 확인창으로 `hctrl auto on`을 막을 수 없다. 대신 plugin `tool.execute.before`에서 `throw`하면 `--auto`에서도 도구 실행이 막힌다(`hctrl --project /x auto on …`가 차단되고 모델이 "plugin 정책으로 사용자만 실행 가능"이라고 답함). |
+| P7 | plugin(opencode 프로세스) 환경에 `HERDR_PANE_ID`, `HERDR_SESSION`, `HERDR_ENV`, `HERDR_SOCKET_PATH`, 시작 시 export한 `PATH`, `OPENCODE_CONFIG`가 **보인다**. plugin에서 `Bun.spawn(["hctrl", …])`는 **12~30ms**, `` input.$`hctrl …` ``는 **12~63ms**에 끝난다. |
+| P8 | 가짜 서버(zai `baseURL`을 `http://127.0.0.1:<포트>/v1`로 덮어씀)로 529/429/500 재현. **재시도 중**: herdr 상태 `working`, 화면 하단 줄이 `<■⬝ 애니메이션> Provider is overloaded [retrying in 9s attempt #3]  esc interrupt`로 1초마다 카운트다운(429/500도 같은 방식). 재시도 간격 1s, 2s, 9s, 14s, 37s로 **총 6번 요청(5번 재시도), 약 75초** 뒤 포기한다. plugin 이벤트: `session.status {type:"retry", attempt, message, next}` → 소진 후 **`session.error {error:{name:"APIError", data:{message, statusCode:529, isRetryable:true, …}}}`** → `session.status idle`. 종료 화면은 `API Error:` 접두사 없이 대화 영역에 `┃  Overloaded` / `┃  Rate limit reached for requests` / `┃  The server had an error while processing your request`만 남고 herdr 상태는 **idle(529) 또는 done(429, 500)**. 응답이 없을 때(hang)는 상태 `working`, 화면에서 움직이는 곳은 맨 아래 줄의 `⬝⬝⬝■ esc interrupt` 애니메이션 한 곳뿐이었다(몇 초 뒤에는 정지). |
+
+### 정리 (설계에 쓸 수 있는 것)
+- 권한 질문은 `permission.ask` 훅이 아니라 **`permission.asked` 이벤트 + 응답 API**로 다룬다. plugin이 이벤트를 받아 hctrl(`Bun.spawn`)에 묻고, 답이 오면 `once`/`reject`를 API로 보낸다. 사람이 먼저 화면에서 처리하면 API가 `PermissionNotFoundError`로 끝나고 `permission.replied` 이벤트도 오므로 plugin은 대기를 접으면 된다. 선택 질문도 같은 방식(`question.asked` → `/question/{id}/reply`).
+- 확인창 보장: `--auto`가 아닌 권한에서는 bash 패턴 ask로 충분하다(변형 포함). `--auto`는 확인창이 없으므로 plugin의 `tool.execute.before` 차단이 필요하다.
+- LLM 오류: 화면 문구가 약하므로(`┃  <provider 메시지>`) plugin 이벤트(`session.status retry`, `session.error`의 `statusCode`·`isRetryable`)를 쓰는 편이 정확하다.
+- 진행 신호: 맨 아래 줄(`esc interrupt` 애니메이션과 `[retrying in …]`)을 요약에서 뺀다.
+
+### opencode 1.x 추가 실측: 15분 늦은 답과 question reject (2026-11-29)
+
+환경은 위와 같다(opencode 1.19.4, 별도 herdr 세션 `ocprobe`, 측정 후 중지).
+
+| 확인 | 결과 |
+|---|---|
+| 답을 **15분** 늦게 주면 확인창이 유지되고 API가 먹히는가 | **예**. `permission.asked`(23:06:00) 뒤 plugin이 900초 후 `client.postSessionIdPermissionsPermissionId({…, body:{response:"once"}})`를 보냈고 `{data:true}`, `permission.replied reply:once`, 명령이 실행됐다. 그 15분 동안 herdr 상태는 `blocked`, 확인창은 그대로였다(시간 제한 없음). |
+| question reject 경로 | `client._client.post({url:"/question/{requestID}/reject", path:{requestID}})` — **본문 없이** → `true`. 이벤트 `question.rejected {sessionID, requestID}`, 질문 창이 닫히고 agent는 질문이 거절된 것으로 보고 `idle`로 돌아갔다. |

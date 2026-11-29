@@ -37,11 +37,34 @@ def ready_grace_s(kind: str | None = None) -> float:
     return READY_GRACE_BY_KIND.get(kind or "", READY_GRACE_S)
 
 
+PLUGIN_READY_MAX_S = 45.0  # opencode loads its plugins for ~20-25 s; keys typed before are dropped
+PLUGIN_READY_EXTRA_S = 3.0
+
+
+def wait_plugin_ready(ctx, m, started: float) -> bool:
+    """opencode with hctrl's plugin: wait for the plugin's ready marker (written when opencode has loaded it),
+    then a few seconds more for the prompt to be read. False when this agent has no such plugin."""
+    from .ocadapter import adapter_for
+    ad = adapter_for(ctx.project)
+    if ad is None or not ad.plugin_path(ctx.project, m).exists():
+        return False
+    marker = ad.ready_path(ctx.project, m.name)
+    end = started + PLUGIN_READY_MAX_S
+    while time.time() < end:
+        if marker.exists():  # removed when the plugin file was (re)written for this start; created when opencode loaded it
+            time.sleep(PLUGIN_READY_EXTRA_S)
+            return True
+        time.sleep(0.5)
+    return True
+
+
 def wait_ready_grace(ctx, name: str) -> None:
     """Sleep out what is left of `name`'s ready grace after hctrl started it."""
     started = (ctx.state.member(name) or {}).get("started_at")
     if started:
         m = ctx.cfg.member(name)
+        if m and m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ and wait_plugin_ready(ctx, m, started):
+            return
         wait_s = ready_grace_s(m.kind if m else None) - (time.time() - started)
         if wait_s > 0:
             time.sleep(wait_s)
@@ -247,6 +270,7 @@ class Runner:
             if last_error:
                 parts.append(f"[hctrl] 이전 시도가 실패했습니다. 원인: {last_error}")
             deadline = time.time() + timeout_ms / 1000
+            step["sent_at"] = time.time()  # LLM errors older than this prompt are not about it
             blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms)
             if err:
                 return err
@@ -315,7 +339,8 @@ class Runner:
         for them to answer on screen. Returns None once the agent leaves `blocked`, else the final
         (status, error). Tabs without unattended mode keep the old behaviour: blocked is final."""
         m = self.ctx.cfg.member(name)
-        if self._tab_mode(name) == "off" or not m or m.kind != "claude":
+        from .ocadapter import unattended_capable
+        if self._tab_mode(name) == "off" or not unattended_capable(self.ctx, m):
             return "blocked", f"agent '{name}'가 승인 대기 중입니다"
         grace_end = time.time() + ua.hook_grace_s()
         told = False
@@ -520,7 +545,14 @@ class Runner:
             screen = self.h.pane_read(rec["pane_id"], lines=80)
         except (HerdrError, KeyError, TypeError):
             return None
-        hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
+        hit = None
+        from .ocadapter import adapter_for
+        m = self.ctx.cfg.member(name)
+        ad = adapter_for(self.ctx.project) if m and m.kind == "opencode" else None
+        if ad is not None:  # opencode: the plugin's record (statusCode, isRetryable) is exact; the screen only shows the message
+            hit = ad.llm_status(self.project, name, float(step.get("sent_at") or 0) - 5)
+        if hit is None:
+            hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
         if hit is None:
             return None
         kind, reason = hit
@@ -553,6 +585,7 @@ class Runner:
         self._save()
         ua.audit(self.project, "llm_retry", who, n=len(done), reason=reason[:200], wait_s=wait)
         text = f"[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 {out}에 쓰세요"
+        step["sent_at"] = time.time()
         blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000))
         if err:
             return "final", err[0], err[1]
