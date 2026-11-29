@@ -269,6 +269,7 @@ details.adv .advsum { font-weight: 400; color: var(--orch); margin-left: 6px; }
 .badge.dirty { color: var(--dirty); }
 .issues li { cursor: pointer; } .issues li:hover { text-decoration: underline; }
 .issues .ihead { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
+.issues .ihead.has-err { color: var(--err); font-weight: 800; }
 body.nohelp .desc, body.nohelp .form > .hint, body.nohelp .legend, body.nohelp .qhint { display: none; }
 body.nohelp .form { grid-template-columns: max-content minmax(180px, 420px); }
 @media (max-width: 760px) { body.nohelp .form { grid-template-columns: minmax(0, 1fr); } }
@@ -366,7 +367,7 @@ const TAB_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$/;
 // -------------------------------------------------------------------- state
 const S = { roles: {}, tabOrigin: {}, pending: [], mode: "launcher", cwd: "", models: null, project: null, data: null, saved: null, version: null,
             running: false, tab: null, issues: [], checkTimer: null, checkSeq: 0,
-            view: "tab", adv: new Set(), issuesOpen: true,
+            view: "tab", adv: new Set(), issuesOpen: false,
             draftJson: null, draftAt: null, ackWarn: "[]",
             wizard: false };  // wizard: first setup (no config.yaml when opened) → step bar at the bottom  // ackWarn: warnings the user already accepted  // draft: unfinished settings kept outside config.yaml
 // per-viewer convenience only: whether the long explanations are shown
@@ -654,16 +655,53 @@ function renderHeader() {
       dirty() ? "저장하고 세션 열기" : "세션 열기") : null].filter(Boolean));
 }
 
+// same level + same message on different paths is one line: "⚠ coder, tester: message" (full paths stay in the title)
+function issueName(path) {
+  const parts = String(path).replace(/\[(\d+)\]/g, ".$1").split(".");
+  const m = parts.findIndex((x, i) => i >= 2 && (x === "agents" || x === "shells"));
+  if (m >= 0 && parts[m + 1]) return parts[m + 1];
+  if (parts[0] === "tabs" && parts[2] === "orchestrator") return "orchestrator";
+  return parts.length > 1 ? parts[parts.length - 2] : parts[0];
+}
+function groupIssues(issues) {
+  const groups = [], byKey = new Map();
+  for (const i of issues) {
+    const key = i.level + "\u0000" + i.message;
+    let g = byKey.get(key);
+    if (!g) { g = { level: i.level, message: i.message, paths: [], names: [], tabs: new Set() }; byKey.set(key, g); groups.push(g); }
+    g.paths.push(String(i.path));
+    const tab = (String(i.path).match(/^tabs\.([^.\[]+)/) || [])[1];
+    if (tab) g.tabs.add(tab);
+  }
+  for (const g of groups) {
+    const many = g.tabs.size > 1;  // names alone would be ambiguous across tabs
+    g.names = g.paths.map((p) => {
+      const n = issueName(p), tab = (p.match(/^tabs\.([^.\[]+)/) || [])[1];
+      return many && tab ? tab + "/" + n : n;
+    });
+    g.names = g.names.filter((n, k) => g.names.indexOf(n) === k);
+    g.first = g.paths[0];
+    g.text = g.paths.length === 1 ? g.paths[0] + ": " + g.message : g.names.join(", ") + ": " + g.message;
+    g.title = g.paths.length === 1 ? "" : g.paths.join("\n");
+  }
+  return groups;
+}
+// "(이 탭 K)" for the tab / flow screen being looked at; no brackets elsewhere
+function issueScope() {
+  if (S.view === "tab" && S.tab) return " (이 탭 " + issuesUnder("tabs." + S.tab).length + ")";
+  if (S.view === "flows") return " (flow " + issuesUnder("flows").length + ")";
+  return "";
+}
 function renderIssues() {
   const box = $("issues");
   if (!S.issues.length) { box.classList.add("hidden"); return; }
   box.classList.remove("hidden");
   const nErr = S.issues.filter((i) => i.level === "error").length;
-  box.replaceChildren(h("div", { class: "ihead", onclick: () => { S.issuesOpen = !S.issuesOpen; renderIssues(); } },
+  box.replaceChildren(h("div", { class: "ihead" + (nErr ? " has-err" : ""), onclick: () => { S.issuesOpen = !S.issuesOpen; renderIssues(); } },
       h("span", { class: "dot " + (nErr ? "err" : "warn") }),
-      "검사 결과 · 오류 " + nErr + " · 경고 " + (S.issues.length - nErr), h("span", { class: "muted small" }, S.issuesOpen ? "▾ 접기" : "▸ 펼치기")),
-    S.issuesOpen ? h("ul", {}, S.issues.map((i) => h("li", { class: i.level, title: "눌러서 해당 위치로 이동", onclick: () => goIssue(i.path) },
-      (i.level === "error" ? "✘ " : "⚠ ") + i.path + ": " + i.message))) : null);
+      "검사 결과 · 오류 " + nErr + " · 경고 " + (S.issues.length - nErr) + issueScope(), h("span", { class: "muted small" }, S.issuesOpen ? "▾ 접기" : "▸ 펼치기")),
+    S.issuesOpen ? h("ul", {}, groupIssues(S.issues).map((g) => h("li", { class: g.level, title: (g.title ? g.title + "\n" : "") + "눌러서 해당 위치로 이동", onclick: () => goIssue(g.first) },
+      (g.level === "error" ? "✘ " : "⚠ ") + g.text))) : null);
 }
 function goIssue(path) {
   const m = String(path).match(/^(tabs|flows)\.([^.\[]+)/);
@@ -684,12 +722,13 @@ function markFor(prefix) {
   return h("span", { class: "mark " + lvl, title: hit.map(issueLine).join("\n") }, lvl === "err" ? "✘" : "⚠");
 }
 // the messages themselves, for a whole tab or flow (no hovering needed)
-function issueList(prefix) {
-  const hit = issuesUnder(prefix);
+function issueList(prefix, hit = issuesUnder(prefix)) {
   if (!hit.length) return null;
   return h("div", { class: "notice ilist" }, h("b", {}, "검사 결과"),
-    h("ul", {}, hit.map((i) => h("li", { class: i.level }, issueLine(i)))));
+    h("ul", {}, groupIssues(hit).map((g) => h("li", { class: g.level, title: g.title }, (g.level === "error" ? "✘ " : "⚠ ") + g.text))));
 }
+// project screen: what is not under tabs. / flows. (session, ...) has no other screen to show it
+const otherIssues = () => S.issues.filter((i) => !/^(tabs|flows)(\.|\[|$)/.test(String(i.path)));
 const warningKey = (issues) => JSON.stringify(issues.filter((i) => i.level === "warning").map(issueLine));
 
 async function save() {
@@ -2081,7 +2120,7 @@ function renderProject() {
       flows.length ? "flow " + flows.length + "개: " + flows.join(", ") : "flow 없음 (선택)",
       h("span", { class: "grow" }),
       ids.length ? h("button", { class: "primary", onclick: () => go("tab", ids[0]) }, "다음: ② 탭 구성 →") : null));
-  return h("div", {}, viewTitle(1, "프로젝트", h("span", { class: "muted small" }, S.root)), top, over);
+  return h("div", {}, viewTitle(1, "프로젝트", h("span", { class: "muted small" }, S.root)), issueList("", otherIssues()), top, over);
 }
 
 function addTab() {
