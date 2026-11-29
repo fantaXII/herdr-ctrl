@@ -69,15 +69,20 @@ def live_project(tmp_path_factory):
 PYZ = os.environ.get("HC_TEST_PYZ")  # e.g. dist/hctrl.pyz: run the same end-to-end against the zipapp
 
 
+# The child runs under the real herdr pane's ancestry (pytest itself may run inside one), and its pane is
+# registered in the REAL registry as another project's agent → "foreign", refused. The registry location is
+# deliberately not env-configurable, so the child points it at an empty dir itself (same hook the unit tests use).
+CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; import herdr_ctl.project as p; "
+         "p.STATE_HOME_OVERRIDE = Path(sys.argv[2]); from herdr_ctl.cli import main; sys.exit(main(sys.argv[3:]))")
+
+
 def hctrl(root, *args, timeout=60):
     env = dict(os.environ)
     env["HC_CONFIG_HOME"] = str(root / ".cfghome")
-    if PYZ:
-        cmd = [sys.executable, str(Path(PYZ).resolve())]
-    else:
-        env["PYTHONPATH"] = SRC
-        cmd = [sys.executable, "-m", "herdr_ctl.cli"]
-    return subprocess.run([*cmd, "--project", str(root), *args],
+    if not PYZ:
+        env["PYTHONPATH"] = SRC  # the control pane's watcher is started from this environment
+    code = str(Path(PYZ).resolve()) if PYZ else SRC
+    return subprocess.run([sys.executable, "-c", CHILD, code, str(root / ".statehome"), "--project", str(root), *args],
                           capture_output=True, text=True, env=env, timeout=timeout, cwd=str(root))
 
 

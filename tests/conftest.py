@@ -65,9 +65,10 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))  # never read the real opencode db
     # actor = own env only: pytest itself may run inside a herdr pane
     monkeypatch.setattr(orchestrator_mod, "_ancestor_envs", lambda max_depth=30: iter(()))
+    monkeypatch.chdir(tmp_path)  # never resolve THIS repository's own (live) hctrl project from the cwd
     monkeypatch.setenv("HC_READY_GRACE_S", "0")
     monkeypatch.setenv("HC_STALL_WATCH_S", "0")
-    for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_ACTOR_PANE", "HC_PROJECT"):
+    for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_SESSION", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HC_ACTOR_PANE", "HC_PROJECT"):
         monkeypatch.delenv(k, raising=False)
 
 
