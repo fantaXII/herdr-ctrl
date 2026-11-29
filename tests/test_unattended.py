@@ -114,6 +114,8 @@ def test_config_policy_validation():
     assert not errors(base(unattended_policy={"answer_timeout": "5m", "max_answers_per_ask": 5, "deny": ["rm -rf"]}))
     cfg, _ = check_data(base(unattended_policy={"answer_timeout": "5m"}), which=lambda _: "/x")
     assert cfg.tabs[0].policy["answer_timeout"] == 300
+    cfg, _ = check_data(base(), which=lambda _: "/x")
+    assert cfg.tabs[0].policy["answer_timeout"] == 600  # default: 10 minutes
     assert errors(base(unattended_policy={"answer_timeout": "1s"}))
     assert errors(base(unattended_policy={"answer_timeout": "soon"}))
     assert errors(base(unattended_policy={"max_answers_per_ask": -1}))
@@ -156,34 +158,39 @@ def test_permission_args_are_explicit():
 def test_hook_injected_only_for_claude_workers(tmp_path):
     ctx = make(tmp_path, "questions")
     starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
-    assert "--settings" not in starts["x-orch"] and "--settings" not in starts["y1"]
+    assert "--settings" not in starts["y1"] and "--plugin-dir" not in starts["x1"]
     i = starts["x1"].index("--settings")
     path = Path(starts["x1"][i + 1])
     assert ctx.project.root not in path.parents  # outside every agent cwd
     data = json.loads(path.read_text())
     entry = data["hooks"]["PermissionRequest"][0]
-    assert entry["matcher"] == "AskUserQuestion"
+    assert entry["matcher"] == "*"  # always `*`: the runtime mode decides per request (PLAN 2-2)
     hook = entry["hooks"][0]
     assert "_perm-hook x1" in hook["command"] and str(ctx.project.root) in hook["command"]
-    assert hook["timeout"] == 30 + 60
+    assert hook["timeout"] == 1800 + 60  # max(answer_timeout, answer_work_timeout) + 60
 
 
 def test_hook_matcher_approve_and_off(tmp_path):
     ctx = make(tmp_path / "a", "approve")
     path = ctx.project.secure_dir / "hooks" / "x1.json"
     assert json.loads(path.read_text())["hooks"]["PermissionRequest"][0]["matcher"] == "*"
-    ctx = make(tmp_path / "o", "off")
-    assert not any("--settings" in c[4] for c in ctx.h.calls if c[0] == "agent_start")
+    ctx = make(tmp_path / "o", "off")  # installed even when off: `hctrl auto on` needs no restart
+    starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
+    assert "--settings" in starts["x1"] and "--settings" not in starts["y1"]
 
 
-def test_fingerprint_and_mode_change_needs_restart(tmp_path):
+def test_fingerprint_has_hook_marker_not_mode(tmp_path):
     ctx = make(tmp_path, "off")
-    assert "unattended" not in fingerprint(ctx.project, ctx.cfg.member("x1"))
+    fp = fingerprint(ctx.project, ctx.cfg.member("x1"))
+    assert "unattended" not in fp and fp["hook"] == ua.HOOK_VERSION
+    assert "hook" not in fingerprint(ctx.project, ctx.cfg.member("y1"))  # no orchestrator: no hook
     ctx.project.config_path.write_text(textwrap.dedent(CFG.replace("@MODE@", "questions")))
     ctx2 = make_ctx(ctx.project, ctx.h)
-    changed = {c.name: c for c in detect(ctx2)}
-    assert changed["x1"].type == "restart" and "unattended" in changed["x1"].detail
-    assert "y1" not in changed and "x-orch" not in changed
+    assert not detect(ctx2)  # the mode is runtime state now: no restart for a mode change
+    # an agent started before the always-on hook existed restarts once
+    applied = ctx2.state["applied"]["x1"]
+    applied.pop("hook")
+    assert {c.name: c.type for c in detect(ctx2)} == {"x1": "restart"}
 
 
 def test_briefs_and_rules(tmp_path):
@@ -191,10 +198,13 @@ def test_briefs_and_rules(tmp_path):
     brief = render_agent_brief(ctx.project, ctx.cfg, ctx.cfg.member("x1")).read_text()
     assert "## QUESTION" in brief
     rules = render_orchestrator_rules(ctx.project, ctx.cfg, ctx.cfg.tab("X")).read_text()
-    assert "무인 모드 (approve)" in rules and "hctrl answer" in rules and "deny" in rules
-    ctx = make(tmp_path / "off", "off")
+    assert "## 무인 모드 (켜져 있을 때)" in rules and "시작 기본 모드: approve" in rules
+    assert "hctrl answer" in rules and "deny" in rules
+    ctx = make(tmp_path / "off", "off")  # the section is always there: the mode is switched at run time
     rules = render_orchestrator_rules(ctx.project, ctx.cfg, ctx.cfg.tab("X")).read_text()
-    assert "무인 모드" not in rules and "자동으로 승인하지 않습니다" in rules
+    assert "시작 기본 모드: off" in rules and "/hctrl:auto" in rules and "자동으로 승인하지 않고" in rules
+    assert "직접 `hctrl auto on`을 실행하지 말고" in rules and "`hctrl auto off`를 실행" in rules
+    assert "바로 `hctrl pending`을 실행" in rules and "구간의 시간 또는 횟수 예산" in rules
 
 
 def test_ask_budget_outside_project(actx):

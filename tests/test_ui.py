@@ -806,3 +806,84 @@ def test_tab_status_finish_reopen_and_restart_from_ui(client, tmp_path, herdr):
     assert st == 200 and "X" not in res["tabs"] and "X" not in _y.safe_load(p.config_path.read_text())["tabs"]
     assert client.json("POST", "/api/project/projA/tab/Y/finish", {"mode": "nope"})[0] == 400
     assert client.json("POST", "/api/project/projA/tab/X/finish", {"mode": "close"})[0] == 404
+
+
+def test_unattended_policy_saves_and_bad_values_are_refused(client, tmp_path):
+    p = make_project(tmp_path)
+    register("projA", p.root)
+    _, cfg = client.json("GET", "/api/project/projA")
+    tab = cfg["data"]["tabs"]["X"]
+    tab["unattended_policy"] = {"answer_timeout": "10m", "max_answers_per_ask": 5, "deny": ["rm -rf", "git push"]}
+    st, res = client.json("POST", "/api/project/projA/check", {"data": cfg["data"]})
+    assert st == 200 and not [i for i in res["issues"] if "unattended_policy" in i["path"]]
+    for key, bad in (("answer_timeout", "5초"), ("answer_timeout", "1d"), ("max_answers_per_ask", "x"), ("max_answers_per_ask", -1), ("deny", [""])):
+        tab["unattended_policy"] = {key: bad}
+        _, res = client.json("POST", "/api/project/projA/check", {"data": cfg["data"]})
+        assert any(i["path"].endswith("unattended_policy." + key) and i["level"] == "error" for i in res["issues"]), (key, bad)
+    tab["unattended_policy"] = {"answer_timeout": "10m", "max_answers_per_ask": 5, "deny": ["rm -rf"]}
+    st, _ = client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": cfg["version"]})
+    assert st == 200
+    assert yaml.safe_load(p.config_path.read_text())["tabs"]["X"]["unattended_policy"] == {"answer_timeout": "10m", "max_answers_per_ask": 5, "deny": ["rm -rf"]}
+
+
+def test_ui_tab_unattended_status_on_off_and_start_mode_sync(client, tmp_path, herdr):
+    """The tab screen's 무인 모드 card: status, on/off as the user (same functions as `hctrl auto`), and a saved
+    start mode reaching the runtime file at once (only while it is still the config's own)."""
+    from herdr_ctl import unattended as ua
+    from herdr_ctl.up import up
+    from conftest import make_ctx
+    p = make_project(tmp_path)
+    register("projA", p.root)
+    h = herdr("projA")
+    up(make_ctx(p, h), start_watch=False)
+    herdr.running = {"projA"}
+    st, res = client.json("GET", "/api/project/projA/tabs")
+    assert res["tabs"]["X"]["auto"]["mode"] == "off" and res["tabs"]["Y"]["auto"] is None  # Y: no orchestrator
+    h.agents["x1"].status = "working"
+    h._pane(h.agents["x1"].pane_id).output = "● 작업 중\n"
+    st, res = client.json("GET", "/api/project/projA/tabs")
+    assert {m["name"]: m["progress"] for m in res["tabs"]["X"]["members"]}["x1"].startswith("마지막 변화")
+    assert res["tabs"]["X"]["auto"]["progress"]["x1"].startswith("마지막 변화")
+    h.agents["x1"].status = "idle"
+    st, res = client.json("POST", "/api/project/projA/tab/X/auto-on", {"mode": "approve", "for": "2h"})
+    a = res["tabs"]["X"]["auto"]
+    assert st == 200 and a["mode"] == "approve" and a["interval"] and a["kind"] == "time" and 7100 < a["left_s"] <= 7200
+    assert ua.read_mode(p, "X")["set_by"] == "user"
+    assert client.json("POST", "/api/project/projA/tab/X/auto-on", {"mode": "approve", "for": "1h", "answers": 3})[0] == 400
+    assert client.json("POST", "/api/project/projA/tab/X/auto-on", {"mode": "bogus"})[0] == 400
+    assert client.json("POST", "/api/project/projA/tab/X/auto-on", {"mode": "answer", "answers": 0})[0] == 400
+    assert client.json("POST", "/api/project/projA/tab/Y/auto-on", {"mode": "answer"})[0] == 409  # no orchestrator
+    st, res = client.json("POST", "/api/project/projA/tab/X/auto-on", {"mode": "answer", "answers": 5, "steps": 4, "flood_guard": False})
+    a = res["tabs"]["X"]["auto"]
+    assert a["kind"] == "count" and a["budget"] == {"answers": 5, "steps": 4} and a["flood_guard"] is None
+    # saving a different start mode while an interval runs leaves the interval alone
+    _, cfg = client.json("GET", "/api/project/projA")
+    cfg["data"]["tabs"]["X"]["unattended"] = "questions"
+    st, saved = client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": cfg["version"]})
+    assert st == 200 and ua.read_mode(p, "X")["interval"] and ua.read_mode(p, "X")["mode"] == "questions" and ua.read_mode(p, "X")["kind"] == "count"
+    st, res = client.json("POST", "/api/project/projA/tab/X/auto-off", {})
+    assert st == 200 and "껐습니다" in res["lines"][0] and res["tabs"]["X"]["auto"]["mode"] == "off"
+    # off by `hctrl auto` is the user's decision: the saved start mode does not undo it
+    cfg["data"]["tabs"]["X"]["unattended"] = "approve"
+    _, cfg2 = client.json("GET", "/api/project/projA")
+    cfg["version"] = cfg2["version"]
+    client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": cfg["version"]})
+    assert ua.effective_mode(make_ctx(p, h), make_ctx(p, h).cfg.tab("X")) == "off"
+
+
+def test_ui_saved_start_mode_reaches_a_config_default_runtime_file(client, tmp_path):
+    from herdr_ctl import unattended as ua
+    p = make_project(tmp_path)
+    register("projA", p.root)
+    _, cfg = client.json("GET", "/api/project/projA")
+    cfg["data"]["tabs"]["X"]["unattended"] = "questions"
+    st, saved = client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": cfg["version"]})
+    assert st == 200
+    m = ua.read_mode(p, "X")
+    assert m["mode"] == "questions" and m["set_by"] == "config" and p.root not in ua.mode_path(p, "X").parents
+    cfg["data"]["tabs"]["X"]["unattended"] = "approve"
+    cfg["data"]["tabs"]["X"]["unattended_policy"] = {"answer_work_timeout": "45m", "flood_guard": {"window": "5m", "max": 9}}
+    st, saved = client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": saved["version"]})
+    assert st == 200 and ua.read_mode(p, "X")["mode"] == "approve"
+    cfg["data"]["tabs"]["X"]["unattended_policy"] = {"flood_guard": False}
+    assert client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": saved["version"]})[0] == 200

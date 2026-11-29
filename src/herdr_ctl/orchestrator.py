@@ -396,34 +396,48 @@ def enforce(ctx, actor: Actor, targets: list[str], prompt: str | None) -> None:
         raise ScopeError(f"다른 탭의 agent에게는 지시할 수 없습니다: {', '.join(foreign)}")
     if actor.name in targets:
         raise ScopeError("orchestrator 자신에게는 지시할 수 없습니다")
+    from . import unattended as ua
     path = _budget_path(ctx, tab)
+    interval = ua.interval_state(ctx, tab)  # an `hctrl auto on` interval's own budget replaces the per-ask caps
     with _budget_lock(ctx, tab):  # parallel tool calls must not both pass the same budget check
         budget = _budget(ctx, tab)
         lim = tab.limits
-        minutes = _orch_minutes(ctx, actor, budget["started"])
-        if budget["steps"] >= lim["max_steps_per_ask"]:
-            _limit(ctx, tab, f"hctrl ask 1회당 지시 상한 {lim['max_steps_per_ask']}회에 도달했습니다")
-        if minutes >= lim["max_minutes_per_ask"]:
-            _limit(ctx, tab, f"hctrl ask 1회당 시간 상한 {lim['max_minutes_per_ask']}분에 도달했습니다")
+        if not interval:
+            minutes = _orch_minutes(ctx, actor, budget["started"])
+            if budget["steps"] >= lim["max_steps_per_ask"]:
+                _limit(ctx, tab, f"hctrl ask 1회당 지시 상한 {lim['max_steps_per_ask']}회에 도달했습니다")
+            if minutes >= lim["max_minutes_per_ask"]:
+                _limit(ctx, tab, f"hctrl ask 1회당 시간 상한 {lim['max_minutes_per_ask']}분에 도달했습니다")
         if prompt is not None:
             for t in targets:
                 key = f"{t}:{digest(prompt.strip())}"
                 if budget["repeats"].get(key, 0) >= lim["max_retries_per_agent"]:
                     _limit(ctx, tab, f"'{t}'에게 같은 지시를 {lim['max_retries_per_agent']}회 반복했습니다")
                 budget["repeats"][key] = budget["repeats"].get(key, 0) + 1
+        if interval:
+            flood = ua.note_use(ctx, tab, "steps")
+            if flood:
+                _limit(ctx, tab, flood)
         budget["steps"] += 1
         write_json(path, budget)
 
 
 def consume_answer(ctx, actor: Actor, tab: TabCfg) -> None:
-    """Count one `hctrl answer` by an orchestrator against max_answers_per_ask (hctrl enforces it)."""
+    """Count one `hctrl answer` by an orchestrator against max_answers_per_ask (hctrl enforces it);
+    inside an `hctrl auto on` interval its own budget and flood guard apply instead."""
+    from . import unattended as ua
+    interval = ua.interval_state(ctx, tab)
     path = _budget_path(ctx, tab)
     with _budget_lock(ctx, tab):
         budget = _budget(ctx, tab)
         used = budget.get("answers", 0)
-        cap = tab.policy["max_answers_per_ask"]
-        if used >= cap:
+        cap = ua.runtime_policy(ctx, tab)["max_answers_per_ask"]
+        if not interval and used >= cap:
             _limit(ctx, tab, f"hctrl ask 1회당 답변 상한 {cap}회에 도달했습니다")
+        if interval:
+            flood = ua.note_use(ctx, tab, "answers")
+            if flood:
+                _limit(ctx, tab, flood)
         budget["answers"] = used + 1
         write_json(path, budget)
 

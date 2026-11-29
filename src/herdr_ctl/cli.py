@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import os
 import shlex
 import shutil
@@ -22,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "ui", "shell-init", "update", "_update-check", "tab", "template"}
+               "_worker", "_perm-hook", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
 
 class Fail(Exception):
@@ -64,6 +65,8 @@ def load_ctx(args, verbose_warnings: bool = False) -> Ctx:
 
 # ---------------------------------------------------------------- open
 def cmd_open(name: str | None, project: Project | None = None) -> int:
+    if _managed_pane():  # `hctrl up` runs inside: an agent window (even with HERDR_ENV dropped) must not open sessions
+        raise ScopeError("agent 창에서는 프로젝트 세션을 열 수 없습니다 (사용자 전용)")
     if name:
         project = project_by_name(name)
         if project is None:
@@ -638,6 +641,13 @@ def cmd_wait(args) -> int:
     rec = wait(ctx_project, args.id, timeout_s=args.timeout)
     print("\n".join(summary(rec)))
     if rec["status"] == QUESTION:
+        try:  # an orchestrator that is handed the question id by `hctrl wait` has seen it
+            from . import unattended as ua
+            ctx = load_ctx(args)
+            if current_actor(ctx).kind == "orch":
+                ua.mark_seen(ctx.project, [st["question"] for st in rec["steps"] if st.get("question")])
+        except Exception:  # noqa: BLE001 - bookkeeping only
+            pass
         print("질문 대기: hctrl pending으로 확인하고 hctrl answer <qid> ... 후 다시 hctrl wait " + rec["id"])
         return 3
     return 0 if rec["status"] == "done" else 1
@@ -650,6 +660,8 @@ def cmd_pending(args) -> int:
     if actor.kind in ("agent", "foreign"):
         raise ScopeError("작업 agent는 'hctrl pending'을 사용할 수 없습니다")
     qs = ua.pending(ctx.project, tab=actor.tab if actor.kind == "orch" else None)
+    if actor.kind == "orch":
+        ua.mark_seen(ctx.project, [q["id"] for q in qs])  # the answer-writing phase starts (PLAN 2-6)
     if not qs:
         print("대기 중인 질문이 없습니다")
         return 0
@@ -668,6 +680,58 @@ def cmd_answer(args) -> int:
     ctx = load_ctx(args)
     q = ua.answer(ctx, current_actor(ctx), args.qid, " ".join(args.text), args.json)
     print(f"{q['id']}: 답을 저장했습니다 → {json.dumps(q['answer'], ensure_ascii=False)}")
+    return 0
+
+
+def _auto_tab(ctx, actor, name: str | None):
+    """The tab `hctrl auto` works on: an orchestrator its own, the user the named (or only) orchestrated tab."""
+    if actor.kind == "orch":
+        if name and ctx.cfg.tab(name) and ctx.cfg.tab(name).name != actor.tab:
+            raise ScopeError("orchestrator는 자기 탭의 무인 모드만 다룰 수 있습니다")
+        return ctx.cfg.tab(actor.tab)
+    if name:
+        tab = ctx.cfg.tab(name)
+        if tab is None:
+            raise KeyError(f"탭 '{name}'이 설정에 없습니다")
+    else:
+        cand = [t for t in ctx.cfg.open_tabs if t.orchestrator is not None]
+        if len(cand) != 1:
+            return None
+        tab = cand[0]
+    if tab.orchestrator is None:
+        raise RuntimeError(f"탭 '{tab.name}'에는 orchestrator가 없어 무인 모드를 쓸 수 없습니다")
+    return tab
+
+
+def cmd_auto(args) -> int:
+    """hctrl auto [on <answer|approve> (--for 6h | --answers N --steps N) | off] [--tab T]"""
+    from . import unattended as ua
+    ctx = load_ctx(args)
+    actor = current_actor(ctx)
+    if actor.kind in ("agent", "foreign"):
+        raise ScopeError("작업 agent는 'hctrl auto'를 사용할 수 없습니다")
+    words = args.words
+    action = words[0] if words else "status"
+    tab = _auto_tab(ctx, actor, args.tab)
+    if action == "status":
+        tabs = [tab] if tab else [t for t in ctx.cfg.open_tabs if t.orchestrator is not None]
+        if not tabs:
+            print("orchestrator가 있는 탭이 없습니다")
+        for t in tabs:
+            print("\n".join(ua.status_lines(ctx, t)))
+        return 0
+    if tab is None:
+        raise RuntimeError("orchestrator가 있는 탭이 여러 개입니다. --tab <탭>을 지정하세요")
+    if action == "off":
+        if len(words) != 1:
+            raise ValueError("사용법: hctrl auto off [--tab T]")
+        print("\n".join(ua.auto_off(ctx, tab, str(actor), "orchestrator" if actor.kind == "orch" else "사용자")))
+        return 0
+    if action != "on" or len(words) != 2:
+        raise ValueError("사용법: hctrl auto | hctrl auto on <answer|approve> (--for 6h | --answers N --steps N) | hctrl auto off")
+    ua.auto_on(ctx, tab, str(actor), words[1], for_text=args.for_, answers=args.answers, steps=args.steps,
+               flood_guard=not args.no_flood_guard, actor_kind=actor.kind)
+    print("\n".join(["무인 모드를 켰습니다."] + ua.status_lines(ctx, tab)))
     return 0
 
 
@@ -918,6 +982,14 @@ def cmd_restart(args) -> int:
     guard(ctx, actor, "restart", [args.name])
     if actor.name == args.name:
         raise Fail("orchestrator는 자기 자신을 재시작할 수 없습니다")
+    if actor.kind == "orch":
+        # config.yaml is editable by work agents: an orchestrator restart must not apply (permission, args, ...)
+        # changes nobody approved. The user applies them with `hctrl changes`.
+        from .watch import detect
+        pend = [ch for ch in detect(ctx) if ch.name == args.name and ch.type in ("restart", "relayout")]
+        if pend:
+            raise ScopeError(f"'{args.name}'의 설정이 적용 대기 중입니다 ({pend[0].detail}). orchestrator는 설정 변경을 "
+                             "반영하는 재시작을 할 수 없습니다. 사용자가 hctrl changes로 반영하세요")
     print(restart(ctx, args.name, handoff=not args.no_handoff, resume=resume))
     return 0
 
@@ -1067,6 +1139,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-handoff", action="store_true", help="새 대화로 시작 (인수인계 없이)")
     s = sub.add_parser("watch", help="설정 변경 감시 (_hc 탭에서 자동 실행)")
     s.add_argument("--interval", type=float, default=2.0)
+    s = sub.add_parser("auto", help="무인 모드 보기/켜기/끄기: auto | auto on <answer|approve> (--for 6h | --answers N --steps N) | auto off")
+    s.add_argument("words", nargs="*", help="on <answer|approve> | off")
+    s.add_argument("--tab", help="대상 탭 (orchestrator는 자기 탭만)")
+    s.add_argument("--for", dest="for_", help="시간 기준 (기본 1h, 최대 24h): 예 90m, 6h")
+    s.add_argument("--answers", type=int, help="횟수 기준: orchestrator 답변 횟수")
+    s.add_argument("--steps", type=int, help="횟수 기준: orchestrator 지시 횟수")
+    s.add_argument("--no-flood-guard", action="store_true", help="폭주 감지 끄기 (이번 구간만)")
     sub.add_parser("pending", help="무인 모드: 답을 기다리는 질문 목록")
     s = sub.add_parser("answer", help="무인 모드: 질문에 답하기")
     s.add_argument("qid")
@@ -1089,7 +1168,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
             "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "ui": cmd_ui, "shell-init": cmd_shell_init,
-            "tab": cmd_tab, "template": cmd_template}
+            "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)

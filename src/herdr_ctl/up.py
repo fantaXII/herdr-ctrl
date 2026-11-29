@@ -34,9 +34,10 @@ class UpReport:
     started: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     attention: dict[str, str] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)  # config.yaml → runtime copies the user should see (unattended start mode, deny list)
 
     def lines(self) -> list[str]:
-        out = []
+        out = list(self.notes)
         if self.created_tabs:
             out.append("탭 생성: " + ", ".join(self.created_tabs))
         if self.created_panes:
@@ -61,8 +62,11 @@ def fingerprint(project: Project, m: Member) -> dict:
     fp = {"kind": m.kind, "model": m.model, "args": list(m.args), "permission": m.permission,
           "role": role_fingerprint(project, m) if m.is_agent else None, "type": m.type,
           "tab": m.tab, "cwd": m.cwd, "v": 2}
-    if m.type == "agent" and m.kind == "claude" and m.unattended != "off":
-        fp["unattended"] = m.unattended  # absent when off: older state stays compatible
+    if m.type == "agent" and m.kind == "claude" and m.hooked:
+        from .unattended import HOOK_VERSION
+        fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
+    if m.type == "orch" and m.kind == "claude":
+        fp["auto"] = 1  # the `hctrl auto on` ask rule + /hctrl:auto plugin (absent in older state: one restart)
     if m.primary_agent:
         fp["primary_agent"] = m.primary_agent  # absent when unset (same compatibility rule)
     if m.effort:
@@ -428,13 +432,14 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     sealed = seal_brief(ctx, m)
     brief = brief_for(ctx, m, handoff)  # this start's brief (with the handoff, when there is one)
     armed = arm_pane_shell(ctx, m, pane_id, sealed)
-    from .unattended import hook_settings
+    from .unattended import hook_settings, orch_settings, plugin_dir
     tab = ctx.cfg.tab(m.tab)
-    settings = hook_settings(ctx, tab, m) if tab else None
+    settings = (hook_settings(ctx, tab, m) or orch_settings(ctx, tab, m)) if tab else None
+    plugin = plugin_dir(ctx) if tab and m.type == "orch" and m.kind == "claude" else None
     # claude reads this start's brief (with its handoff) from a private copy as well
     start_brief = _private_write(sealed_brief_path(ctx.project, m, start=True), brief.read_text()) \
         if m.kind == "claude" else None
-    args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md")
+    args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin)
     if resume and m.kind in RESUME_ARGS:
         args = [RESUME_ARGS[m.kind], resume] + args
     try:
@@ -539,6 +544,22 @@ def ensure_agents(ctx: Ctx, group: TabGroup, report: UpReport, resume: bool = Fa
             report.attention[m.name] = why
 
 
+def _note_sync(report: UpReport, tab: TabCfg, ch: dict | None) -> None:
+    """Make a config.yaml change that raises the unattended start mode (or shortens the deny list) impossible to miss:
+    config.yaml is editable by work agents, so the user should recognise edits they did not make."""
+    from .unattended import MODE_ORDER
+    if not ch:
+        return
+    if ch["mode"]:
+        old, new = ch["mode"]
+        raised = MODE_ORDER.get(new, 0) > MODE_ORDER.get(old, 0)
+        report.notes.append(("⚠⚠ " if raised else "") + f"탭 {tab.name} 무인 모드 시작값 {old} → {new} (config.yaml)"
+                            + (" — 직접 바꾼 게 아니라면 config.yaml을 확인하세요" if raised else ""))
+    if ch["deny_removed"]:
+        report.notes.append(f"⚠⚠ 탭 {tab.name} deny 목록에서 빠진 항목: {', '.join(ch['deny_removed'])} (config.yaml)"
+                            " — 직접 바꾼 게 아니라면 config.yaml을 확인하세요")
+
+
 def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool = False,
        handoffs: dict[str, Path] | None = None) -> UpReport:
     """Lay out and start the tab(s). `resume`: continue each agent's recorded conversation.
@@ -553,7 +574,9 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
     ctx.project.ensure_dirs()
     wid = ensure_workspace(ctx)
     ensure_control(ctx, wid, start_watch)
+    from .unattended import sync_baseline
     for t in tabs:
+        _note_sync(report, t, sync_baseline(ctx, t))  # config's start mode/policy -> runtime file (`hctrl up` is user-only)
         twid = ensure_tab_workspace(ctx, t, wid, report)
         for group in group_tab(t):
             ensure_group(ctx, group, twid, report)
@@ -871,6 +894,11 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
         for m in t.agents + ([t.orchestrator] if t.orchestrator else []):
             if m.name not in live and (hit := adopt_agent(ctx, m.name, agents)):
                 live[m.name] = hit
+    from . import progress
+    try:
+        table = progress.sample(ctx.project, ctx.cfg, h, st)
+    except OSError:
+        table = {}
     lines = [f"세션 {ctx.cfg.session}  (프로젝트 {ctx.project.root})"]
     tabs = [ctx.cfg.tab(tab)] if tab else ctx.cfg.tabs
     if tab and tabs[0] is None:
@@ -893,6 +921,9 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                     extra.append(f"잠금: {holder.get('owner')} 사용 중")
                 if m.name in st["attention"]:
                     extra.append("확인 필요: " + st["attention"][m.name])
+                prog = progress.line(table, m.name, state)
+                if prog:
+                    extra.append(prog)
                 tag = "orchestrator" if m.type == "orch" else (m.kind or "shell")
                 lines.append(f"  {m.name:<14} {tag:<12} {state:<8} " + "; ".join(extra))
     from .watch import load_pending

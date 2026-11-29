@@ -1,0 +1,115 @@
+"""Progress signal (PLAN 2-7): is a `working` agent still changing its screen?
+
+`hctrl status`, `hctrl auto` and the UI show "working · 마지막 변화 3분 전". The watcher (_hc tab) and those
+commands sample the screen of every working agent; a digest that leaves out what animates by itself
+(probe j0003 P6: the spinner line `<glyph> <verb>… (<elapsed> · ↓ tokens)`, the retry countdown, and the
+status line under the input box) changes only when real output appears. `working` with no change for
+`stall_notice` (default 10 minutes) sends ONE notification and is recorded; nothing is stopped or re-sent.
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+
+from .herdr import HerdrError
+from .project import Project
+from .state import digest, file_lock, read_json, write_json
+
+SPINNER_RE = re.compile(r"^\s*[✻✽✢✶✳·*]\s")
+BORDER_RE = re.compile(r"^\s*[─━╌╍┄]{10,}\s*$")
+MIN_GAP_S = 5.0  # on-demand samples (status commands) are not repeated faster than this
+
+
+def sample_interval_s() -> float:
+    return float(os.environ.get("HC_PROGRESS_S", 30))
+
+
+def progress_path(project: Project):
+    return project.secure_dir / "progress.json"
+
+
+def screen_digest(text: str) -> str:
+    """Digest of what a screen shows apart from the parts that change on their own."""
+    lines = text.splitlines()
+    last = max((i for i, ln in enumerate(lines) if BORDER_RE.match(ln)), default=None)
+    if last is not None:
+        lines = lines[:last]  # the status line below the input box (usage %, toasts, hints)
+    keep = [ln.rstrip() for ln in lines
+            if ln.strip() and not BORDER_RE.match(ln) and not SPINNER_RE.match(ln) and "Retrying in" not in ln]
+    return digest("\n".join(keep[-80:]))
+
+
+def load(project: Project) -> dict:
+    d = read_json(progress_path(project))
+    return d if isinstance(d, dict) else {}
+
+
+def sample(project: Project, cfg, h, state, now: float | None = None, force: bool = False) -> dict:
+    """Read the screen of each live, working agent (and note every agent's status). Returns the table."""
+    now = time.time() if now is None else now
+    try:
+        live = {a["name"]: a for a in h.agent_list() if a.get("name")}
+    except HerdrError:
+        return load(project)
+    notices = []
+    with file_lock(progress_path(project).with_suffix(".lock")):
+        table = load(project)
+        for tab in cfg.open_tabs:
+            for m in tab.agents + ([tab.orchestrator] if tab.orchestrator else []):
+                a = live.get(m.name)
+                if not a:
+                    table.pop(m.name, None)
+                    continue
+                status = a.get("agent_status")
+                e = table.get(m.name) or {}
+                if not force and e.get("status") == status and now - e.get("sampled", 0) < MIN_GAP_S:
+                    continue
+                if status != "working":
+                    table[m.name] = {"status": status, "last_change": now, "sampled": now, "hash": None, "notified": False,
+                                     "stalls": e.get("stalls", [])}
+                    continue
+                pane = (state.member(m.name) or {}).get("pane_id") or a.get("pane_id")
+                try:
+                    cur = screen_digest(h.pane_read(pane, lines=120)) if pane else None
+                except HerdrError:
+                    continue
+                if e.get("status") != "working" or cur != e.get("hash") or cur is None:
+                    e = {"status": "working", "hash": cur, "last_change": now, "sampled": now, "notified": False,
+                         "stalls": e.get("stalls", [])}
+                else:
+                    e["sampled"] = now
+                    e["status"] = "working"
+                    limit = float(tab.policy.get("stall_notice", 600.0))
+                    if not e.get("notified") and now - e["last_change"] >= limit:
+                        e["notified"] = True
+                        e.setdefault("stalls", []).append({"at": now, "for_s": now - e["last_change"]})
+                        notices.append((tab, m, now - e["last_change"]))
+                table[m.name] = e
+        write_json(progress_path(project), table)
+    from . import unattended as ua
+    for tab, m, idle in notices:  # outside the lock
+        ua.audit(project, "stall", {"agent": m.name, "tab": tab.name}, for_s=int(idle))
+        try:
+            h.notify(f"hctrl: {m.name} 멈춤 의심", f"working이지만 화면이 {int(idle // 60)}분째 그대로입니다. 화면을 확인하세요 (자동으로 중단하거나 다시 지시하지 않습니다)")
+        except HerdrError:
+            pass
+    return table
+
+
+def ago(sec: float) -> str:
+    sec = int(max(0, sec))
+    if sec < 60:
+        return f"{sec}초 전"
+    if sec < 3600:
+        return f"{sec // 60}분 전"
+    return f"{sec // 3600}시간 {sec % 3600 // 60}분 전"
+
+
+def line(table: dict, name: str, status: str | None, now: float | None = None) -> str | None:
+    """'마지막 변화 3분 전' for a working agent (None otherwise)."""
+    e = table.get(name)
+    if status != "working" or not e or e.get("status") != "working":
+        return None
+    now = time.time() if now is None else now
+    return "마지막 변화 " + ago(now - e["last_change"]) + (" · 멈춤 의심" if e.get("notified") else "")

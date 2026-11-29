@@ -15,6 +15,7 @@ from typing import Callable
 import yaml
 
 from .config import check_file, format_issues
+from . import progress as progress_mod
 from .herdr import READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
 from .up import Ctx, flows_fingerprint, fingerprint, hc_command, start_agent, up
@@ -55,7 +56,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "unattended",
+            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded
@@ -996,6 +997,7 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
         print(*MENU_LINES, sep="\n", flush=True)
     update_seen, update_at = None, -UPDATE_POLL_S  # interactive _hc only: new-version notice (cache read, no network)
     upgrade_told: str | None = None
+    prog_at = -1e9  # progress signal (PLAN 2-7): sample every HC_PROGRESS_S
     while iterations is None or n < iterations:
         n += 1
         if keys is not None:
@@ -1009,6 +1011,14 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                 say(project, f"[hctrl watch] {line}")
         except (HerdrError, OSError):
             pass
+        if time.monotonic() - prog_at >= progress_mod.sample_interval_s():
+            prog_at = time.monotonic()
+            try:
+                cfg_, _ = check_file(project.config_path)
+                if cfg_ is not None:
+                    progress_mod.sample(project, cfg_, h, State(project))
+            except (HerdrError, OSError):
+                pass
         sig2, changes, err = watch_once(project, h, sig)
         if menu is not None:
             menu.draw()  # header: target tab state and its pending changes

@@ -50,3 +50,71 @@
 - claude 작업 agent의 승인/질문은 **PermissionRequest 훅**으로 처리한다. 화면 파싱이나 키 입력이 필요 없고, 입력이 구조화되어 있으며, 실패하면 자연스럽게 대화상자(사람)로 넘어간다.
 - opencode는 훅이 없어 화면 파싱과 고정 키 입력이 필요하다. 1차 범위에서 제외하고 지금처럼 사람에게 넘긴다.
 - 텍스트로 묻고 끝나는 질문은 결과 파일 규약(`## QUESTION`)으로 감지한다.
+
+## 2단계 실측 (2026-11-29)
+
+환경: herdr 0.9.5, Claude Code v2.1.316 (haiku), WSL2. 별도 herdr 세션(`p2probe`)에서 측정했고 끝난 뒤 중지했다. 실험 파일은 `/tmp/p2probe/`(가짜 `hctrl` 스크립트, 가짜 API 서버, 플러그인, 훅 스크립트). 가짜 `hctrl`은 PATH 앞에 두고 호출 기록만 남긴다. 제품 코드는 고치지 않았다.
+
+### P1·P2 확인창 (`permissions.ask`)
+`claude --model haiku --permission-mode <모드> --allowedTools 'Bash(hctrl:*)' --settings {"permissions":{"ask":["Bash(hctrl auto on:*)"]}}`
+
+| 명령 | default | acceptEdits | auto | bypassPermissions |
+|---|---|---|---|---|
+| `hctrl auto` | 확인 없이 실행 | 같음 | 같음 | 미측정 |
+| `hctrl auto off` | 확인 없이 실행 | 같음 | 같음 | 미측정 |
+| `hctrl auto on approve --for 1h` | **확인창** | **확인창** | **확인창** | **확인창** |
+
+- `ask` 규칙이 `--allowedTools`의 허용 규칙보다 우선한다. 확인창 문구: "Permission rule Bash(hctrl auto on:*) requires confirmation for this command." (auto 모드는 "Ask rule … overrides auto mode"). 선택지는 **1. Yes / 2. No 뿐**이다(영구 허용·모드 전환 선택지 없음). herdr 상태는 `blocked`.
+- 확인창이 뜨기 전 `hctrl auto`, `hctrl auto off`는 각각 한 번만 실행됐다.
+- bypassPermissions에서도 ask 규칙은 확인창을 띄운다. 그래도 설계대로 bypass orchestrator는 `on`을 거부하는 게 안전하다(다른 경로의 권한은 전부 우회되므로).
+
+### P3 플러그인 커스텀 명령 (`--plugin-dir`)
+```
+plugin/
+├── .claude-plugin/plugin.json     {"name":"hctrlprobe","version":"0.0.1","description":"…"}
+└── commands/
+    ├── hctrl-auto.md              frontmatter: description, disable-model-invocation: true
+    └── …
+```
+- 명령은 **`/<플러그인이름>:<명령>`으로 네임스페이스가 붙는다**: `/hctrlprobe:hctrl-auto`. `/hctrl`을 치면 메뉴에 `(hctrlprobe) 설명`과 함께 나온다. `/hctrl-auto`만 입력하고 Enter하면 메뉴의 첫 후보(`/hctrlprobe:hctrl-auto`)로 확정돼 실행됐다. 단, 접두사 `/hctrl`로 시작하는 다른 후보가 있으면 그쪽이 먼저 뽑힐 수 있어 확실한 이름은 아니다. 플러그인 이름을 `hctrl`로 하면 `/hctrl:auto` 형태다. **`/hctrl-auto` 그대로의 이름은 플러그인으로는 만들 수 없다**(프로젝트 `.claude/commands/`는 미실험).
+- `disable-model-invocation: true`: 모델이 Skill 도구로 부르면 "cannot be used with Skill tool due to disable-model-invocation. Ask the user to run … themselves" 오류로 거부된다. 이 값이 없는 대조 명령은 모델이 호출했다. 사용자가 직접 입력하면 실행된다.
+
+### P4 PermissionRequest 훅 `*`, 무출력 exit 0
+- 훅이 아무것도 출력하지 않고 종료하면 평소 확인창이 그대로 뜬다(3회 모두 "Do you want to proceed?"). 훅은 확인창이 뜨는 시점에 동시에 한 번 실행됐다.
+- 지연: 확인창까지의 시간은 훅 유무와 구분되지 않았다(훅 있음 4.1~7.1초, 없음 2.4~5.6초, 모델 응답 시간이 지배). 훅 자체 비용은 `python3` 기동 0.04~0.06초, `import herdr_ctl.cli`까지 포함하면 0.16~0.42초.
+
+### P5 훅이 끝난 뒤의 확인창
+- 훅이 `timeout`(5초)을 넘기면 프로세스가 종료되지만 **확인창은 그대로 남는다**(40초 이상 확인). 훅은 대화상자와 동시에 시작됐으므로, 훅이 늦게 끝나도 화면의 확인창은 사용자가 처리할 수 있다.
+- 훅 종료 후 승인을 외부에서 전달하는 방법: **herdr 화면 키 입력(`herdr agent send-keys <agent> 1`)뿐**이다. 키 `1`을 보내자 실행됐다. 훅 쪽 채널은 없음(훅은 이미 끝남). `--permission-prompts`/`--permission-prompt-tool`은 `--print` 전용이라 대화형에는 쓸 수 없다. → hctrl이 고정 키(허용 `1`/거부 `2`)만 보내는 방식은 가능하지만, 기존 결정(응답 키는 LLM이 고르지 않는다)과 영구 허용 선택지 위험을 다시 따져야 한다.
+
+### P6 응답 대기 중 화면에서 계속 바뀌는 영역
+가짜 API가 응답을 안 주는(300초 hang) 상태에서 2초마다 화면을 읽은 결과:
+- 바뀌는 곳은 **스피너 줄 하나**뿐이다: `<글리프> <동사>… (<경과>[ · ↓ N tokens | thinking])`. 글리프(`✻ ✽ ✢ · *`)가 돌고, 동사(Schlepping/Simmering/Grooving…)가 임의로 바뀌며, 경과 시간이 2초 단위로(`17s`→`1m 8s`) 늘고, 토큰 수가 늘어난다. 처음 약 15초는 괄호 없이 `Schlepping…`만 나온다.
+- 하단 상태줄(모델 | 컨텍스트 % | 폴더 | 모드, `current/weekly` 사용량)은 거의 안 바뀌지만, 토스트("Advisor Tool … /advisor")와 `← for agents` 힌트가 나타났다 사라지고, 사용량 %와 리셋 시각은 가끔 바뀐다. 입력창 위 구분선·`❯`는 고정.
+- 따라서 **마지막 입력창 위의 스피너 줄(정규식 `^\S [^\s]+… ?(\(.*\))?$` 형태)과 하단 상태줄 3~4줄을 빼고** 나머지를 해시하면, 응답이 멈춘 동안 "무변화"가 된다. 모델이 글을 쓰는 중에는 본문이 계속 바뀌어 변화로 잡힌다(진행 신호).
+- API가 재시도 중일 때는 스피너 대신 `✻ <오류> · Retrying in Ns · attempt k/10` 줄이 1초마다 카운트다운하며 바뀐다(아래 P7).
+
+### P7 API 오류
+`ANTHROPIC_BASE_URL`을 `http://127.0.0.1:<포트>`로 둔 가짜 서버(요청 기록용)가 모든 `/v1/messages`에 529/429/500을 돌려주게 했다.
+
+| 응답 | 재시도 중 화면 (상태 `working`) | 최종 화면 | 최종 herdr 상태 |
+|---|---|---|---|
+| 529 | `✻ 529 Overloaded · Retrying in 4s · attempt 4/10` + `⎿ If it persists, check your inference gateway (…)` | `● API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (…)` / `✻ Worked for 2m 55s · done` | **done** |
+| 429 | `✻ …rate limit · Retrying in Ns · attempt k/10` | `● API Error: Server is temporarily limiting requests (not your usage limit) · Number of request tokens has exceeded your per-minute rate limit` | **done** |
+| 500 | `✻ 500 Internal server error · Retrying in Ns · attempt k/10` | `● API Error: 500 Internal server error. This is a server-side issue, usually temporary — try again in a moment.` | **done** |
+
+- 재시도: **첫 요청 + 10회 재시도 = 요청 11번, 약 3분 4초~3분 12초** 동안(529: 10, 1, 1, 2, 4, 10, 17, 35, 36, 36, 32초 간격, 지수 증가 후 약 35초 상한, 난수 섞임). 모든 재시도가 끝나면 오류 줄을 남기고 턴이 끝나며 상태는 `done`(오류 때문에 `idle`/`blocked`가 되지 않음).
+- 재시도 중에는 상태가 계속 `working`이고 화면에 이미 "529 Overloaded"가 보인다. 그래서 오류 문구만으로 판단하면 아직 재시도 중인 작업을 오류로 오인할 수 있다 → **`idle`/`done`이고 마지막 몇 줄에 `API Error:`가 있을 때**만 오류로 보는 2-8 규칙이 맞다. 오류 줄은 `● API Error: …` 고정 접두사라 패턴으로 쓰기 좋다(영문 고정, 429는 "Server is temporarily limiting requests").
+- 연결 거부(서버 다운)와 401/403 등은 측정하지 않았다.
+
+### P8 커스텀 명령 `!` 사전 실행과 deny
+`--settings {"permissions":{"deny":["Bash(hctrl auto on:*)"]}}`, `--allowedTools 'Bash(hctrl:*)'`.
+
+| 경로 | 결과 |
+|---|---|
+| 명령 본문의 ``!`hctrl auto on …` `` (frontmatter에 allowed-tools 없음) | **차단**: "Shell command permission check failed for pattern … Permission to use Bash with command … has been denied." 실행 안 됨 |
+| 같은 본문 + `allowed-tools: Bash(hctrl auto on:*)` | **차단** (같은 오류). allowed-tools가 deny를 이기지 못한다 |
+| 모델의 Bash 도구 호출 | **차단**: "Error: Permission to use Bash with command … has been denied." |
+| 사용자가 프롬프트에 직접 입력한 `!hctrl auto on approve --for 3h` (bash 모드) | **실행됨**(가짜 hctrl 기록 확인). 출력이 대화에 들어가 모델도 볼 수 있다 |
+
+- 즉 명령 본문의 `!`` ` `` 사전 실행은 deny 아래에서 쓸 수 없다. 사용자가 **직접 타이핑하는 `!` bash 모드만** deny를 우회한다(모델은 흉내 낼 수 없음). 따라서 "deny로 모델 호출을 막고 사용자가 `!hctrl auto on …`를 직접 입력"하는 B안은 성립하지만, `/hctrl-auto`가 사용자 대신 `!`를 실행해 주지는 못한다. `/hctrl-auto`는 안내 문구(입력할 정확한 `!` 명령)만 보여 줄 수 있다.

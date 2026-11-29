@@ -19,6 +19,7 @@ import shlex
 import time
 from pathlib import Path
 
+from .config import UNATTENDED, orch_name
 from .project import Project, state_home
 from .selfcmd import self_cmd
 from .state import file_lock, lock_holder, proc_start, read_json, same_process_alive, write_json
@@ -186,6 +187,446 @@ def describe(q: dict) -> str:
     return f"{q.get('tool_name')}: {json.dumps(ti, ensure_ascii=False)[:300]}"
 
 
+# ------------------------------------------------------------ runtime mode
+# The mode that is IN EFFECT lives only in <secure_dir>/unattended-<tab>.json, outside every agent cwd.
+# config.yaml (agent-editable under acceptEdits) is just the start default: it is copied here ONLY by
+# paths that only the user can run (`hctrl up`, whose guard refuses agents, and the UI's save), see
+# sync_baseline, and never read by the hook, the runner or `hctrl answer` — otherwise a work agent could
+# edit it and raise its own tab's mode. NOT by agent start/restart: an orchestrator can run
+# `hctrl restart <worker>`, so a worker that edits config.yaml and exits would get itself restarted
+# into the higher mode. The same goes for the policy values that guard approvals (deny list, answer cap):
+# they are snapshotted here too ("policy"), so editing config.yaml cannot drop a deny entry.
+MAX_INTERVAL_S = 24 * 3600
+DEFAULT_INTERVAL_S = 3600
+CLI_MODES = {"answer": "questions", "questions": "questions", "approve": "approve"}
+
+
+def mode_path(project: Project, tab: str) -> Path:
+    return project.secure_dir / f"unattended-{tab}.json"
+
+
+def _mode_lock(project: Project, tab: str):
+    return file_lock(mode_path(project, tab).with_suffix(".lock"))
+
+
+def read_mode(project: Project, tab: str) -> dict | None:
+    st = read_json(mode_path(project, tab))
+    return st if isinstance(st, dict) else None
+
+
+MODE_ORDER = {"off": 0, "questions": 1, "approve": 2}
+
+
+def policy_snapshot(tab) -> dict:
+    return {"deny": list(tab.policy.get("deny") or []), "max_answers_per_ask": tab.policy["max_answers_per_ask"]}
+
+
+def runtime_policy(ctx, tab) -> dict:
+    """deny list and answer cap IN FORCE: the user-synced snapshot in the runtime file. A file from before
+    snapshots existed (no "policy" key) falls back to config."""
+    st = read_mode(ctx.project, tab.name) or {}
+    pol = st.get("policy")
+    return pol if isinstance(pol, dict) else policy_snapshot(tab)
+
+
+def sync_baseline(ctx, tab) -> dict | None:
+    """Copy config's start mode (only while the runtime file is still the config's own) and policy snapshot
+    into the runtime file. ONLY for paths the user alone can run: `hctrl up` (guarded) and the UI save.
+    NEVER from agent start/restart (an orchestrator may run `hctrl restart <worker>`). Returns what changed
+    for the caller to show: {"mode": (before, after) | None, "deny_removed": [...]}."""
+    if tab.orchestrator is None:
+        return None
+    snap = policy_snapshot(tab)
+    with _mode_lock(ctx.project, tab.name):
+        st = read_mode(ctx.project, tab.name)
+        before = (st or {}).get("mode") or "off"
+        mode_changed = st is None or (st.get("set_by") == "config" and st.get("mode") != tab.unattended)
+        old_deny = list(((st or {}).get("policy") or {}).get("deny") or [])
+        if st is None:
+            st = {"mode": tab.unattended, "set_by": "config", "interval": False, "since": time.time()}
+        elif mode_changed:
+            st = {"mode": tab.unattended, "set_by": "config", "interval": False, "since": time.time()}
+        elif st.get("policy") == snap:
+            return None
+        st["policy"] = snap
+        write_json(mode_path(ctx.project, tab.name), st)
+    changed = {"mode": (before, tab.unattended) if mode_changed and before != tab.unattended else None,
+               "deny_removed": [d for d in old_deny if d not in snap["deny"]]}
+    return changed if changed["mode"] or changed["deny_removed"] else None
+
+
+def _interval_over(st: dict, now: float) -> str | None:
+    if not st.get("interval") or st.get("mode") == "off":
+        return None
+    if st.get("until") and now > st["until"]:
+        return "시간 기준 종료" if st.get("kind") == "time" else "안전 상한 24시간 도달"
+    for what, label in (("answers", "답변"), ("steps", "지시")):
+        cap = (st.get("budget") or {}).get(what)
+        if cap is not None and (st.get("used") or {}).get(what, 0) >= cap:
+            return f"{label} 횟수 {cap}회 소진"
+    return None
+
+
+def effective_mode(ctx, tab) -> str:
+    """The unattended mode in force right now: off | questions | approve. A finished interval ends
+    here (recorded, notified, its waiting questions go to the user)."""
+    if tab is None or tab.orchestrator is None:
+        return "off"
+    st = read_mode(ctx.project, tab.name)
+    if not st:
+        return "off"
+    why = _interval_over(st, time.time())
+    if why:
+        end_interval(ctx, tab, why)
+        st = read_mode(ctx.project, tab.name) or {}
+    mode = st.get("mode")
+    return mode if mode in UNATTENDED else "off"
+
+
+def interval_state(ctx, tab) -> dict | None:
+    """The running `hctrl auto on` interval, or None (config start default or off)."""
+    if effective_mode(ctx, tab) == "off":
+        return None
+    st = read_mode(ctx.project, tab.name)
+    return st if st and st.get("interval") else None
+
+
+def expire_tab_questions(project: Project, tab: str, reason: str, include_answered: bool = False) -> int:
+    n = 0
+    for q in all_questions(project):
+        if q["tab"] != tab or q["kind"] == "text" or q["status"] not in (OPEN if include_answered else ("pending",)):
+            continue  # text questions stay for a person: hctrl answer + hctrl resume
+        done = {}
+
+        def fn(c):
+            if c.get("status") not in (OPEN if include_answered else ("pending",)):
+                return False
+            c.update(status="expired", closed_reason=reason)
+            done["x"] = True
+        update(project, q["id"], fn)
+        n += bool(done)
+    return n
+
+
+def end_interval(ctx, tab, reason: str, by: str = "system", include_answered: bool = False) -> bool:
+    """Turn the tab's mode off. Fires once (compare-and-swap under the lock): audit `mode`, notify,
+    and the tab's waiting questions go to the user."""
+    with _mode_lock(ctx.project, tab.name):
+        st = read_mode(ctx.project, tab.name)
+        if not st or st.get("mode") not in ("questions", "approve"):
+            return False
+        write_json(mode_path(ctx.project, tab.name),
+                   {"mode": "off", "set_by": by, "interval": False, "since": time.time(),
+                    "ended": {"reason": reason, "prev": st}, **({"policy": st["policy"]} if st.get("policy") else {})})
+    audit(ctx.project, "mode", None, tab=tab.name, mode="off", prev=st.get("mode"), reason=reason, by=by,
+          interval_since=st.get("since"))
+    n = expire_tab_questions(ctx.project, tab.name, f"무인 모드 off ({reason})", include_answered)
+    try:
+        ctx.h.notify(f"hctrl: 탭 {tab.name} 무인 모드 off", f"{reason}. 대기 질문 {n}개는 사용자가 처리하세요")
+    except Exception:  # noqa: BLE001 - the UI server may have no live session to notify through
+        pass
+    return True
+
+
+def start_interval(ctx, tab, by: str, mode: str, for_s: float | None = None, answers: int | None = None,
+                   steps: int | None = None, flood_guard: bool = True) -> dict:
+    """`hctrl auto on`: time basis (for_s) XOR count basis (answers/steps). The policy values are
+    snapshotted, so a later config edit cannot loosen a running interval."""
+    assert mode in ("questions", "approve")
+    now = time.time()
+    pol = tab.policy
+    kind = "time" if for_s is not None else "count"
+    st = {"mode": mode, "set_by": by, "interval": True, "kind": kind, "since": now,
+          "until": now + (for_s if kind == "time" else MAX_INTERVAL_S),
+          "budget": {"answers": answers, "steps": steps}, "used": {"answers": 0, "steps": 0},
+          "policy": runtime_policy(ctx, tab),  # deny list / answer cap as the user last synced them, not config's live text
+          "answer_timeout": pol["answer_timeout"], "answer_work_timeout": pol["answer_work_timeout"],
+          "flood_guard": pol.get("flood_guard") if flood_guard else None,
+          "flood": {"answers": [], "steps": []}}
+    with _mode_lock(ctx.project, tab.name):
+        write_json(mode_path(ctx.project, tab.name), st)
+    audit(ctx.project, "mode", None, tab=tab.name, mode=mode, by=by, kind=kind,
+          until=st["until"], budget=st["budget"], flood_guard=st["flood_guard"])
+    return st
+
+
+def note_use(ctx, tab, what: str) -> str | None:
+    """Count one orchestrator answer/step inside a running interval (flood guard + budget). Returns
+    the reason when the flood guard tripped (the interval is over and the caller must refuse the action);
+    an exhausted budget just ends the interval at the next effective_mode()."""
+    if what not in ("answers", "steps"):
+        raise ValueError(what)
+    flood_reason = None
+    with _mode_lock(ctx.project, tab.name):
+        st = read_mode(ctx.project, tab.name)
+        if not st or not st.get("interval") or st.get("mode") == "off":
+            return None
+        now = time.time()
+        used = st.setdefault("used", {"answers": 0, "steps": 0})
+        used[what] = used.get(what, 0) + 1
+        fg = st.get("flood_guard")
+        if fg:
+            fl = st.setdefault("flood", {"answers": [], "steps": []})
+            keep = [t for t in fl.get(what, []) if now - t < fg["window"]] + [now]
+            fl[what] = keep
+            if len(keep) > fg["max"]:
+                flood_reason = (f"폭주 감지: {int(fg['window'] // 60) or 1}분 안에 {'답변' if what == 'answers' else '지시'}"
+                                f" {fg['max']}회 초과")
+        write_json(mode_path(ctx.project, tab.name), st)
+    if flood_reason:
+        end_interval(ctx, tab, flood_reason, by="flood-guard")
+    return flood_reason
+
+
+def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
+    """Reason `hctrl auto on` is refused. bypass: for everyone (it skips the dialog and every guard). auto: only when
+    the orchestrator itself asks, because the auto-mode classifier may let bypass forms of the command
+    (/usr/bin/hctrl, python3 -m herdr_ctl.cli) through without the confirmation dialog. config.yaml is
+    agent-editable, so the running process's own arguments count as well."""
+    from .config import DANGEROUS_ARGS
+    o = tab.orchestrator
+    bad = ("bypass", "auto") if actor_kind == "orch" else ("bypass",)
+    if o.permission in bad:
+        return f"설정(permission: {o.permission})"
+    rec = ctx.state.member(o.name) or {}
+    try:
+        argv = ctx.h.pane_agent_argv(rec["pane_id"], o.kind) if rec.get("pane_id") and o.kind else None
+    except Exception:  # noqa: BLE001
+        argv = None
+    if argv:
+        if any(a in DANGEROUS_ARGS for a in argv):
+            return "실행 중인 프로세스의 인자 (bypass)"
+        mode = argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv[:-1] else None
+        if actor_kind == "orch" and mode == "auto":
+            return "실행 중인 프로세스의 인자 (auto mode)"
+    return None
+
+
+def orch_bypass(ctx, tab) -> str | None:  # kept for callers that only care about bypass
+    return orch_permission_refusal(ctx, tab, "user")
+
+
+def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | None = None,
+            steps: int | None = None, flood_guard: bool = True, actor_kind: str = "user") -> dict:
+    """`hctrl auto on` (also the UI's button, run as the user). Raises ValueError/ScopeError."""
+    from .config import parse_duration
+    from .orchestrator import ScopeError
+    if mode_word not in CLI_MODES:
+        raise ValueError("모드는 answer 또는 approve입니다")
+    if (answers is not None or steps is not None) and for_text is not None:
+        raise ValueError("끝나는 기준은 하나만 고르세요: 시간(--for) 또는 횟수(--answers/--steps)")
+    why = orch_permission_refusal(ctx, tab, actor_kind)
+    if why:
+        if "bypass" in why or "permission: bypass" in why:
+            raise ScopeError(f"orchestrator 권한이 bypass라 무인 모드를 켤 수 없습니다 ({why}). bypass는 확인창과 안전장치를 모두 건너뜁니다")
+        raise ScopeError(f"orchestrator 권한이 auto라 orchestrator 창에서는 무인 모드를 켤 수 없습니다 ({why}). "
+                         "auto 모드는 확인창 없이 실행되는 우회 형태를 허용할 수 있습니다. UI의 탭 화면이나 터미널의 `hctrl auto on`으로 켜세요")
+    for v, nm in ((answers, "--answers"), (steps, "--steps")):
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 1):
+            raise ValueError(f"{nm}는 1 이상의 정수여야 합니다")
+    for_s = None
+    if answers is None and steps is None:
+        for_s = parse_duration(for_text) if for_text is not None else float(DEFAULT_INTERVAL_S)
+        if for_s is None or not 60 <= for_s <= MAX_INTERVAL_S:
+            raise ValueError("--for는 1분 이상 24시간 이하여야 합니다 (예: 90m, 6h)")
+    return start_interval(ctx, tab, by, CLI_MODES[mode_word], for_s=for_s, answers=answers, steps=steps,
+                          flood_guard=flood_guard)
+
+
+def read_audit(project: Project) -> list[dict]:
+    rows = []
+    try:
+        for line in audit_path(project).read_text().splitlines():
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def auto_off(ctx, tab, by: str, who: str) -> list[str]:
+    """`hctrl auto off`: lines to print (the interval's summary)."""
+    st = read_mode(ctx.project, tab.name) or {}
+    since = float(st.get("since") or 0)
+    effective_mode(ctx, tab)  # a finished interval is closed the usual way first
+    waiting = pending(ctx.project, tab=tab.name)  # still open now: `off` hands them to the user
+    done = end_interval(ctx, tab, f"{who}가 껐습니다", by=by, include_answered=True)
+    if not done:
+        since = float(((read_mode(ctx.project, tab.name) or {}).get("ended") or {}).get("prev", {}).get("since") or 0)
+        waiting = pending(ctx.project, tab=tab.name)
+    head = f"탭 {tab.name}: 무인 모드를 껐습니다" if done else f"탭 {tab.name}: 이미 off입니다 (직전 구간 요약)"
+    from .runner import list_runs
+    names = {m.name for m in tab.members}
+    runs = [r for r in list_runs(ctx.project) if r.get("status") in ("running", "question", "blocked")
+            and any((s.get("agent") or s.get("shell")) in names for s in r.get("steps", []))]
+    return [head] + summarize(read_audit(ctx.project), waiting, tab.name, since, runs=runs)
+
+
+def _fmt_left(sec: float) -> str:
+    sec = int(max(0, sec))
+    return f"{sec // 3600}시간 {sec % 3600 // 60}분" if sec >= 3600 else f"{sec // 60}분 {sec % 60}초"
+
+
+def progress_lines(ctx, tab) -> dict:
+    """{agent: '마지막 변화 N분 전'} for the tab's working agents (screen sampled on demand)."""
+    from . import progress
+    try:
+        table = progress.sample(ctx.project, ctx.cfg, ctx.h, ctx.state)
+        live = {a["name"]: a.get("agent_status") for a in ctx.h.agent_list() if a.get("name")}
+    except Exception:  # noqa: BLE001 - a display detail
+        return {}
+    out = {}
+    for m in tab.agents + ([tab.orchestrator] if tab.orchestrator else []):
+        ln = progress.line(table, m.name, live.get(m.name))
+        if ln:
+            out[m.name] = ln
+    return out
+
+
+def status_data(ctx, tab) -> dict:
+    """What the user (UI) or orchestrator sees about the tab's unattended mode right now."""
+    mode = effective_mode(ctx, tab)
+    st = read_mode(ctx.project, tab.name) or {}
+    now = time.time()
+    out = {"mode": mode, "interval": bool(mode != "off" and st.get("interval")), "start_mode": tab.unattended,
+           "set_by": st.get("set_by"), "pending": len(pending(ctx.project, tab=tab.name)),
+           "ended": (st.get("ended") or {}).get("reason") if mode == "off" else None,
+           "bypass": orch_bypass(ctx, tab), "progress": progress_lines(ctx, tab)}
+    if out["interval"]:
+        b, u = st.get("budget") or {}, st.get("used") or {}
+        out.update(kind=st.get("kind"), left_s=max(0, st["until"] - now), budget=b, used=u, flood_guard=st.get("flood_guard"),
+                   answer_timeout=st.get("answer_timeout"), answer_work_timeout=st.get("answer_work_timeout"))
+    return out
+
+
+def status_lines(ctx, tab) -> list[str]:
+    d = status_data(ctx, tab)
+    out = [f"탭 {tab.name}: 무인 모드 {d['mode']}"]
+    if d["interval"]:
+        b, u = d["budget"], d["used"]
+        if d["kind"] == "time":
+            out.append(f"  구간: 시간 기준, 남은 시간 {_fmt_left(d['left_s'])} (사용: 답변 {u.get('answers', 0)}회, 지시 {u.get('steps', 0)}회)")
+        else:
+            left = [f"{k_} {b[k] - u.get(k, 0)}회 남음" for k, k_ in (("answers", "답변"), ("steps", "지시")) if b.get(k) is not None]
+            out.append(f"  구간: 횟수 기준, {', '.join(left)} (안전 상한까지 {_fmt_left(d['left_s'])})")
+        fg = d["flood_guard"]
+        out.append("  폭주 감지: " + (f"{int(fg['window'] // 60)}분 {fg['max']}회" if fg else "꺼짐"))
+        out.append(f"  답변 대기 {int(d['answer_timeout'])}초 / 답변 작성 {int(d['answer_work_timeout'])}초 (켤 때의 정책)")
+        out.append(f"  켠 쪽: {d['set_by']}")
+    elif d["mode"] != "off":
+        out.append("  설정 파일의 시작 기본 모드입니다 (구간이 아님: 지시/답변 1회당 상한이 적용됩니다)")
+    elif d["ended"]:
+        out.append(f"  마지막 종료 사유: {d['ended']} ({d['set_by']})")
+    for name, ln in d["progress"].items():
+        out.append(f"  진행 신호: {name} working · {ln}")
+    qs = pending(ctx.project, tab=tab.name)
+    out.append(f"  대기 중인 질문: {len(qs)}개" + "".join(f"\n    {q['id']} [{q['kind']}] {q['agent']}" for q in qs))
+    return out
+
+
+def answer_limits(ctx, tab) -> tuple[float, float]:
+    """(answer_timeout, answer_work_timeout) in force: the interval's snapshot, else the config policy."""
+    st = interval_state(ctx, tab)
+    if st:
+        return float(st["answer_timeout"]), float(st["answer_work_timeout"])
+    return float(tab.policy["answer_timeout"]), float(tab.policy["answer_work_timeout"])
+
+
+def idle_grace_s() -> float:
+    """An orchestrator that went idle/done without answering a question it has seen: this long, then the user."""
+    return float(os.environ.get("HC_ORCH_IDLE_S", 60))
+
+
+def mark_seen(project: Project, qids) -> None:
+    """The orchestrator looked at these questions (hctrl pending / wait): start the answer-writing phase."""
+    for qid in qids:
+        def fn(c):
+            if c.get("status") != "pending" or c.get("seen_at"):
+                return False
+            c["seen_at"] = time.time()
+        q = update(project, qid, fn)
+        if q and q.get("seen_at"):
+            audit(project, "seen", q)
+
+
+class AnswerClock:
+    """Two-phase answer time (PLAN 2-6). check(q) -> (phase, reason) once the question's time is up.
+    확인: created -> seen_at, `answer_timeout`. 작성: seen_at -> answer, `answer_work_timeout`; an
+    orchestrator that is idle/done without answering gets `idle_grace_s` more, then the user."""
+
+    def __init__(self, ctx, tab):
+        self.ctx, self.tab = ctx, tab
+        self.idle_since: float | None = None
+
+    def check(self, q: dict) -> tuple[str, str] | None:
+        from .herdr import HerdrError, agent_status
+        t1, t2 = answer_limits(self.ctx, self.tab)
+        now = time.time()
+        seen = q.get("seen_at")
+        if not seen:
+            if now >= q["created"] + t1:
+                return "확인", "답변 시간 초과 (orchestrator가 질문을 확인하지 않음) → 사용자"
+            return None
+        if now >= seen + t2:
+            return "작성", "답변 작성 시간 초과 → 사용자"
+        try:
+            st = agent_status(self.ctx.h, orch_name(self.tab.name))
+        except HerdrError:
+            st = None
+        if st in ("idle", "done"):
+            self.idle_since = self.idle_since or now
+            if now - self.idle_since >= idle_grace_s():
+                return "작성", "orchestrator가 답하지 않고 끝났습니다 → 사용자"
+        else:
+            self.idle_since = None
+        return None
+
+
+def summarize(rows: list[dict], open_qs: list[dict], tab: str, since: float, until: float | None = None,
+              runs: list[dict] | None = None) -> list[str]:
+    """Readable summary of one unattended interval from audit rows (pure: same rows, same text)."""
+    rs = [r for r in rows if r.get("ts", 0) >= since and (until is None or r["ts"] <= until)
+          and (r.get("tab") == tab)]
+    ans = [r for r in rs if r["event"] == "answered" and r.get("by") not in (None, "user")]
+    allow = [r for r in ans if (r.get("answer") or {}).get("decision") == "allow"]
+    deny = [r for r in ans if (r.get("answer") or {}).get("decision") == "deny"]
+    esc = [r for r in rs if r["event"] == "escalated"]
+    tmo = [r for r in rs if r["event"] == "timeout"]
+    scr = [r for r in rs if r["event"] == "handled_on_screen"]
+    out = [f"무인 구간 요약 (탭 {tab})",
+           f"- orchestrator가 답한 질문: {len(ans)}개 (허용/선택 {len(allow)}, 거절 {len(deny)}, 텍스트 {len(ans) - len(allow) - len(deny)})"]
+    for r in allow + deny:
+        d = (r.get("answer") or {}).get("decision") or "text"
+        out.append(f"    · {r.get('id')} {d}: {r.get('what') or r.get('tool_name') or r.get('kind')}")
+    out.append(f"- 사용자에게 넘긴 요청: {len(esc)}개")
+    for r in esc:
+        out.append(f"    · {r.get('agent')} {r.get('tool_name')}: {r.get('reason')}")
+    out.append(f"- 시간 초과로 넘어간 질문: {len(tmo)}개" + (f" (화면에서 직접 처리 {len(scr)}개)" if scr else ""))
+    out.append(f"- 아직 대기 중인 질문: {len(open_qs)}개")
+    for q in open_qs:
+        out.append(f"    · {q['id']} [{q['kind']}] {q['agent']}: {(describe(q) or '-')[:120]}")
+    retries = [r for r in rs if r["event"] == "llm_retry"]
+    ended = [r for r in rs if r["event"] in ("llm_giveup", "llm_auth")]
+    if retries or ended:
+        out.append(f"- LLM 오류 자동 재개: {len(retries)}회")
+        for r in retries:
+            out.append(f"    · {r.get('agent')} {r.get('n')}번째: {r.get('reason')}")
+        for r in ended:
+            out.append(f"    · {r.get('agent')} " + ("인증 오류로 중단" if r["event"] == "llm_auth" else "재개 횟수 소진") + f": {r.get('reason')}")
+    stalls = [r for r in rs if r["event"] == "stall"]
+    if stalls:
+        out.append(f"- 멈춤 의심 알림: {len(stalls)}회")
+        for r in stalls:
+            out.append(f"    · {r.get('agent')}: working인데 화면이 {int(r.get('for_s', 0)) // 60}분째 그대로")
+    if runs:
+        out.append(f"- 진행 중인 run: {len(runs)}개")
+        for r in runs:
+            out.append(f"    · {r['id']} {r.get('flow')}: {r['status']}")
+    return out
+
+
 # ------------------------------------------------------------------ policy
 def work_roots(ctx, tab) -> list[Path]:
     roots = [ctx.project.root.resolve()]
@@ -204,7 +645,7 @@ def policy_escalation(ctx, tab, tool_name: str, tool_input: dict, cwd: str | Non
     text = json.dumps(tool_input, ensure_ascii=False)
     low = text.lower()
     plain = "\n".join(_strings(tool_input)).lower()
-    for d in tab.policy.get("deny") or []:
+    for d in runtime_policy(ctx, tab).get("deny") or []:
         if d.lower() in low or d.lower() in plain:
             return f"정책 deny 목록 '{d}'"
     if re.search(r"(~|\$home|\$\{home\})/\.local", plain):
@@ -317,9 +758,10 @@ def answer(ctx, actor, qid: str, text: str, json_answers: str | None = None) -> 
     if actor.kind == "orch":
         if tab is None or actor.tab != tab.name:
             raise ScopeError("다른 탭의 질문에는 답할 수 없습니다")
-        if tab.unattended == "off":
+        mode = effective_mode(ctx, tab)
+        if mode == "off":
             raise ScopeError(f"탭 {tab.name}의 무인 모드가 off입니다. 사용자가 답해야 합니다")
-        if q["kind"] == "permission" and tab.unattended != "approve":
+        if q["kind"] == "permission" and mode != "approve":
             raise ScopeError("권한 승인은 unattended: approve일 때만 orchestrator가 답할 수 있습니다")
     try:
         parsed = parse_answer(q, text, json_answers)
@@ -337,21 +779,80 @@ def answer(ctx, actor, qid: str, text: str, json_answers: str | None = None) -> 
     q = update(ctx.project, qid, apply)
     if q is None or state.get("was") != "pending":
         raise RuntimeError(f"질문 {qid}은 이미 {state.get('was')} 상태입니다")
-    audit(ctx.project, "answered", q, by=str(actor), answer=parsed)
+    audit(ctx.project, "answered", q, by=str(actor), answer=parsed, what=describe(q)[:200])
     return q
 
 
 # -------------------------------------------------------------------- hook
+HOOK_VERSION = 2  # part of the claude work agents' fingerprint: agents started without the always-on hook restart once
+
+
+# ---- orchestrator side (PLAN 2-4): the confirmation dialog for `hctrl auto on` and the /hctrl:auto command
+# permissions.ask beats --allowedTools 'Bash(hctrl:*)' in every permission mode (probe j0003 P1/P2); `hctrl * auto on*`
+# also covers `hctrl --project X auto on` (the `:*` form is a literal prefix and would not match it).
+ASK_RULES = ["Bash(hctrl auto on:*)", "Bash(hctrl * auto on*)", "Bash(herdr_ctl auto on:*)", "Bash(herdr_ctl * auto on*)"]
+AUTO_COMMAND = """---
+description: 무인 모드를 켭니다 (hctrl auto on). 인자 예: approve 6h, answer 3h, approve 답변 50회 지시 40회
+argument-hint: "[answer|approve] [1h|3h|6h|답변 N회 지시 N회]"
+disable-model-invocation: true
+---
+사용자가 `/hctrl:auto`를 직접 실행했습니다. 무인 모드를 켜는 일만 합니다. 인자: $ARGUMENTS
+
+1. 필요한 값을 정합니다.
+   - 모드: `answer`(작업 agent의 질문에만 대신 답) 또는 `approve`(질문과 권한 승인 모두).
+   - 끝나는 기준은 하나만: 시간(`--for 1h`, 최대 24h) 또는 횟수(`--answers N --steps N`, 답변 N회·지시 N회).
+   - 인자에 모드와 기준이 모두 있으면 질문 없이 2단계로 갑니다. 예: `approve 6h` → `hctrl auto on approve --for 6h`,
+     `answer 답변 50회 지시 40회` → `hctrl auto on answer --answers 50 --steps 40`.
+   - 일부만 있거나 인자가 없으면 모자란 것만 AskUserQuestion **한 번**(질문 2개)으로 묻습니다.
+     모드: answer / approve. 끝나는 기준: 1시간(추천) / 3시간 / 6시간 (사용자가 직접 입력하면 시간, 예 90m·12h, 또는 "답변 N회, 지시 N회").
+2. `hctrl auto on <모드> (--for <시간> | --answers N --steps N)`를 **한 번만** 실행합니다.
+   실행 전에 "확인창이 뜹니다. 화면에서 허용해 주세요"라고 알립니다. 확인창은 hctrl이 아니라 사용자가 처리합니다.
+   거절되거나 오류가 나면 다시 시도하지 말고 그대로 보고합니다. 오류가 "권한이 auto"나 "bypass" 때문이라면
+   이 창에서는 켤 수 없습니다. 사용자에게 "UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on …`으로 켜세요"라고
+   안내하고 끝냅니다 (다른 경로로 우회하지 않습니다).
+3. `hctrl auto`를 실행해 결과(모드, 남은 시간이나 예산, 폭주 감지)를 짧게 보고합니다.
+4. 이 명령에서는 그 밖의 명령을 실행하지 않습니다.
+"""
+
+
+def orch_settings(ctx, tab, m) -> Path | None:
+    """Settings file for a claude orchestrator: the ask rule that puts `hctrl auto on` behind the confirmation dialog."""
+    if m.type != "orch" or m.kind != "claude":
+        return None
+    path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
+    write_json(path, {"permissions": {"ask": list(ASK_RULES)}})
+    return path
+
+
+def plugin_dir(ctx) -> Path:
+    """<secure_dir>/plugin: plugin `hctrl` with the user-only command /hctrl:auto (disable-model-invocation)."""
+    d = ctx.project.secure_dir / "plugin"
+    (d / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (d / "commands").mkdir(exist_ok=True)
+    write_json(d / ".claude-plugin" / "plugin.json",
+               {"name": "hctrl", "version": "1.0.0", "description": "hctrl: 무인 모드 켜기 (/hctrl:auto)"})
+    cmd = d / "commands" / "auto.md"
+    if not cmd.exists() or cmd.read_text() != AUTO_COMMAND:
+        cmd.write_text(AUTO_COMMAND)
+    return d
+
+
+def hook_wanted(tab, m) -> bool:
+    """Every claude work agent of a tab with an orchestrator gets the hook (it answers "pass" when the mode is off)."""
+    return m.type == "agent" and m.kind == "claude" and tab is not None and tab.orchestrator is not None
+
+
 def hook_settings(ctx, tab, m) -> Path | None:
-    """Write the PermissionRequest hook settings for claude work agent `m` (None when not needed)."""
-    if m.type != "agent" or m.kind != "claude" or tab.unattended == "off":
+    """Write the PermissionRequest hook settings for claude work agent `m` (None when not needed).
+    Installed whatever the mode is: `hctrl auto on` switches the mode later without a restart, and
+    run_hook decides per request from the runtime mode file."""
+    if not hook_wanted(tab, m):
         return None
     src = str(Path(__file__).resolve().parent.parent)
     cmd = (f"PYTHONPATH={shlex.quote(src)} {shlex.join(self_cmd())} "
            f"--project {shlex.quote(str(ctx.project.root))} _perm-hook {shlex.quote(m.name)}")
-    matcher = "AskUserQuestion" if tab.unattended == "questions" else "*"
-    timeout = int(tab.policy["answer_timeout"]) + 60
-    data = {"hooks": {HOOK_EVENT: [{"matcher": matcher,
+    timeout = int(max(tab.policy["answer_timeout"], tab.policy["answer_work_timeout"])) + 60
+    data = {"hooks": {HOOK_EVENT: [{"matcher": "*",
                                     "hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]}}
     path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
     write_json(path, data)
@@ -396,7 +897,10 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
         return ""
     m = ctx.cfg.member(agent)
     tab = ctx.cfg.tab(m.tab) if m else None
-    if m is None or tab is None or m.type != "agent" or m.kind != "claude" or tab.unattended == "off":
+    if m is None or tab is None or m.type != "agent" or m.kind != "claude":
+        return ""
+    mode = effective_mode(ctx, tab)
+    if mode == "off":
         return ""
     pane = os.environ.get("HERDR_PANE_ID")
     rec = ctx.state.member(agent) or {}
@@ -409,7 +913,7 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
             return ""
         kind = "choice"
     else:
-        if tab.unattended != "approve" or not isinstance(tool, str):
+        if mode != "approve" or not isinstance(tool, str):
             return ""
         kind = "permission"
         why = policy_escalation(ctx, tab, tool, tinput, data.get("cwd"))
@@ -425,10 +929,11 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
     audit(ctx.project, "asked", q)
     ctx.h.notify(f"hctrl: 질문 {q['id']} ({agent})",
                  f"{q['question'][:200]}\n답: hctrl answer {q['id']} … (orchestrator 또는 사용자)")
-    deadline = q["created"] + tab.policy["answer_timeout"]
+    clock = AnswerClock(ctx, tab)
     grace_end = q["created"] + hook_grace_s()
     seen_blocked = False
     out: dict = {}
+    timed_out: list = []
 
     def deliver(c):
         if c.get("status") != "answered":
@@ -450,7 +955,15 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
             return out["json"]
         if cur.get("status") != "pending":
             return ""
-        if time.time() >= deadline:
+        now_mode = effective_mode(ctx, tab)  # re-read every round: `hctrl auto off` ends the wait at once
+        if now_mode == "off" or (kind == "permission" and now_mode != "approve"):
+            cur = update(ctx.project, q["id"], close("무인 모드 off" if now_mode == "off" else "무인 모드 변경")) or {}
+            if cur.get("status") == "expired":
+                audit(ctx.project, "mode_closed", cur, reason=cur.get("closed_reason"))
+                return ""
+            continue  # it was answered meanwhile: deliver it
+        timed_out = clock.check(cur) or []
+        if timed_out:
             break
         if time.time() >= grace_end:
             try:
@@ -465,13 +978,14 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep) -> str:
                     return ""
                 continue  # it was answered meanwhile: deliver it
         sleep(poll_s())
-    cur = update(ctx.project, q["id"], close("답변 시간 초과 → 사용자")) or {}
+    phase, why = timed_out
+    cur = update(ctx.project, q["id"], close(why)) or {}
     if cur.get("status") == "answered":  # answered right at the deadline: still deliver
         cur = update(ctx.project, q["id"], deliver) or {}
         if "json" in out:
             audit(ctx.project, "delivered", cur)
             return out["json"]
     if cur.get("status") == "expired":
-        audit(ctx.project, "timeout", cur)
+        audit(ctx.project, "timeout", cur, phase=phase)
         ctx.h.notify(f"hctrl: 질문 {q['id']} 시간 초과", f"{agent}: 화면에서 직접 처리하세요")
     return ""

@@ -1993,6 +1993,54 @@ const UNATTENDED_HELP = {
   questions: "agent의 질문에는 orchestrator가 대신 답하고, 권한 승인은 사용자가 합니다.",
   approve: "질문과 권한 승인 모두 orchestrator가 처리합니다. 위험한 요청(안전장치)은 사용자에게 넘깁니다.",
 };
+// unattended_policy: same defaults as config.py DEFAULT_POLICY. Boxes keep what was typed (validation and wording
+// come from config.py through the check, shown by markFor); an empty box removes the key = back to the default.
+const POLICY_DEFAULT = { answer_timeout: 600, max_answers_per_ask: 30, answer_work_timeout: 1800, flood_window: 600, flood_max: 20, llm_retry_max: 6, stall_notice: 600 };
+function policyDuration(text) {  // "5m" stays text, bare digits become a number (a wrong form is left for config.py to refuse)
+  const v = String(text).trim();
+  return v === "" ? undefined : /^\d+$/.test(v) ? Number(v) : v;
+}
+function policyCount(text) {
+  const v = String(text).trim();
+  return v === "" ? undefined : /^-?\d+$/.test(v) ? Number(v) : v;
+}
+function policyDeny(text) {  // one entry per line, blank lines ignored
+  const l = String(text).split("\n").map((s) => s.trim()).filter(Boolean);
+  return l.length ? l : undefined;
+}
+function policyFlood(off, windowText, maxText) {  // false = off; undefined = default; else {window?, max?}
+  if (off) return false;
+  const w = policyDuration(windowText), m = policyCount(maxText);
+  if (w === undefined && m === undefined) return undefined;
+  const o = {}; if (w !== undefined) o.window = w; if (m !== undefined) o.max = m;
+  return o;
+}
+function setPolicy(t, key, value) {
+  const p = Object.assign({}, t.unattended_policy);
+  if (value === undefined) delete p[key]; else p[key] = value;
+  if (Object.keys(p).length) t.unattended_policy = p; else delete t.unattended_policy;
+}
+function policySeconds(v) {
+  if (typeof v === "number") return v;
+  const m = /^(\d+)(ms|s|m|h)?$/.exec(String(v).trim());
+  return m ? Number(m[1]) * { ms: 0.001, s: 1, m: 60, h: 3600 }[m[2] || "s"] : NaN;
+}
+function policySummary(t) {  // non-default values only, for the folded line
+  const p = t.unattended_policy;
+  if (!p || typeof p !== "object") return [];
+  const out = [];
+  if ("answer_timeout" in p && policySeconds(p.answer_timeout) !== POLICY_DEFAULT.answer_timeout) out.push("답변 대기 " + p.answer_timeout);
+  if ("max_answers_per_ask" in p && p.max_answers_per_ask !== POLICY_DEFAULT.max_answers_per_ask) out.push("답변 상한 " + p.max_answers_per_ask);
+  if ("answer_work_timeout" in p && policySeconds(p.answer_work_timeout) !== POLICY_DEFAULT.answer_work_timeout) out.push("작성 대기 " + p.answer_work_timeout);
+  const fg = p.flood_guard;
+  if (fg === false || fg === "off") out.push("폭주 감지 꺼짐");
+  else if (fg && typeof fg === "object" && ((fg.window !== undefined && policySeconds(fg.window) !== POLICY_DEFAULT.flood_window) || (fg.max !== undefined && fg.max !== POLICY_DEFAULT.flood_max))) out.push("폭주 감지 " + (fg.window ?? "10m") + "/" + (fg.max ?? 20) + "회");
+  if ("llm_retry_max" in p && p.llm_retry_max !== POLICY_DEFAULT.llm_retry_max) out.push("LLM 재개 " + p.llm_retry_max + "회");
+  if (Array.isArray(p.llm_error_patterns) ? p.llm_error_patterns.length : "llm_error_patterns" in p) out.push("LLM 오류 문구 " + (Array.isArray(p.llm_error_patterns) ? p.llm_error_patterns.length + "개" : "?"));
+  if ("stall_notice" in p && policySeconds(p.stall_notice) !== POLICY_DEFAULT.stall_notice) out.push("멈춤 알림 " + p.stall_notice);
+  if (Array.isArray(p.deny) ? p.deny.length : "deny" in p) out.push("deny " + (Array.isArray(p.deny) ? p.deny.length + "개" : "?"));
+  return out;
+}
 // permission modes a kind takes at start: claude all of them, opencode only auto (--auto);
 // other kinds follow their own config file
 const permModes = (spec) => { const k = spec.kind || "claude"; return k === "claude" ? PERMS : k === "opencode" ? ["auto"] : []; };
@@ -2308,7 +2356,7 @@ function renderTabView(tname, t) {
     desc("저장하면 herdr에 이렇게 배치됩니다."), renderPreview(tname, t),
     h("p", { class: "legend", style: "margin-top:4px" }, h("span", { class: "dot orch" }), " orchestrator  ",
       h("span", { class: "dot agent" }), " agent  ", h("span", { class: "dot shell" }), " 쉘"));
-  return h("div", {}, title, liveCard(tname, t), issueList("tabs." + tname), quickSetup(tname, t), h("div", { class: "cols" }, left, h("div", {}, right)),
+  return h("div", {}, title, liveCard(tname, t), autoCard(tname, t), issueList("tabs." + tname), quickSetup(tname, t), h("div", { class: "cols" }, left, h("div", {}, right)),
     tabSteps(tname));
 }
 
@@ -2364,7 +2412,12 @@ function renderOrch(tname, t) {
       "orchestrator 자신의 일하는 방식을 씁니다. 작업자 분담표는 각 agent의 한 줄 역할로 자동으로 만들어집니다.")));
   // rarely changed settings stay folded; non-default values are summarized on the folded line
   const changedBits = [o.primary_agent ? "주 agent " + o.primary_agent : null, o.permission && o.permission !== "readonly" ? "권한 " + o.permission : null,
-    role !== "confirm" ? "역할 정책 " + role : null, unatt !== "off" ? "무인 모드 " + unatt : null].filter(Boolean);
+    role !== "confirm" ? "역할 정책 " + role : null, unatt !== "off" ? "무인 모드 " + unatt : null, ...policySummary(t)].filter(Boolean);
+  const pol = t.unattended_policy && typeof t.unattended_policy === "object" ? t.unattended_policy : {};
+  const ppath = "tabs." + tname + ".unattended_policy";
+  const dimmed = unatt === "off" ? "opacity:.55" : "";
+  const fgOff = pol.flood_guard === false || pol.flood_guard === "off";
+  const fgObj = pol.flood_guard && typeof pol.flood_guard === "object" ? pol.flood_guard : {};  // editable while off, just not in effect yet
   const adv = h("details", { class: "adv", open: S.adv.has(tname) },
     h("summary", {}, "고급 설정 (권한 · 역할 정책 · 무인 모드)",
       h("span", { class: "advsum" }, changedBits.length ? "· " + changedBits.join(" · ") : "· 모두 기본값")),
@@ -2380,7 +2433,46 @@ function renderOrch(tname, t) {
         h("select", { "aria-label": "무인 모드", onchange: (e) => { if (e.target.value === "off") delete t.unattended; else t.unattended = e.target.value; changed(); } },
           [["off", "off (모두 사용자)"], ["questions", "questions (질문만 대신 답)"], ["approve", "approve (승인도 대신)"]]
             .map(([v, l]) => h("option", { value: v, selected: v === unatt }, l))),
-        UNATTENDED_HELP[unatt])));
+        UNATTENDED_HELP[unatt] + " 여기서 고르는 값은 시작 기본 모드입니다. 실행 중에는 탭 화면의 [무인 모드]나 hctrl auto로 켜고 끕니다."),
+      frow(["답변 대기 시간", markFor(ppath + ".answer_timeout")],
+        h("input", { value: pol.answer_timeout === undefined ? "" : String(pol.answer_timeout), placeholder: "10m (기본)", style: dimmed, "aria-label": "답변 대기 시간",
+          onchange: (e) => { setPolicy(t, "answer_timeout", policyDuration(e.target.value)); changed(); } }),
+        "질문이 생긴 뒤 orchestrator가 답하기까지 기다리는 시간입니다 (10초~1시간, 예: 300s, 10m). 넘기면 사용자에게 넘어갑니다. 비우면 기본값(10분)."),
+      frow(["지시 1회당 답변 상한", markFor(ppath + ".max_answers_per_ask")],
+        h("input", { value: pol.max_answers_per_ask === undefined ? "" : String(pol.max_answers_per_ask), placeholder: "30 (기본)", inputmode: "numeric", style: dimmed, "aria-label": "지시 1회당 답변 상한",
+          onchange: (e) => { setPolicy(t, "max_answers_per_ask", policyCount(e.target.value)); changed(); } }),
+        "지시 한 번에 orchestrator가 대신 답할 수 있는 횟수 (0 이상의 정수). 비우면 기본값(30)."),
+      frow(["답변 작성 시간", markFor(ppath + ".answer_work_timeout")],
+        h("input", { value: pol.answer_work_timeout === undefined ? "" : String(pol.answer_work_timeout), placeholder: "30m (기본)", style: dimmed, "aria-label": "답변 작성 시간",
+          onchange: (e) => { setPolicy(t, "answer_work_timeout", policyDuration(e.target.value)); changed(); } }),
+        "orchestrator가 질문을 확인한 뒤 답을 쓰는 데 주는 시간입니다 (1분~6시간). 느린 LLM을 위해 확인 대기보다 길게 둡니다. 비우면 기본값(30분)."),
+      frow(["폭주 감지", markFor(ppath + ".flood_guard")],
+        h("div", { class: "row small", style: dimmed + ";gap:6px;flex-wrap:wrap" },
+          h("label", { class: "row small" }, h("input", { type: "checkbox", checked: fgOff, "aria-label": "폭주 감지 끄기",
+            onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(e.target.checked, "", "")); changed(); } }), "끄기"),
+          h("input", { value: fgObj.window === undefined ? "" : String(fgObj.window), placeholder: "10m", disabled: fgOff, style: "width:70px", "aria-label": "폭주 감지 시간 창",
+            onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(false, e.target.value, fgObj.max === undefined ? "" : String(fgObj.max))); changed(); } }),
+          "동안",
+          h("input", { value: fgObj.max === undefined ? "" : String(fgObj.max), placeholder: "20", inputmode: "numeric", disabled: fgOff, style: "width:50px", "aria-label": "폭주 감지 횟수",
+            onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(false, fgObj.window === undefined ? "" : String(fgObj.window), e.target.value)); changed(); } }),
+          "회 초과"),
+        "무인 구간(hctrl auto on) 안에서 이 시간 동안 답변 또는 지시가 이 횟수를 넘으면 구간을 끝냅니다. 비우면 기본값(10분 20회)."),
+      frow(["LLM 오류 재개 횟수", markFor(ppath + ".llm_retry_max")],
+        h("input", { value: pol.llm_retry_max === undefined ? "" : String(pol.llm_retry_max), placeholder: "6 (기본)", inputmode: "numeric", "aria-label": "LLM 오류 재개 횟수",
+          onchange: (e) => { setPolicy(t, "llm_retry_max", policyCount(e.target.value)); changed(); } }),
+        "작업 agent가 LLM 오류로 결과 없이 멈추면 1→2→5→10분 간격으로 '이어서 하라'고 다시 지시하는 최대 횟수입니다 (0~20, 무인 모드와 관계없이 항상 적용). 0이면 자동 재개 안 함. 인증 오류(401/403 등)는 재개하지 않습니다."),
+      frow(["LLM 오류 문구 추가", markFor(ppath + ".llm_error_patterns")],
+        h("textarea", { rows: 2, placeholder: "한 줄에 하나 (화면 마지막 줄에 있으면 LLM 오류로 봄)", "aria-label": "LLM 오류 문구",
+          onchange: (e) => { setPolicy(t, "llm_error_patterns", policyDeny(e.target.value)); changed(); } }, Array.isArray(pol.llm_error_patterns) ? pol.llm_error_patterns.join("\n") : ""),
+        "기본 목록(API Error, overloaded, rate limit, 429, 5xx, 연결 오류 등)에 더할 회사 LLM 고유의 오류 문구입니다 (예: 접속자가 너무 많습니다)."),
+      frow(["멈춤 의심 알림", markFor(ppath + ".stall_notice")],
+        h("input", { value: pol.stall_notice === undefined ? "" : String(pol.stall_notice), placeholder: "10m (기본)", "aria-label": "멈춤 의심 알림 시간",
+          onchange: (e) => { setPolicy(t, "stall_notice", policyDuration(e.target.value)); changed(); } }),
+        "agent가 working인데 화면이 이 시간 동안 그대로면 알림을 한 번 보냅니다 (1분~6시간). 자동으로 중단하거나 다시 지시하지 않습니다."),
+      frow(["deny 목록", markFor(ppath + ".deny")],
+        h("textarea", { rows: 3, placeholder: "한 줄에 하나", style: dimmed, "aria-label": "deny 목록",
+          onchange: (e) => { setPolicy(t, "deny", policyDeny(e.target.value)); changed(); } }, Array.isArray(pol.deny) ? pol.deny.join("\n") : ""),
+        "무인 모드에서도 항상 사용자에게 넘길 요청 패턴입니다 (한 줄에 하나, 빈 줄은 무시). 비우면 기본값(없음).")));
   adv.addEventListener("toggle", () => { if (adv.open) S.adv.add(tname); else S.adv.delete(tname); });
   card.append(adv);
   return card;
@@ -2763,7 +2855,7 @@ function liveCard(tname, t) {
   if (!S.running) return null;
   const members = (lt && lt.members) || [];
   const stat = (m) => h("span", { class: "small" }, h("span", { class: "dot " + (m.type === "orch" ? "orch" : m.type === "shell" ? "shell" : "agent") }), " ",
-    m.name, " ", h("span", { class: "muted" }, m.status || "창 없음"));
+    m.name, " ", h("span", { class: "muted" }, m.status || "창 없음", m.progress ? " · " + m.progress : ""));
   const pend = (S.pending || []).filter((c) => members.some((m) => m.name === c.name)).length;
   const open = lt && lt.open;
   return h("div", { class: "card k base livecard" }, h("h3", {}, "실행 제어", h("span", { class: "grow" }),
@@ -2777,6 +2869,69 @@ function liveCard(tname, t) {
       pend ? h("button", { onclick: () => refreshChanges(true) }, "변경 반영 (" + pend + ")") : null,
       h("button", { title: "잠시 닫기 또는 탭 종료(세션 산출물 정리)", onclick: () => { if (!needSave()) endDialog(tname); } }, "■ 탭 종료 ▾"),
       delBtn));
+}
+
+// ----------------------------------------------------- unattended mode now (same as `hctrl auto`, run as the user)
+const fmtLeft = (sec) => { sec = Math.max(0, Math.floor(sec)); return sec >= 3600 ? Math.floor(sec / 3600) + "시간 " + Math.floor(sec % 3600 / 60) + "분" : Math.floor(sec / 60) + "분 " + (sec % 60) + "초"; };
+function autoSummary(a) {
+  if (!a) return "상태를 읽지 못했습니다";
+  if (a.mode === "off") return "off" + (a.ended ? " · 마지막 종료: " + a.ended : "");
+  const mode = a.mode === "approve" ? "approve (질문 + 승인)" : "answer (질문만)";
+  if (!a.interval) return mode + " · 설정 파일의 시작 기본 모드 (구간 아님)";
+  const u = a.used || {}, b = a.budget || {};
+  const rest = a.kind === "time" ? "남은 시간 " + fmtLeft(a.left_s)
+    : ["answers", "steps"].filter((k) => b[k] != null).map((k) => (k === "answers" ? "답변 " : "지시 ") + (b[k] - (u[k] || 0)) + "회 남음").join(", ");
+  return mode + " · " + rest + " · 폭주 감지 " + (a.flood_guard ? Math.round(a.flood_guard.window / 60) + "분 " + a.flood_guard.max + "회" : "꺼짐");
+}
+function autoDialog(tname) {
+  const o = { mode: "approve", basis: "time", preset: "1h", custom: "", answers: "30", steps: "20", flood: true };
+  const radio = (name, val, label, cur, set, hint) => h("label", { class: "opt" }, h("input", { type: "radio", name, checked: cur === val, onchange: () => { set(val); } }),
+    h("b", {}, label), hint ? h("span", { class: "muted small" }, hint) : null);
+  const body = h("div", {},
+    h("p", { class: "small" }, h("b", {}, "모드")),
+    radio("am", "questions", "answer", o.mode, (v) => { o.mode = v; }, "작업 agent의 질문에만 orchestrator가 대신 답합니다. 권한 승인은 사용자가 처리합니다."),
+    radio("am", "approve", "approve", o.mode, (v) => { o.mode = v; }, "질문과 권한 승인 모두 orchestrator가 처리합니다 (안전장치에 걸리는 요청은 사용자에게)."),
+    h("p", { class: "small" }, h("b", {}, "끝나는 기준 (하나만)")),
+    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", checked: true, onchange: () => { o.basis = "time"; } }), h("b", {}, "시간"),
+      h("select", { "aria-label": "시간", onchange: (e) => { o.preset = e.target.value; } },
+        [["1h", "1시간 (추천)"], ["3h", "3시간"], ["6h", "6시간"], ["custom", "직접 입력"]].map(([v, l]) => h("option", { value: v }, l))),
+      h("input", { placeholder: "예: 90m, 12h (최대 24h)", "aria-label": "직접 입력 시간", style: "width:170px", oninput: (e) => { o.custom = e.target.value; o.preset = "custom"; o.basis = "time"; } })),
+    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", onchange: () => { o.basis = "count"; } }), h("b", {}, "횟수"),
+      "답변", h("input", { value: o.answers, inputmode: "numeric", style: "width:60px", "aria-label": "답변 횟수", oninput: (e) => { o.answers = e.target.value; o.basis = "count"; } }), "회 ·",
+      "지시", h("input", { value: o.steps, inputmode: "numeric", style: "width:60px", "aria-label": "지시 횟수", oninput: (e) => { o.steps = e.target.value; o.basis = "count"; } }), "회",
+      h("span", { class: "muted small" }, "둘 중 하나를 다 쓰면 끝납니다. 시간 제한은 없고 안전 상한 24시간만 있습니다.")),
+    h("label", { class: "row small" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { o.flood = e.target.checked; } }), "폭주 감지 켜기 (이번 구간)"));
+  opDialog("탭 '" + tname + "' 무인 모드 켜기", body, h("button", { class: "primary", onclick: async (e) => {
+    const req = { mode: o.mode === "questions" ? "answer" : "approve", flood_guard: o.flood };
+    if (o.basis === "time") req.for = o.preset === "custom" ? o.custom.trim() : o.preset;
+    else { const a = Number(o.answers), st = Number(o.steps);
+      if (!Number.isInteger(a) || a < 1 || !Number.isInteger(st) || st < 1) { toast("답변·지시 횟수는 1 이상의 정수입니다"); return; }
+      req.answers = a; req.steps = st; }
+    e.target.disabled = true;
+    try { const res = await tabOp(tname, "auto-on", req); $("tabOpDialog").close(); S.live = { running: res.running, tabs: res.tabs }; toast("무인 모드를 켰습니다"); render(); }
+    catch (err) { toast(err.message); e.target.disabled = false; }
+  } }, "켜기"));
+}
+async function autoOff(tname) {
+  if (!confirm("무인 모드를 끄고 대기 중인 질문을 사용자에게 넘길까요?")) return;
+  try { const res = await tabOp(tname, "auto-off", {}); S.live = { running: res.running, tabs: res.tabs };
+    opDialog("탭 '" + tname + "' 무인 구간 요약", h("pre", { class: "small", style: "white-space:pre-wrap" }, (res.lines || []).join("\n")), null); render(); }
+  catch (e) { toast(e.message); }
+}
+function autoCard(tname, t) {
+  const lt = liveTab(tname);
+  if (!S.running || !S.exists || !hasOrch(t) || !lt || lt.closed || !lt.auto && lt.auto !== null) return null;
+  const a = lt.auto, on = a && a.mode !== "off";
+  return h("div", { class: "card k base livecard" }, h("h3", {}, "무인 모드", h("span", { class: "grow" }),
+      h("button", { class: "link small", title: "상태 새로고침", onclick: refreshLive }, "↻ 새로고침")),
+    h("p", { class: "small", style: "margin:0 0 6px" }, h("b", {}, "지금: "), autoSummary(a),
+      a && a.pending ? h("span", { class: "muted" }, " · 대기 질문 " + a.pending + "개 (hctrl pending)") : null),
+    a && a.progress && Object.keys(a.progress).length ? h("p", { class: "small muted", style: "margin:0 0 6px" },
+      Object.entries(a.progress).map(([n, l]) => n + " working · " + l).join("  ·  ")) : null,
+    a && a.bypass ? h("p", { class: "warnbox small" }, "orchestrator 권한이 bypass라 켤 수 없습니다 (" + a.bypass + ").") : null,
+    h("p", { class: "row", style: "margin-bottom:0" },
+      h("button", { class: "primary", disabled: !!(a && a.bypass), onclick: () => autoDialog(tname) }, on ? "다시 켜기…" : "켜기…"),
+      on ? h("button", { class: "danger", onclick: () => autoOff(tname) }, "끄기") : null));
 }
 function opDialog(title, body, buttons) {
   $("tabOpBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, title), body,

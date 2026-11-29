@@ -26,7 +26,8 @@ ORCH_KEYS = {"kind", "model", "effort", "primary_agent", "goal", "permission", "
 SHELL_KEYS = {"cwd"}
 WORKTREE_KEYS = {"branch", "base"}
 LIMIT_KEYS = {"max_steps_per_ask", "max_minutes_per_ask", "max_retries_per_agent"}
-POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny"}
+POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny", "answer_work_timeout", "flood_guard",
+               "llm_retry_max", "llm_error_patterns", "stall_notice"}
 FLOW_KEYS = {"steps", "tab"}
 STEP_KEYS = {"agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout"}
 
@@ -39,7 +40,13 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort
 DANGEROUS_ARGS = ("--dangerously-skip-permissions", "bypassPermissions", "--yolo",
                   "--dangerously-bypass-approvals-and-sandbox")
 DEFAULT_LIMITS = {"max_steps_per_ask": 20, "max_minutes_per_ask": 120, "max_retries_per_agent": 3}
-DEFAULT_POLICY = {"answer_timeout": 300.0, "max_answers_per_ask": 30, "deny": []}
+# answer_timeout: question -> orchestrator has seen it; answer_work_timeout: seen -> answer written (PLAN 2-6)
+# flood_guard: {window, max} seconds/count of answers or steps inside one `hctrl auto on` interval; None = off
+DEFAULT_FLOOD_GUARD = {"window": 600.0, "max": 20}
+DEFAULT_POLICY = {"answer_timeout": 600.0, "max_answers_per_ask": 30, "deny": [],
+                  "answer_work_timeout": 1800.0, "flood_guard": dict(DEFAULT_FLOOD_GUARD),
+                  # PLAN 2-7/2-8 (always on, unattended or not): auto-resume after an LLM error, stall notice
+                  "llm_retry_max": 6, "llm_error_patterns": [], "stall_notice": 600.0}
 # args that collide with what hctrl itself passes (permission flags, injected hook settings)
 # opencode: --agent / --auto come from primary_agent / permission
 OPENCODE_MANAGED_ARGS = ("--agent", "--auto")
@@ -97,7 +104,8 @@ class Member:
     role_file: str | None = None
     goal: str | None = None
     cwd: str | None = None
-    unattended: str = "off"  # the tab's unattended mode (set for work agents)
+    unattended: str = "off"  # the tab's configured START mode (set for work agents); the mode in force is runtime state
+    hooked: bool = False  # work agent of a tab with an orchestrator: gets the always-on PermissionRequest hook
     tab_cwd: str | None = None  # the tab's cwd (layout input: moving it needs a re-layout)
     worktree: dict | None = None  # the tab's worktree {branch, base} (layout input)
 
@@ -117,7 +125,7 @@ class TabCfg:
     worktree: dict | None = None
     limits: dict = field(default_factory=lambda: dict(DEFAULT_LIMITS))
     unattended: str = "off"
-    policy: dict = field(default_factory=lambda: dict(DEFAULT_POLICY, deny=[]))
+    policy: dict = field(default_factory=lambda: dict(DEFAULT_POLICY, deny=[], flood_guard=dict(DEFAULT_FLOOD_GUARD), llm_error_patterns=[]))
     title: str | None = None  # herdr tab label shown on screen; `name` stays the id used by commands
     closed: bool = False  # ended (hctrl tab end): kept in config with its prompts, never laid out or watched
 
@@ -269,7 +277,7 @@ class _Checker:
             # allowed (outside unattended tabs, checked per tab), but it lifts the orchestrator's guard rails
             self.warn(f"{path}.permission", "bypass: orchestrator가 승인 없이 코드를 고치고 명령을 실행합니다. "
                                             "프로젝트 밖 상태 폴더도 고칠 수 있어 작업 상한(limits)이 우회될 수 "
-                                            "있습니다. 처음 쓰는 PC라면 claude --permission-mode "
+                                            "있습니다. 그래서 hctrl auto on(무인 모드 켜기)도 거부됩니다. 처음 쓰는 PC라면 claude --permission-mode "
                                             "bypassPermissions를 한 번 직접 실행해 수락해 두세요")
         elif perm == "bypass" and kind == "claude":
             self.warn(f"{path}.permission", "bypass: 모든 권한 확인을 건너뜁니다. 작업 폴더 밖 파일 수정이나 "
@@ -468,7 +476,7 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                 if m.kind and m.kind != "claude":
                     c.warn(f"{tpath}.agents.{m.name}",
                            f"'{m.kind}'는 무인 응답을 지원하지 않습니다. 이 agent의 질문/승인은 사용자에게 넘어갑니다")
-        policy = dict(DEFAULT_POLICY, deny=[])
+        policy = dict(DEFAULT_POLICY, deny=[], flood_guard=dict(DEFAULT_FLOOD_GUARD), llm_error_patterns=[])
         pol = tdata.get("unattended_policy") or {}
         if not isinstance(pol, dict):
             c.err(f"{tpath}.unattended_policy", "객체여야 합니다")
@@ -488,6 +496,60 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     c.err(f"{tpath}.unattended_policy.max_answers_per_ask", "0 이상의 정수여야 합니다")
                 else:
                     policy["max_answers_per_ask"] = v
+            if "answer_work_timeout" in pol:
+                try:
+                    t = parse_duration(pol["answer_work_timeout"])
+                    if t is None or not 60 <= t <= 6 * 3600:
+                        raise ValueError("1분 이상 6시간 이하여야 합니다 (예: 30m)")
+                    policy["answer_work_timeout"] = t
+                except ValueError as e:
+                    c.err(f"{tpath}.unattended_policy.answer_work_timeout", str(e))
+            if "flood_guard" in pol:
+                fg = pol["flood_guard"]
+                if fg is False or fg == "off":  # YAML 1.1 reads a bare `off` as false
+                    policy["flood_guard"] = None
+                elif fg is True or fg == "on":
+                    pass
+                elif not isinstance(fg, dict):
+                    c.err(f"{tpath}.unattended_policy.flood_guard", "off 또는 {window: 10m, max: 20} 형식이어야 합니다")
+                else:
+                    c.keys(fg, {"window", "max"}, f"{tpath}.unattended_policy.flood_guard")
+                    cur = dict(DEFAULT_FLOOD_GUARD)
+                    if "window" in fg:
+                        try:
+                            w = parse_duration(fg["window"])
+                            if w is None or not 10 <= w <= 24 * 3600:
+                                raise ValueError("10초 이상 24시간 이하여야 합니다 (예: 10m)")
+                            cur["window"] = w
+                        except ValueError as e:
+                            c.err(f"{tpath}.unattended_policy.flood_guard.window", str(e))
+                    if "max" in fg:
+                        v = fg["max"]
+                        if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+                            c.err(f"{tpath}.unattended_policy.flood_guard.max", "1 이상의 정수여야 합니다")
+                        else:
+                            cur["max"] = v
+                    policy["flood_guard"] = cur
+            if "llm_retry_max" in pol:
+                v = pol["llm_retry_max"]
+                if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 20:
+                    c.err(f"{tpath}.unattended_policy.llm_retry_max", "0 이상 20 이하의 정수여야 합니다 (0 = 자동 재개 안 함)")
+                else:
+                    policy["llm_retry_max"] = v
+            if "llm_error_patterns" in pol:
+                d = pol["llm_error_patterns"]
+                if not isinstance(d, list) or not all(isinstance(x, str) and x.strip() for x in d):
+                    c.err(f"{tpath}.unattended_policy.llm_error_patterns", "비어 있지 않은 문자열 목록이어야 합니다")
+                else:
+                    policy["llm_error_patterns"] = list(d)
+            if "stall_notice" in pol:
+                try:
+                    t = parse_duration(pol["stall_notice"])
+                    if t is None or not 60 <= t <= 6 * 3600:
+                        raise ValueError("1분 이상 6시간 이하여야 합니다 (예: 10m)")
+                    policy["stall_notice"] = t
+                except ValueError as e:
+                    c.err(f"{tpath}.unattended_policy.stall_notice", str(e))
             if "deny" in pol:
                 d = pol["deny"]
                 if not isinstance(d, list) or not all(isinstance(x, str) and x.strip() for x in d):
@@ -496,6 +558,10 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     policy["deny"] = list(d)
         for m in agents:
             m.unattended = unattended
+            m.hooked = orch is not None
+            if orch is not None and unattended == "off" and m.permission == "bypass":
+                c.warn(f"{tpath}.agents.{m.name}.permission",
+                       "bypass agent는 승인 대화상자가 뜨지 않아, 나중에 hctrl auto on으로 무인 모드를 켜도 이 agent의 승인은 처리되지 않습니다")
         tcwd = c.text(tdata, "cwd", tpath)
         wt_fp = {k: wt[k] for k in sorted(WORKTREE_KEYS) if wt.get(k) is not None} if wt else None
         for m in ([orch] if orch else []) + agents + shells:
@@ -677,7 +743,8 @@ PERMISSION_ARGS = {
 
 
 def agent_args(m: Member, system_prompt_file: Path | None = None,
-               settings_file: Path | None = None, handoff_file: Path | None = None) -> list[str]:
+               settings_file: Path | None = None, handoff_file: Path | None = None,
+               plugin_dir: Path | None = None) -> list[str]:
     """Native CLI args passed after `--` to `herdr agent start`."""
     args: list[str] = []
     if m.model:
@@ -694,6 +761,8 @@ def agent_args(m: Member, system_prompt_file: Path | None = None,
     args += list(m.args)
     if settings_file and m.kind == "claude":
         args += ["--settings", str(settings_file)]
+    if plugin_dir and m.kind == "claude":
+        args += ["--plugin-dir", str(plugin_dir)]
     perm = list(PERMISSION_ARGS.get(m.kind or "", {}).get(m.permission or "", []))
     if handoff_file and m.kind == "claude" and m.permission in ("ask", "readonly"):
         # restart asks the agent to write its own handoff file: allow exactly that one file

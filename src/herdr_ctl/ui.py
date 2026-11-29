@@ -27,6 +27,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import roles as roles_mod
+from . import progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
                      load_yaml, parse_agent_list)
 from .herdr import AGENT_KINDS, Herdr, HerdrError
@@ -690,8 +691,21 @@ class UIServer:
                 followed = [f"역할 상세를 옮기지 못했습니다: {e}"]
         kept: list[str] = []
         copied = self.copy_roles(project, old_cfg, copies, kept) + self.write_role_texts(project, role_texts, kept)
+        self.sync_start_modes(project)
         return {"version": digest(project.config_path.read_text()), "issues": issues, "renamed": renamed,
                 "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project)}
+
+    def sync_start_modes(self, project: Project) -> None:
+        """The UI runs as the user: a saved "start mode" reaches the runtime mode file at once (only while
+        the file is still the config's own; an `hctrl auto` interval or its end is left alone)."""
+        from types import SimpleNamespace
+        from . import unattended as ua
+        cfg, _ = check_file(project.config_path, which=self.which)
+        if cfg is None:
+            return
+        for t in cfg.tabs:
+            if t.orchestrator is not None and not t.closed:
+                ua.sync_baseline(SimpleNamespace(project=project), t)
 
     def write_role_texts(self, project: Project, texts: dict[str, str], kept: list[str] | None = None) -> list[str]:
         """Role details written in the page before the member was saved (team template text, tab copy
@@ -806,15 +820,56 @@ class UIServer:
             except HerdrError:
                 live = {}
         tabs = {}
+        try:
+            ptable = progress.sample(project, cfg, self.herdr(cfg.session), st) if running else {}
+        except (OSError, HerdrError):
+            ptable = {}
         for t in cfg.tabs:
             members = [{"name": m.name, "type": m.type,
+                        "progress": progress.line(ptable, m.name, live.get(m.name)),
                         "status": (live.get(m.name) or ("창 있음" if st.member(m.name) else None)) if m.is_agent
                         else ("창 있음" if st.member(m.name) else None)} for m in t.members]
             tabs[t.name] = {"closed": t.closed, "open": any(st.member(m.name) for m in t.members),
+                            "auto": self.auto_data(project, cfg, st, t) if t.orchestrator is not None and not t.closed else None,
                             "worktree": (st["worktrees"].get(t.name) or {}).get("branch"),
                             "sessions": sorted(n for n in sessions if n in {m.name for m in t.members}),
                             "members": members}
         return {"running": running, "tabs": tabs}
+
+    def auto_data(self, project: Project, cfg, st, t) -> dict | None:
+        """The tab's unattended state (same function as `hctrl auto`), None when it cannot be read."""
+        from . import unattended as ua
+        from .up import Ctx
+        try:
+            return ua.status_data(Ctx(project, cfg, self.herdr(cfg.session), st), t)
+        except (OSError, HerdrError, KeyError, ValueError):
+            return None
+
+    def tab_auto(self, project: Project, ctx, t, action: str, body: dict) -> dict:
+        """`hctrl auto on/off` as the user (same functions as the CLI)."""
+        from . import unattended as ua
+        from .orchestrator import ScopeError
+        if t.orchestrator is None:
+            raise ApiError(409, f"탭 '{t.name}'에는 orchestrator가 없어 무인 모드를 쓸 수 없습니다")
+        try:
+            if action == "auto-off":
+                lines = ua.auto_off(ctx, t, "user", "사용자")
+            else:
+                def num(k):
+                    v = body.get(k)
+                    if v in (None, ""):
+                        return None
+                    if isinstance(v, bool) or not isinstance(v, int):
+                        raise ValueError(f"{k}는 정수여야 합니다")
+                    return v
+                ua.auto_on(ctx, t, "user", str(body.get("mode")), for_text=body.get("for") or None,
+                           answers=num("answers"), steps=num("steps"), flood_guard=body.get("flood_guard", True) is not False)
+                lines = ua.status_lines(ctx, t)
+        except ScopeError as e:
+            raise ApiError(409, str(e)) from e
+        except ValueError as e:
+            raise ApiError(400, str(e)) from e
+        return {"ok": True, "lines": lines, **self.tab_status(project)}
 
     def _tab_ctx(self, project: Project):
         from .up import Ctx
@@ -829,6 +884,8 @@ class UIServer:
         t = ctx.cfg.tab(tab)
         if t is None:
             raise ApiError(404, f"탭 '{tab}'이 저장된 설정에 없습니다")
+        if action in ("auto-on", "auto-off"):
+            return self.tab_auto(project, ctx, t, action, body)
         worktree = body.get("worktree") or "keep"
         if worktree not in ("keep", "remove", "force"):
             raise ApiError(400, "worktree는 keep/remove/force 중 하나")

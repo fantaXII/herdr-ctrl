@@ -562,9 +562,9 @@ flows:
 - 오래된 잠금을 회수하는 과정에 아주 짧은 경쟁 구간(TOCTOU)이 남아 있다. 같은 agent를 동시에 시작하는 경우에만 해당한다.
 - 이미 떠 있는 세션에 agent를 추가하면 레이아웃이 정확한 격자가 아닐 수 있다. `hctrl down X` 후 `hctrl up X`로 다시 배치할 수 있다.
 
-## 10. 무인 모드 (`unattended`, 2026-11-15 설계)
+## 10. 무인 모드 (`unattended`, 2026-11-15 설계, 2026-11-29 실행 중 전환 개정)
 
-orchestrator가 있는 탭에서 작업 agent의 질문과 승인 요청을 orchestrator가 판단해 답한다. **기본은 off**이고, off일 때는 기존 동작과 같다. 이 모드는 5장 설계 원칙의 "`blocked`를 자동 승인하지 않는다"에 대한 **유일한 예외**다. 예외는 사용자가 탭별로 켠 경우에만 적용된다. 실측 근거는 [docs/unattended-probe.md](docs/unattended-probe.md)에 있다.
+orchestrator가 있는 탭에서 작업 agent의 질문과 승인 요청을 orchestrator가 판단해 답한다. **기본은 off**이고, off일 때는 기존 동작과 같다. 이 모드는 5장 설계 원칙의 "`blocked`를 자동 승인하지 않는다"에 대한 **유일한 예외**다. 예외는 사용자가 탭별로 켠 경우에만 적용된다. 2026-11-29 개정으로 **무인 모드는 실행 중에 켜고 끈다**(10.7). config의 `unattended`는 시작 기본 모드이며, 실행 중 모드는 프로젝트 밖의 런타임 파일에만 있다. 아래 10.1~10.6의 "설정값이 곧 모드"라는 서술은 이 개정으로 "시작 기본 모드"로 읽는다. 실측 근거는 [docs/unattended-probe.md](docs/unattended-probe.md)에 있다.
 
 ### 10.1 설정
 
@@ -574,9 +574,14 @@ tabs:
     orchestrator: { kind: claude, model: opus }
     unattended: off          # off | questions | approve
     unattended_policy:       # 선택
-      answer_timeout: 300s   # 이 시간 안에 답이 없으면 사용자에게 넘김 (대화상자는 계속 떠 있음)
-      max_answers_per_ask: 30
+      answer_timeout: 10m    # 확인 대기: 질문 → orchestrator가 확인 (넘기면 사용자에게, 대화상자는 계속 떠 있음)
+      answer_work_timeout: 30m   # 답변 작성: 확인 → 답 (10.7)
+      max_answers_per_ask: 30    # 구간이 아닐 때만 적용
       deny: ["git push", "rm -rf"]   # 부분 문자열. 걸리면 무조건 사용자에게 (보조 장치)
+      flood_guard: { window: 10m, max: 20 }   # 구간 안 폭주 감지. off 가능
+      llm_retry_max: 6           # 10.9 (무인 모드와 무관)
+      llm_error_patterns: []     # 10.9
+      stall_notice: 10m          # 10.8
 ```
 
 | 값 | 질문 (B형 결과 파일 질문, AskUserQuestion) | 권한 승인 (Bash/Write 등) |
@@ -596,7 +601,7 @@ tabs:
 | 선택 질문 (AskUserQuestion) | claude PermissionRequest 훅 (`tool_name == AskUserQuestion`) | 훅이 `allow` + `updatedInput.answers` 반환 |
 | 권한 승인 (A형) | claude PermissionRequest 훅 | 훅이 `allow` 또는 `deny`(+사유) 반환 |
 
-claude 작업 agent가 있는 탭에서 unattended가 off가 아니면, `hctrl up`이 `--settings <훅 설정>`을 주입한다. questions 모드에서는 matcher를 `AskUserQuestion`으로, approve 모드에서는 `*`로 둔다. 훅 명령은 `PYTHONPATH=… python -m herdr_ctl.cli --project <root> _perm-hook <agent>`이고, 프로젝트와 agent 이름을 명령에 고정해 둔다.
+orchestrator가 있는 탭의 claude 작업 agent에는 모드와 관계없이 `hctrl up`이 `--settings <훅 설정>`을 주입한다(matcher는 항상 `*`, timeout은 max(answer_timeout, answer_work_timeout)+60초). 훅은 요청마다 런타임 모드를 읽어 off이거나 questions 모드의 권한 요청이면 무출력으로 평소 확인창에 넘긴다(실측: 무출력 훅은 확인창을 그대로 띄우고 지연은 python 기동 0.05초 수준). 훅 명령은 `PYTHONPATH=… python -m herdr_ctl.cli --project <root> _perm-hook <agent>`이고, 프로젝트와 agent 이름을 명령에 고정해 둔다.
 
 ### 10.3 보안 규칙
 
@@ -621,7 +626,7 @@ claude 작업 agent가 있는 탭에서 unattended가 off가 아니면, `hctrl u
 
 ```
 pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전달)──▶ resolved
-   └── answer_timeout / 훅 종료 / 대화상자를 사람이 처리 ──▶ expired (사용자에게 넘김)
+   └── 확인 대기·답변 작성 시간 초과 / 모드 off / 훅 종료 / 대화상자를 사람이 처리 ──▶ expired (사용자에게 넘김)
 ```
 
 - `hctrl pending`: 대기 질문 목록. orchestrator는 자기 탭 질문만 보인다. 훅 프로세스가 죽은 질문은 expired로 정리한다.
@@ -644,9 +649,38 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
 
 ### 10.6 변경 감지
 
-- 작업 agent fingerprint에 unattended 모드를 포함한다. off일 때는 키를 넣지 않아 기존 상태와 호환된다. 모드를 바꾸면 그 탭 claude 작업 agent에 재시작 필요가 표시된다.
+- 작업 agent fingerprint에서 unattended는 **뺀다**(모드는 런타임 상태). 대신 claude 작업 agent에 `hook: 2`, claude orchestrator에 `auto: 1` 표식을 넣어, 업그레이드 직후 상시 훅과 ask 규칙이 없는 기존 agent를 1회 재시작 대상으로 만든다.
 - `args`에 `--settings`, `--permission-mode`, `--allowedTools`, `--disallowedTools`가 있으면 `hctrl check`가 경고한다. hctrl이 주입하는 인자와 충돌하기 때문이다.
 
+
+### 10.7 실행 중 전환 (2026-11-29)
+
+**모드 저장소.** `<secure_dir>/unattended-<탭>.json`: `{mode, set_by, interval, kind(time|count), since, until, budget{answers,steps}, used, answer_timeout, answer_work_timeout, flood_guard, flood{…}}`. `unattended.effective_mode(ctx, tab)`가 훅, runner, `hctrl answer`, `hctrl auto`의 유일한 판단 기준이다.
+- **config.yaml을 실행 중에 읽지 않는다.** 훅을 항상 설치하면 acceptEdits 작업 agent가 config.yaml을 고쳐 모드를 올릴 수 있기 때문이다. 파일이 없으면 off. 시작 기본 모드는 **사용자만 실행할 수 있는 경로**(`hctrl up`: 가드가 agent를 거부함, UI 저장)에서만 `sync_baseline`으로 복사되며, `set_by: config`일 때만 모드를 갱신한다(`hctrl auto`로 정한 구간과 구간 종료 뒤의 off는 덮어쓰지 않는다). **agent 시작·재시작(`start_agent`/`hook_settings`)에서는 복사하지 않는다**: orchestrator가 `hctrl restart <작업자>`를 실행할 수 있으므로, 작업 agent가 config.yaml에 `unattended: approve`를 쓰고 스스로 종료하면 재시작 때 모드가 올라가 버린다. `hctrl up`이 모드를 올리면(off→questions/approve, questions→approve) up 보고에 `⚠⚠ 탭 X 무인 모드 시작값 off → approve (config.yaml)`를 표시해 config.yaml 변경을 사용자가 알아채게 한다. 승인 문턱을 정하는 정책 값(deny 목록, 답변 상한)도 같은 경로로 런타임 파일의 `policy` 스냅샷에 복사하며 훅·`hctrl answer`는 그 스냅샷만 읽는다(deny 항목이 빠지면 up이 경고). 구간의 정책 값(타임아웃, 폭주 감지)은 켤 때 복사한다. orchestrator의 `hctrl restart <작업자>`는 그 작업자에게 적용 대기 중인 설정 변경(model, args, permission …)이 있으면 거부한다(사용자가 `hctrl changes`로 반영).
+- 구간이 끝나는 전환(시간·횟수·폭주·`auto off`)은 compare-and-swap 한 번으로 기록(`event: mode`), 알림, 대기 질문의 사용자 이관을 한다. 자연 종료에서는 이미 `answered`인 질문은 전달되게 두고, `auto off`는 answered까지 만료한다. 텍스트 질문은 만료하지 않는다.
+- 훅과 runner의 대기 반복은 매번 모드를 다시 읽는다. off(또는 권한 질문일 때 approve 이탈)로 바뀌면 대기 질문을 즉시 만료한다(사유 "무인 모드 off"). 텍스트 질문 대기 중 off가 되면 run이 `blocked`로 멈추고 질문은 pending으로 남는다.
+
+**`hctrl auto`.** `auto | auto on <answer|approve> (--for 6h | --answers N --steps N) [--tab T] [--no-flood-guard] | auto off`. CLI의 `answer`는 저장 어휘 `questions`의 별칭이다.
+- 끝나는 기준은 시간(`--for`, 기본 1시간, 1분~24시간) 또는 횟수(답변·지시, 안전 상한 24시간) 중 하나다. 구간은 `max_answers_per_ask`, 지시 횟수, 120분 상한을 대신하고, 같은 지시 반복 상한(`max_retries_per_agent`)은 유지한다.
+- 폭주 감지: 구간 안에서 `window` 동안 답변 또는 지시가 `max`를 넘으면 구간을 **종료**(off, 사유 폭주 감지)하고 그 동작을 거부한다. 일시정지/재개는 만들지 않았다.
+- 실행자: 사용자는 모든 탭, orchestrator는 자기 탭, 작업 agent와 다른 프로젝트는 거부. orchestrator 권한이 bypass이면 누구에게도 거부(설정과 실행 중 프로세스 인자 모두 확인), auto이면 orchestrator 실행자만 거부(auto 모드 분류기가 `/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 같은 우회 형태를 확인 없이 허용할 수 있음).
+- UI 서버는 실행자가 사용자인 경로로 같은 함수(`auto_on/auto_off/status_data`)를 호출한다(`POST /api/project/<p>/tab/<탭>/auto-on|auto-off`).
+
+**orchestrator 쪽.** claude orchestrator는 `--settings`로 `permissions.ask: [Bash(hctrl auto on:*), Bash(hctrl * auto on*), herdr_ctl 두 형태]`를 받는다(실측: `ask`는 `--allowedTools Bash(hctrl:*)`보다 우선하고 모든 권한 모드에서 확인창을 띄운다. `:*`는 리터럴 접두사라 `hctrl --project X auto on`은 `*` 형태로 따로 걸어야 한다). `--plugin-dir <secure_dir>/plugin`으로 플러그인 `hctrl`(`.claude-plugin/plugin.json`, `commands/auto.md`, `disable-model-invocation: true`)을 주입해 `/hctrl:auto`를 제공한다(플러그인 명령에는 네임스페이스가 붙는다). 명령 본문의 `!` 사전 실행은 deny 아래에서 막혀 쓰지 않는다. orchestrator 규칙에는 무인 모드 절이 항상 들어가고 "켜져 있을 때"로 적용된다.
+
+**두 구간 대기.** 질문에 `seen_at`을 둔다(orchestrator가 `hctrl pending`으로 조회하거나 `hctrl wait`가 exit 3으로 qid를 돌려준 때, orchestrator 실행자일 때만). 확인 대기는 `created → seen_at`에 `answer_timeout`(기본 10분), 답변 작성은 `seen_at →` 답에 `answer_work_timeout`(기본 30분)이며, orchestrator가 idle/done인데 답이 없으면 1분(`HC_ORCH_IDLE_S`) 뒤 사용자에게 넘긴다. 질문을 기다리는 시간 동안은 단계 deadline이 멈춘다. 늦은 답은 전달하지 않는다(실측: 훅 종료 후에도 확인창은 남지만 외부 전달 수단은 화면 키뿐이고, 영구 허용 선택지가 있는 화면에 키를 보내는 위험이 되살아난다).
+
+### 10.8 진행 신호 (`progress.py`)
+
+`<secure_dir>/progress.json`에 agent별 `{status, hash, last_change, notified, stalls}`를 둔다. watch(30초, `HC_PROGRESS_S`)와 `hctrl status`/`hctrl auto`/UI가 `working`인 agent의 화면을 읽어 요약값을 비교한다. 요약에서 스피너 줄(`^[✻✽✢✶✳·*] …`), `Retrying in` 줄, 마지막 입력창 경계선 아래의 상태줄을 뺀다(실측 P6). `working`인데 `stall_notice`(기본 10분) 동안 변화가 없으면 알림 1회와 `answers.jsonl`의 `stall` 기록을 남긴다. 자동 중단과 재전송은 없다. 변화가 생기면 다시 무장하되 이력은 남는다.
+
+### 10.9 LLM 오류 자동 재개 (무인 모드와 무관, `runner.py`)
+
+agent 단계가 `idle`/`done`으로 끝났는데 결과 파일이 없을 때 `_llm_recover`가 화면 마지막 20줄을 본다.
+- 인증 오류(401·403, authentication, invalid api key, permission_error, unauthorized + 오류 문맥) → 즉시 `failed` ("LLM 인증 오류 — 사용자 확인 필요"), 재시도 없음.
+- 재시도 대상(`API Error`, overloaded, rate limit, too many requests, 연결 오류, 429/5xx(오류 단어와 함께), `llm_error_patterns`) → 간격 1→2→5→10→10→10분(`HC_LLM_RETRY_S`로 테스트에서 조정)에 `[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 <out>에 쓰세요`를 보낸다(재전송 금지 규칙과 충돌하지 않는 "이어서 하라"). `llm_retry_max`(기본 6)를 다 쓰면 `failed` ("LLM 오류 반복"). 대기 시간도 총 상한(step `timeout:`/`--timeout`, 기본 1시간)에 포함되고, 넘으면 `timeout`이다.
+- `working`은 진행 중이다. Claude Code 자체 재시도(`Retrying in`, 실측 약 3분, 요청 11번 뒤 `● API Error:`를 남기고 `done`)는 오류로 보지 않는다. 오류 표시가 없는 idle/done은 기존 처리(실패)다.
+- run 기록 `steps[].llm_resumes`, `answers.jsonl`(`llm_retry`, `llm_giveup`, `llm_auth`), 구간 요약에 남긴다. shell 단계는 그대로다.
 
 ## 11. 설정 화면 (`hctrl ui`, 2026-11-20 설계)
 
@@ -684,4 +718,3 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
 - `layout.group_tab`: orchestrator + agent는 `X`, `X-2` …, 쉘은 `X-build`, `X-build-2` … (각각 탭당 4개). state 키도 같은 라벨(`X-build`)을 쓴다.
 - 탭 ID가 다른 탭의 `-N` / `-build` / `-build-N` 이름과 겹치면 검사 오류.
 - 이전 배치에서 넘어올 때: 쉘의 기록된 창이 build 탭이 아닌 곳에 있으면, 쉘이 놀고 있으면 닫고 build 탭에 새로 만든다. 실행 중이면 옮기지 않고 오류로 알린다 (빌드를 끊지 않기 위해).
-

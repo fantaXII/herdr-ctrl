@@ -116,6 +116,8 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
     (p.flow_dir / f"orchestrator-{old}.md").unlink(missing_ok=True)  # re-rendered under the new id
     _move(p.secure_dir / f"ask-{old}.json", p.secure_dir / f"ask-{new}.json")
     (p.secure_dir / f"ask-{old}.lock").unlink(missing_ok=True)
+    _move(p.secure_dir / f"unattended-{old}.json", p.secure_dir / f"unattended-{new}.json")  # runtime mode follows the tab
+    (p.secure_dir / f"unattended-{old}.lock").unlink(missing_ok=True)
     if o_old != o_new:
         tab = ctx.cfg.tab(old)
         if tab.orchestrator and not tab.orchestrator.role_file:
