@@ -180,23 +180,61 @@ def clean_plan(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS) -> list[dict]:
     return out
 
 
-def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS) -> list[str]:
-    plan = clean_plan(ctx, tab, items)
+def _fmt_bytes(n: int) -> str:
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else (f"{n // 1024} KB" if n >= 1024 else f"{n} B")
+
+
+def plan_groups(plan: list[dict]) -> list[tuple[str, list[dict]]]:
+    """The plan rows grouped by kind, in plan order: [(item, rows)]."""
+    groups: dict[str, list[dict]] = {}
+    for row in plan:
+        groups.setdefault(row["item"], []).append(row)
+    return list(groups.items())
+
+
+def group_summary(item: str, rows: list[dict]) -> str:
+    """'실행 기록 12개 (j0001–j0012, 30 KB)': one line for a kind with several rows."""
+    names = sorted(Path(r["path"]).name for r in rows) if item == "runs" else []
+    size = sum(r["bytes"] for r in rows)
+    bits = ([f"{names[0]}–{names[-1]}"] if names else []) + ([_fmt_bytes(size)] if size else [])
+    return f"{CLEAN_LABELS[item]} {len(rows)}개" + (f" ({', '.join(bits)})" if bits else "")
+
+
+def plan_lines(plan: list[dict], verbose: bool = False) -> list[str]:
+    """Preview lines of what clean() removes; a kind with several rows is one line unless verbose."""
+    out = []
+    for item, rows in plan_groups(plan):
+        if len(rows) == 1 or verbose:
+            out += [f"{CLEAN_LABELS[item]:<14} {r['path']}" + (f"  {_fmt_bytes(r['bytes'])}" if r["bytes"] else "")
+                    for r in rows]
+        else:
+            out.append(group_summary(item, rows))
+    return out
+
+
+def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> list[str]:
+    """Remove the session files. verbose=False reports one line per kind ('삭제: 실행 기록 12개')."""
+    plan = [r for r in clean_plan(ctx, tab, items) if r["item"] != "sessions"]
     done = []
     for row in plan:
-        if row["item"] == "sessions":
-            continue
         path = Path(row["path"])
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
         else:
             path.unlink(missing_ok=True)
-        done.append(f"삭제: {row['path']}")
+    for item, rows in plan_groups(plan):
+        if len(rows) == 1 or verbose:
+            done += [f"삭제: {r['path']}" for r in rows]
+        else:
+            done.append(f"삭제: {CLEAN_LABELS[item]} {len(rows)}개")
     if "sessions" in items:
         names = {m.name for m in tab.members}
         gone = sorted(names & set(load_sessions(ctx.project)))
         update_sessions(ctx.project, lambda rec: [rec.pop(n, None) for n in names])
-        done += [f"대화 기록 삭제: {n} (LLM 대화 원본은 남음)" for n in gone]
+        if len(gone) > 1 and not verbose:
+            done.append(f"대화 기록 삭제: {len(gone)}개 (LLM 대화 원본은 남음)")
+        else:
+            done += [f"대화 기록 삭제: {n} (LLM 대화 원본은 남음)" for n in gone]
     return done
 
 
@@ -286,7 +324,8 @@ def delete_plan(ctx: Ctx, tab: TabCfg) -> list[str]:
     return out
 
 
-def finish(ctx: Ctx, name: str, mode: str, worktree: str = "keep", delete_branch: bool = True) -> list[str]:
+def finish(ctx: Ctx, name: str, mode: str, worktree: str = "keep", delete_branch: bool = True,
+           verbose: bool = True) -> list[str]:
     """mode: close | end | delete (see the module docstring).
     worktree: keep | remove (only when merged and clean, else WorktreeNotMerged before anything is
     touched) | force (the branch then stays)."""
@@ -302,7 +341,7 @@ def finish(ctx: Ctx, name: str, mode: str, worktree: str = "keep", delete_branch
     if worktree in ("remove", "force"):
         out += remove_worktree(ctx, tab, force=worktree == "force", delete_branch=delete_branch)
     if mode == "end":
-        out += clean(ctx, tab)
+        out += clean(ctx, tab, verbose=verbose)
         if not tab.closed:
             set_closed(ctx, tab.name, True)
         out.append(f"탭 '{tab.name}' 종료 — 설정과 prompt는 남음 (다시 시작: hctrl tab reopen {tab.name})")

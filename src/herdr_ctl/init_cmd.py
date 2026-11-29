@@ -217,7 +217,7 @@ def run_init_template(project: Project, name: str, ask: Ask = input, which=None)
     name), its flows and its role details. Nothing to ask except overwriting an existing config."""
     from . import roles, templates
     try:
-        t = templates.load(name)
+        t = templates.load(name, project=project)
     except templates.TemplateError as e:
         print(f"✘ {e}")
         return False

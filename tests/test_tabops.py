@@ -201,3 +201,119 @@ def test_conversation_record_is_private_and_validated(live):
     T.reopen(make_ctx(live.project, live.h), "X", resume=True)
     assert live.h.agents["x2"].args[:2] == ["--session", "fake-x2-session"]  # its own record, not state.json's
     assert "--resume" not in live.h.agents["x1"].args
+
+
+# ----------------------------------------- worktree prompts: Enter is never an action
+def _cli_with_answers(ctx, monkeypatch, answers):
+    monkeypatch.setattr(cli, "load_ctx", lambda args, **kw: make_ctx(ctx.project, ctx.h))
+    monkeypatch.setattr(cli, "tty", lambda: True)
+    seq = iter(answers)
+    asked = []
+
+    def fake(prompt=""):
+        asked.append(prompt)
+        a = next(seq)
+        if a is KeyboardInterrupt:
+            raise a
+        return a
+    monkeypatch.setattr("builtins.input", fake)
+    return asked
+
+
+def _squash_merge(ctx, path):
+    (path / "b.txt").write_text("b\n")
+    git(path, "add", "b.txt")
+    git(path, "commit", "-q", "-m", "add b")
+    git(ctx.project.root, "merge", "-q", "--squash", "feat/x")
+    git(ctx.project.root, "commit", "-q", "-m", "squash feat/x")
+
+
+@pytest.mark.parametrize("worktree_ans,removed", [("y", True), ("", False), ("n", False), ("q", False),
+                                                  ("\x1b", False), ("Y ", True)])
+def test_end_merged_worktree_question_is_y_n(wt, monkeypatch, capsys, worktree_ans, removed):
+    ctx, path = wt
+    _squash_merge(ctx, path)
+    asked = _cli_with_answers(ctx, monkeypatch, [worktree_ans, "y"])
+    assert cli.main(["tab", "end", "X"]) == 0
+    out = capsys.readouterr().out
+    assert "[y/N]" in asked[0] and "[Y/n]" not in asked[0]
+    assert path.exists() is (not removed)
+    assert removed or "worktree는 남겼습니다" in out
+
+
+@pytest.fixture
+def unmerged(wt):
+    ctx, path = wt
+    (path / "b.txt").write_text("b\n")
+    git(path, "add", "b.txt")
+    git(path, "commit", "-q", "-m", "add b")
+    return ctx, path
+
+
+@pytest.mark.parametrize("bad", ["", "c", "q", "Q", "x", "\x1b", "\x1b[A", "yes", KeyboardInterrupt])
+def test_end_unmerged_worktree_cancels_everything(unmerged, monkeypatch, capsys, bad):
+    ctx, path = unmerged
+    _cli_with_answers(ctx, monkeypatch, ["y", bad])  # y = tab end confirm, then the worktree question
+    if bad is KeyboardInterrupt:
+        assert cli.main(["tab", "end", "X", "--remove-worktree"]) == 130
+    else:
+        assert cli.main(["tab", "end", "X", "--remove-worktree"]) == 1
+        assert "[hctrl] 취소했습니다 (바뀐 것 없음)" in capsys.readouterr().out
+    assert path.exists() and "x1" in ctx.h.agents and "closed" not in saved(ctx)["tabs"]["X"]
+
+
+def test_end_unmerged_worktree_k_keeps_it_and_ends_tab(unmerged, monkeypatch, capsys):
+    ctx, path = unmerged
+    asked = _cli_with_answers(ctx, monkeypatch, ["y", "k"])
+    assert cli.main(["tab", "end", "X", "--remove-worktree"]) == 0
+    assert "[k]" in asked[1] and "(기본)" not in asked[1] and "[Enter] 취소" in asked[1]
+    assert path.exists() and saved(ctx)["tabs"]["X"]["closed"] is True
+
+
+@pytest.mark.parametrize("confirm,removed", [("y", True), ("n", False), ("", False)])
+def test_end_unmerged_worktree_f_needs_y(unmerged, monkeypatch, capsys, confirm, removed):
+    ctx, path = unmerged
+    _cli_with_answers(ctx, monkeypatch, ["y", "f", confirm])
+    rc = cli.main(["tab", "end", "X", "--remove-worktree"])
+    assert rc == (0 if removed else 1) and path.exists() is (not removed)
+
+
+# ------------------------------------------------ grouped output (details with -v)
+def _many_runs(ctx, n=12):
+    import json
+    for i in range(1, n + 1):
+        d = ctx.project.runs_dir / f"j{i:04d}"
+        d.mkdir(parents=True)
+        (d / "run.json").write_text(json.dumps({"id": f"j{i:04d}", "steps": [{"agent": "x1"}]}))
+        (d / "step-1.md").write_text("x" * 3000)
+    briefs = ctx.project.var_dir / "briefs"
+    briefs.mkdir(parents=True, exist_ok=True)
+    for m in ("x1", "x2"):
+        (briefs / f"{m}.md").write_text("brief")
+
+
+def test_end_preview_and_result_group_same_kind(live, monkeypatch, capsys):
+    _many_runs(live)
+    monkeypatch.setattr(cli, "load_ctx", lambda args, **kw: make_ctx(live.project, live.h))
+    assert cli.main(["tab", "end", "X", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "실행 기록 12개 (j0001–j0012, 35 KB)" in out
+    import re
+    assert re.search(r"  agent 안내문\(brief\) \d+개", out) and re.search(r"삭제: agent 안내문\(brief\) \d+개", out)
+    assert "삭제: 실행 기록 12개" in out
+    assert "j0005" not in out and out.count("\n") < 20
+    assert not list(live.project.runs_dir.glob("j*"))
+
+
+def test_end_verbose_lists_every_file(live, monkeypatch, capsys):
+    _many_runs(live)
+    monkeypatch.setattr(cli, "load_ctx", lambda args, **kw: make_ctx(live.project, live.h))
+    assert cli.main(["tab", "end", "X", "--yes", "-v"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("j0005") == 2 and "삭제: " + str(live.project.runs_dir / "j0005") in out
+
+
+def test_tabops_default_keeps_per_file_lines(live):
+    _many_runs(live, 3)
+    lines = T.finish(live, "X", "end")
+    assert sum(1 for ln in lines if ln.startswith("삭제: ") and "/runs/" in ln) == 3

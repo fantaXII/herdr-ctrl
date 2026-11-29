@@ -54,6 +54,17 @@ header .spacer { flex: 1; }
 .tplmembers pre, .tplflow pre { white-space: pre-wrap; background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
   padding: 8px; margin: 6px 0 0; font-size: 12px; max-height: 320px; overflow: auto; }
 .tplflow { margin: 4px 0; } .tplflow summary { cursor: pointer; }
+.tplitem.shadowed { opacity: .55; } .tplitem .tag { flex: none; }
+.tag.warn { color: var(--warn); }
+.tplgroup.static { cursor: default; } .tplempty { padding: 0 8px 6px; margin: 0; }
+.tpldesc { margin: 0 0 10px; padding-left: 18px; } .tpldesc li { margin: 2px 0; }
+.tplhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; } .tplhead .grow { flex: 1; }
+.tplactions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; } .tplactions .grow { flex: 1; }
+.shellstep { color: var(--err); font-weight: 700; }
+.tplwarn { margin: 4px 0; padding-left: 18px; } .tplmem { margin: 0; padding-left: 18px; }
+.shellpre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; font-size: 12px; max-height: 200px; overflow: auto; }
+#tplDialog { max-width: min(560px, 94vw); } #tplDialog .tplimport { max-height: 80vh; overflow: auto; }
+.tplfilter { flex-wrap: wrap; }
 #updateDialog dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 12px; }
 #updateDialog dt { color: var(--muted); } #updateDialog dd { margin: 0; font-weight: 600; }
 #updateDialog pre { white-space: pre-wrap; margin: 8px 0; }
@@ -993,16 +1004,29 @@ function copyTab(o, plan, quiet) {
   return orchName;
 }
 
-// team templates: save a saved tab, pick one to add, rename/delete
+// team templates: save a saved tab, import/export, pick one to add, copy, rename/delete.
+// Three scopes (templates.py): "project" (.herdr-flow/templates/, committed with the repo), "user" (this PC) and
+// "builtin". A template is identified by (scope, name): the same name may exist in several scopes.
 const tplName = (s) => { const n = s.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^[^a-z]+/, "").slice(0, 40); return n || "team"; };
 const TPL_RE = /^[a-z][a-z0-9_-]{0,39}$/;
+const tplKey = (t) => t.scope + ":" + t.name;
+const TPL_SCOPE_LABEL = { project: "프로젝트 템플릿", user: "내 템플릿", builtin: "기본" };
+const TPL_PROJECT_DESC = "프로젝트 템플릿 — 이 프로젝트의 .herdr-flow/templates/ 에 저장. git에 커밋하면 이 저장소를 받은 팀원도 같은 템플릿을 씁니다.";
+const TPL_USER_DESC = "내 템플릿 — ~/.config/herdr_ctl/templates/ 에 저장. 이 PC의 모든 프로젝트에서 나만 씁니다.";
+const TPL_BUILTIN_DESC = "기본 템플릿 — hctrl에 들어 있음. 고칠 수 없습니다.";
+const tplQuery = () => S.project ? "?project=" + encodeURIComponent(S.project) : "";
+const tplScopeQuery = (t) => "?scope=" + t.scope + (S.project ? "&project=" + encodeURIComponent(S.project) : "");
 async function loadTemplates() {
-  try { S.templates = (await api("GET", "/api/templates")).templates; } catch (e) { S.templates = []; }
+  try { S.templates = (await api("GET", "/api/templates" + tplQuery())).templates; } catch (e) { S.templates = []; }
+}
+function tplSaved(r, fallbackName) {  // a save/import/copy answered: remember the list, pick the result, tell about git
+  S.templates = r.templates; S.tplCache = {}; S.tplPick = r.scope + ":" + (r.name || fallbackName);
+  if (r.git_ignored && r.hint) toast("⚠ git이 .herdr-flow/ 를 무시하고 있습니다. " + r.hint);
 }
 function openSaveTpl(tname) {
   const tabs = Object.keys((S.saved && S.saved.tabs) || {});
   if (!tabs.includes(tname)) tname = tabs[0] || tname;
-  const o = { tab: tname, name: tplName(tname || "team"), description: "" };
+  const o = { tab: tname, name: tplName(tname || "team"), description: "", scope: "user" };
   saveTplBody(o);
   $("tplDialog").showModal();
 }
@@ -1029,35 +1053,42 @@ function saveTplBody(o, msg) {
       savedTabs.map((x) => h("option", { value: x, selected: x === o.tab }, x)))) : null;
   const descIn = h("input", { "aria-label": "설명", value: o.description, placeholder: "예: 결제 기능용 구현+테스트 팀", maxlength: 200,
     oninput: (e) => { o.description = e.target.value; } });
+  const where = (key, title, help) => h("label", { class: "opt" }, h("input", { type: "radio", name: "tplscope", checked: o.scope === key,
+    onchange: () => { o.scope = key; saveTplBody(o); } }), h("b", {}, title), h("span", { class: "muted small" }, help));
   $("tplBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, "템플릿으로 저장: " + o.tab),
     tabSel,
     h("label", { class: "field" }, "템플릿 이름", nameIn),
     nameErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, nameErr) : null,
     h("label", { class: "field", style: "margin-top:8px" }, "설명 (선택)", descIn),
+    h("p", { class: "muted small", style: "margin:10px 0 0" }, "저장 위치"),
+    where("user", "내 템플릿", "~/.config/herdr_ctl/templates/ 에 저장. 이 PC의 모든 프로젝트에서 나만 씁니다."),
+    where("project", "프로젝트 템플릿", ".herdr-flow/templates/ 에 저장. 커밋하면 팀과 공유됩니다. 역할 상세에 개인 경로·비밀값이 없는지 확인하세요."),
     h("p", { class: "muted small", style: "margin:10px 0 0" }, "담기는 것"),
     h("table", { class: "map small" }, rows),
     h("p", { class: "small", style: "margin:4px 0" }, "flow: " + (Object.keys(src.flows).join(", ") || "없음")),
-    h("p", { class: "muted small" }, "빼는 것: 작업 폴더(cwd), worktree, 표시 이름. 저장 위치: ~/.config/herdr_ctl/templates/"),
+    h("p", { class: "muted small" }, "빼는 것: 작업 폴더(cwd), worktree, 표시 이름."),
     msg ? h("p", { class: "small", style: "color:var(--err)" }, msg) : null,
     h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close,
       h("button", { class: "primary", disabled: !!nameErr, onclick: () => saveTpl(o, false) }, "저장"))));
 }
 async function saveTpl(o, overwrite) {
   try {
-    const r = await api("POST", "/api/templates", { project: S.project, tab: o.tab, name: o.name, description: o.description, overwrite });
-    S.templates = r.templates; delete S.tplCache[o.name]; S.tplPick = o.name; $("tplDialog").close();
-    toast("템플릿 '" + o.name + "'으로 저장했습니다. 다른 프로젝트에서도 왼쪽 [4 템플릿]에서 쓸 수 있습니다.");
+    const r = await api("POST", "/api/templates", { project: S.project, tab: o.tab, name: o.name, description: o.description, scope: o.scope, overwrite });
+    tplSaved(r, o.name); $("tplDialog").close();
+    toast("템플릿 '" + o.name + "'을 " + (o.scope === "project" ? "프로젝트 템플릿" : "내 템플릿") + "으로 저장했습니다." +
+      (o.scope === "project" ? " 팀과 공유하려면 커밋하세요." : " 다른 프로젝트에서도 왼쪽 [4 템플릿]에서 쓸 수 있습니다."));
     render();
   } catch (e) {
     if (e.status === 409 && !overwrite) {
-      const t = (S.templates || []).find((x) => x.name === o.name);
-      const what = t && t.builtin ? "같은 이름의 기본 템플릿이 있습니다. 내 템플릿으로 덮어쓸까요? (내 템플릿을 지우면 기본 템플릿이 돌아옵니다)"
-        : "'" + o.name + "'이 이미 있습니다" + (t && t.saved_at ? " (" + t.saved_at.replace("T", " ") + " 저장)" : "") + ". 덮어쓸까요?";
+      const same = (S.templates || []).find((x) => x.name === o.name && x.scope === o.scope);
+      const base = (S.templates || []).find((x) => x.name === o.name && x.scope === "builtin");
+      const what = !same && base ? "같은 이름의 기본 템플릿이 있습니다. 덮어쓸까요? (지우면 기본 템플릿이 돌아옵니다)"
+        : "'" + o.name + "'이 이미 있습니다" + (same && same.saved_at ? " (" + same.saved_at.replace("T", " ") + " 저장)" : "") + ". 덮어쓸까요?";
       if (confirm(what)) saveTpl(o, true);
     } else saveTplBody(o, e.message);
   }
 }
-// template view (nav "4 템플릿"): list (my templates, then the built-ins) + the picked one's details
+// template view (nav "4 템플릿"): list (project, mine, built-in) + the picked one's details
 S.tplCache = {}; S.tplQuery = ""; S.tplFilter = "all"; S.tplPick = null;
 function tplGroupOpen(key, dflt) {
   try { const v = localStorage.getItem("hctrl.tpl." + key); return v === null ? dflt : v === "open"; } catch (e) { return dflt; }
@@ -1076,90 +1107,221 @@ function tplDots(t) {
 function renderTemplates() {
   const all = S.templates || [], q = S.tplQuery.trim().toLowerCase();
   const match = (t) => !q || [t.name, t.description || "", ...t.agents, ...t.shells].some((x) => x.toLowerCase().includes(q));
-  const mine = all.filter((t) => !t.builtin && match(t)), base = all.filter((t) => t.builtin && match(t));
-  if (!all.some((t) => t.name === S.tplPick)) S.tplPick = (all.find((t) => !t.builtin) || all[0] || {}).name || null;
-  const item = (t) => h("button", { class: "tplitem" + (t.name === S.tplPick ? " active" : ""), title: t.description || t.name,
-    onclick: () => { S.tplPick = t.name; render(); } },
-    h("span", { class: "grow" }, t.name), t.builtin ? null : h("span", { class: "muted small" }, (t.saved_at || "").slice(5, 10).replace("-", "/")), tplDots(t));
-  const group = (key, label, list, dflt) => {
-    if (!list.length) return null;
+  const of = (scope) => all.filter((t) => t.scope === scope && match(t));
+  const proj = of("project"), mine = of("user"), base = of("builtin");
+  if (!all.some((t) => tplKey(t) === S.tplPick)) {  // first own template that is in use, else any in use, else the first
+    const first = all.find((t) => t.scope !== "builtin" && !t.shadowed_by) || all.find((t) => !t.shadowed_by) || all[0];
+    S.tplPick = first ? tplKey(first) : null;
+  }
+  const item = (t) => h("button", { class: "tplitem" + (tplKey(t) === S.tplPick ? " active" : "") + (t.shadowed_by ? " shadowed" : ""),
+    title: (t.shadowed_by ? "가려짐: 같은 이름의 " + TPL_SCOPE_LABEL[t.shadowed_by] + "을 대신 씁니다. " : "") + (t.description || t.name),
+    onclick: () => { S.tplPick = tplKey(t); render(); } },
+    h("span", { class: "grow" }, t.name), t.shadowed_by ? h("span", { class: "tag" }, "가려짐") : null,
+    t.scope === "builtin" ? null : h("span", { class: "muted small" }, (t.saved_at || "").slice(5, 10).replace("-", "/")), tplDots(t));
+  const group = (key, label, list, dflt, emptyMsg) => {
+    if (!list.length) return emptyMsg && !q ? [h("div", { class: "tplgroup static" }, h("span", { class: "grow" }, label + " (0)")),
+      h("p", { class: "muted small tplempty" }, emptyMsg)] : null;
     const open = q ? true : tplGroupOpen(key, dflt);  // searching shows every match
     return [h("button", { class: "tplgroup", "aria-expanded": String(open), onclick: () => { setTplGroupOpen(key, !open); render(); } },
       h("span", { class: "grow" }, label + " (" + list.length + ")"), q ? null : (open ? "▾" : "▸")), ...(open ? list.map(item) : [])];
   };
-  const showMine = S.tplFilter !== "base", showBase = S.tplFilter !== "mine";
-  const hasMine = all.some((t) => !t.builtin);
-  const filt = (key, label) => h("button", { class: S.tplFilter === key ? "on" : "", onclick: () => { S.tplFilter = key; render(); } }, label);
+  const F = S.tplFilter;
+  const hasOwn = all.some((t) => t.scope !== "builtin");
+  const filt = (key, label) => h("button", { class: F === key ? "on" : "", onclick: () => { S.tplFilter = key; render(); } }, label);
   const search = h("input", { "aria-label": "템플릿 검색", placeholder: "이름·멤버·설명 검색", value: S.tplQuery,
     oninput: (e) => {  // live filter: redraw, then put the caret back
       S.tplQuery = e.target.value; const at = e.target.selectionStart; render();
       const el = document.querySelector('[aria-label="템플릿 검색"]'); if (el) { el.focus(); el.setSelectionRange(at, at); } } });
-  const list = [...((showMine && group("mine", "내 템플릿", mine, true)) || []),
-    ...((showBase && group("base", "기본 템플릿", base, !hasMine)) || [])];  // the built-ins fold away once you have your own
-  const empty = !((showMine && mine.length) || (showBase && base.length));
+  const list = [...((F === "all" || F === "project") ? group("project", "프로젝트 템플릿", proj, true,
+      "아직 없습니다. [☆ 현재 탭을 템플릿으로 저장]에서 저장 위치를 \"프로젝트 템플릿\"으로 고르거나, 내 템플릿의 [→ 프로젝트 템플릿으로 복사]를 쓰세요. 팀과 공유하려면 커밋하세요.") || [] : []),
+    ...((F === "all" || F === "mine") ? group("mine", "내 템플릿", mine, true) || [] : []),
+    ...((F === "all" || F === "base") ? group("base", "기본 템플릿", base, !hasOwn) || [] : [])];  // the built-ins fold away once you have your own
+  const empty = !list.length;
   return h("section", {},
     viewTitle(4, "템플릿", h("span", { class: "grow" }),
-      h("button", { title: "저장된 탭 하나를 다른 프로젝트에서도 쓸 수 있게 저장합니다", onclick: () => openSaveTpl(S.tab) }, "☆ 현재 탭을 템플릿으로 저장")),
-    desc("자주 쓰는 팀 구성(멤버·모델·역할 상세 prompt·flow)을 모든 프로젝트에서 같이 씁니다. 고른 템플릿을 [이 프로젝트에 추가]하면 탭으로 들어옵니다. ",
-      "기본 템플릿은 hctrl에 들어 있고, 내 템플릿은 ", code("~/.config/herdr_ctl/templates/"), "에 저장됩니다."),
-    h("div", { class: "row tpltools" }, search, h("span", { class: "row tplfilter", style: "gap:4px" }, filt("all", "전체"), filt("base", "기본"), filt("mine", "내 템플릿"))),
+      h("button", { title: "저장된 탭 하나를 템플릿으로 저장합니다", onclick: () => openSaveTpl(S.tab) }, "☆ 현재 탭을 템플릿으로 저장"),
+      h("button", { title: "공유받은 템플릿 파일(.yaml)을 가져옵니다", onclick: openImportTpl }, "⇩ 가져오기")),
+    desc("자주 쓰는 팀 구성(멤버·모델·역할 상세 prompt·flow)을 템플릿으로 저장해 두고, 고른 템플릿을 [이 프로젝트에 추가]하면 탭으로 들어옵니다."),
+    h("ul", { class: "muted small tpldesc" }, h("li", {}, TPL_PROJECT_DESC), h("li", {}, TPL_USER_DESC), h("li", {}, TPL_BUILTIN_DESC),
+      h("li", {}, "이름이 같으면 내 템플릿 → 프로젝트 템플릿 → 기본 순서로 앞의 것을 씁니다.")),
+    h("div", { class: "row tpltools" }, search, h("span", { class: "row tplfilter", style: "gap:4px" },
+      filt("all", "전체"), filt("project", "프로젝트 템플릿"), filt("mine", "내 템플릿"), filt("base", "기본"))),
     h("div", { class: "tplwrap" },
       h("div", { class: "tpllist" }, empty ? h("p", { class: "muted small", style: "padding:6px" }, q ? "검색 결과가 없습니다" : "템플릿이 없습니다") : list),
       renderTplDetail()));
 }
+function flowSteps(f) {  // shell steps run commands on this PC: marked and emphasised, whatever the template's scope
+  return ((f && f.steps) || []).map((st, i) => st.shell !== undefined
+    ? h("span", { class: "shellstep" }, "⚠ " + (i + 1) + ". [shell " + st.shell + "] " + (st.run || "") + "\n")
+    : h("span", {}, (i + 1) + ". " + (st.agent || "") + ": " + (st.prompt || "") + "\n"));
+}
 function renderTplDetail() {
-  const name = S.tplPick;
-  if (!name) return h("div", { class: "card" }, h("p", { class: "muted" }, "템플릿을 고르세요."));
-  const t = S.tplCache[name];
+  const key = S.tplPick, listed = (S.templates || []).find((x) => tplKey(x) === key);
+  if (!key || !listed) return h("div", { class: "card" }, h("p", { class: "muted" }, "템플릿을 고르세요."));
+  const t = S.tplCache[key];
   if (!t) {
-    if (S.tplLoading === name) return h("div", { class: "card" }, h("p", { class: "muted" }, "불러오는 중…"));
-    S.tplLoading = name;
-    api("GET", "/api/templates/" + encodeURIComponent(name))
-      .finally(() => { if (S.tplLoading === name) S.tplLoading = null; })
-      .then((full) => { S.tplCache[name] = full; if (S.view === "templates" && S.tplPick === name) render(); })
-      .catch((e) => { S.tplCache[name] = { error: e.message }; if (S.view === "templates") render(); });
+    if (S.tplLoading === key) return h("div", { class: "card" }, h("p", { class: "muted" }, "불러오는 중…"));
+    S.tplLoading = key;
+    api("GET", "/api/templates/" + encodeURIComponent(listed.name) + tplScopeQuery(listed))
+      .finally(() => { if (S.tplLoading === key) S.tplLoading = null; })
+      .then((full) => { S.tplCache[key] = full; if (S.view === "templates" && S.tplPick === key) render(); })
+      .catch((e) => { S.tplCache[key] = { error: e.message }; if (S.view === "templates") render(); });
     return h("div", { class: "card" }, h("p", { class: "muted" }, "불러오는 중…"));
   }
   if (t.error) return h("div", { class: "card" }, h("p", { class: "notice" }, t.error));
   const tab = t.tab || {}, roles = t.roles || {};
   const model = (m) => (m && m.kind || "claude") + (m && m.model ? " " + m.model : "");
-  const roleCell = (key) => roles[key] ? h("details", {}, h("summary", {}, "역할 상세"), h("pre", {}, roles[key])) : h("span", { class: "muted small" }, "역할 상세 없음");
+  const roleCell = (k) => roles[k] ? h("details", {}, h("summary", {}, "역할 상세"), h("pre", {}, roles[k])) : h("span", { class: "muted small" }, "역할 상세 없음");
   const rows = [
     hasOrch(tab) ? h("tr", {}, h("td", {}, h("span", { class: "dot orch" }), " orchestrator"), h("td", {}, model(tab.orchestrator)),
       h("td", {}, tab.orchestrator.goal || ""), h("td", {}, roleCell("@orch"))) : null,
     ...Object.entries(tab.agents || {}).map(([n, m]) => h("tr", {}, h("td", {}, h("span", { class: "dot agent" }), " " + n), h("td", {}, model(m)),
       h("td", {}, (m && m.role) || ""), h("td", {}, roleCell(n)))),
     ...Object.keys(tab.shells || {}).map((n) => h("tr", {}, h("td", {}, h("span", { class: "dot shell" }), " " + n), h("td", { class: "muted" }, "쉘"), h("td", {}), h("td", {})))];
-  const flows = Object.entries(t.flows || {}).map(([fn, f]) => h("details", { class: "tplflow" },
-    h("summary", {}, h("span", { class: "dot flow" }), " " + fn + " ", h("span", { class: "muted small" }, ((f && f.steps) || []).length + "단계")),
-    h("pre", {}, ((f && f.steps) || []).map((st, i) => (i + 1) + ". " + (st.agent || st.shell) + ": " + (st.prompt || st.run || "")).join("\n"))));
+  const flows = Object.entries(t.flows || {}).map(([fn, f]) => {
+    const nShell = ((f && f.steps) || []).filter((st) => st.shell !== undefined).length;
+    return h("details", { class: "tplflow" },
+      h("summary", {}, h("span", { class: "dot flow" }), " " + fn + " ", h("span", { class: "muted small" }, ((f && f.steps) || []).length + "단계"),
+        nShell ? h("span", { class: "shellstep small" }, " ⚠ shell " + nShell) : null),
+      h("pre", {}, flowSteps(f)));
+  });
+  const q = S.project ? { project: S.project } : {};
   const rename = () => {
     const n = prompt("새 템플릿 이름", t.name);
-    if (n && n.trim() !== t.name) tplAct(() => api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/rename", { name: n.trim() }), n.trim());
+    if (n && n.trim() !== t.name) tplAct(() => api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/rename", { name: n.trim(), scope: t.scope, ...q }), t.scope + ":" + n.trim());
   };
   const del = () => {
-    const msg = t.overrides_builtin ? "내 템플릿 '" + t.name + "'을 지우고 기본 템플릿으로 되돌릴까요?" : "템플릿 '" + t.name + "'을 삭제할까요? (이미 만든 탭은 그대로입니다)";
-    if (confirm(msg)) tplAct(() => api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/delete", {}), t.overrides_builtin ? t.name : null);
+    const msg = t.scope === "project" ? "프로젝트 템플릿 '" + t.name + "'을 삭제할까요? (파일이 지워지고 git 변경으로 남습니다. 이미 만든 탭은 그대로입니다)"
+      : t.overrides_builtin ? "내 템플릿 '" + t.name + "'을 지우고 기본 템플릿으로 되돌릴까요?" : "템플릿 '" + t.name + "'을 삭제할까요? (이미 만든 탭은 그대로입니다)";
+    if (confirm(msg)) tplAct(() => api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/delete", { scope: t.scope, ...q }), null);
   };
-  const src = t.source || {};
+  const copyTo = (to) => tplCopy(t, to);
+  const copyBtns = [t.scope !== "user" ? h("button", { onclick: () => copyTo("user") }, "→ 내 템플릿으로 복사") : null,
+    t.scope !== "project" && S.project ? h("button", { onclick: () => copyTo("project") }, "→ 프로젝트 템플릿으로 복사") : null];
+  const src = t.source || {}, tag = TPL_SCOPE_LABEL[t.scope] || t.scope;
   return h("div", { class: "card" },
-    h("h3", {}, t.name, h("span", { class: "tag" + (t.builtin ? " base" : "") }, t.builtin ? "기본" : t.overrides_builtin ? "내 템플릿 · 기본을 덮어씀" : "내 템플릿"),
+    h("h3", { class: "tplhead" }, t.name, h("span", { class: "tag" + (t.scope === "builtin" ? " base" : "") }, tag + (t.scope !== "builtin" && t.overrides_builtin ? " · 기본을 덮어씀" : "")),
+      t.shadowed_by ? h("span", { class: "tag warn" }, "가려짐") : null,
       h("span", { class: "grow" }),
       h("button", { class: "primary", onclick: () => openAddTeam(tplSource(t), freeTabId(t.name)) }, "+ 이 프로젝트에 추가 →")),
+    t.scope === "project" ? h("div", { class: "notice small" }, "이 저장소에 들어 있는 템플릿입니다. 고치거나 지우면 git 변경으로 남고, 팀원에게는 커밋 후 반영됩니다. flow의 ⚠ shell 단계는 실행되는 명령이니 내용을 확인하세요.",
+      t.shadowed_by ? h("div", {}, "가려짐: 같은 이름의 내 템플릿을 대신 씁니다.") : null)
+      : (t.shadowed_by ? h("div", { class: "notice small" }, "가려짐: 같은 이름의 " + TPL_SCOPE_LABEL[t.shadowed_by] + "을 대신 씁니다.") : null),
     t.description ? h("p", { style: "margin:0 0 6px" }, t.description) : null,
-    !t.builtin ? h("p", { class: "muted small", style: "margin:0" }, [src.project ? "원본: " + src.project + " / " + src.tab : null,
+    t.scope !== "builtin" ? h("p", { class: "muted small", style: "margin:0" }, [src.project ? "원본: " + src.project + " / " + src.tab : src.imported ? "가져온 템플릿" : null,
       t.saved_at ? "저장: " + t.saved_at.replace("T", " ") : null].filter(Boolean).join(" · ")) : null,
     h("table", { class: "tplmembers small" }, rows),
-    flows.length ? h("div", {}, h("p", { class: "muted small", style: "margin:6px 0 2px" }, "flow"), flows) : h("p", { class: "muted small" }, "flow 없음"),
-    t.builtin
-      ? h("p", { class: "muted small", style: "margin-bottom:0" }, "기본 템플릿은 고칠 수 없습니다. 추가한 뒤 고치고 [☆ 현재 탭을 템플릿으로 저장]하면 내 템플릿이 됩니다.")
-      : h("p", { class: "row small", style: "justify-content:flex-end;margin-bottom:0" },
-        h("button", { onclick: rename }, "이름 바꾸기"),
-        h("button", { class: "danger", onclick: del }, t.overrides_builtin ? "기본값으로 되돌리기" : "삭제")));
+    flows.length ? h("div", {}, h("p", { class: "muted small", style: "margin:6px 0 2px" }, "flow (⚠ shell 단계는 이 PC에서 실행되는 명령입니다)"), flows) : h("p", { class: "muted small" }, "flow 없음"),
+    t.scope === "builtin" ? h("p", { class: "muted small", style: "margin-bottom:0" }, "기본 템플릿은 고칠 수 없습니다. 추가한 뒤 고치고 [☆ 현재 탭을 템플릿으로 저장]하면 내 템플릿이 됩니다.") : null,
+    h("p", { class: "row small tplactions", style: "margin-bottom:0" },
+      h("button", { onclick: () => exportTpl(t) }, "⇪ 내보내기"), copyBtns, h("span", { class: "grow" }),
+      t.scope === "builtin" ? null : [h("button", { onclick: rename }, "이름 바꾸기"),
+        h("button", { class: "danger", onclick: del }, t.scope === "user" && t.overrides_builtin ? "기본값으로 되돌리기" : "삭제")]));
 }
 async function tplAct(fn, pick) {
   try { S.templates = (await fn()).templates; S.tplCache = {}; S.tplPick = pick; render(); }
   catch (e) { toast(e.message); }
+}
+async function tplCopy(t, to, name, overwrite) {
+  try {
+    const r = await api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/copy", { from: t.scope, to, name: name || undefined, overwrite: !!overwrite, project: S.project });
+    tplSaved(r, name || t.name);
+    toast("'" + (name || t.name) + "'을 " + TPL_SCOPE_LABEL[to] + "으로 복사했습니다." + (to === "project" ? " 팀과 공유하려면 커밋하세요." : ""));
+    render();
+  } catch (e) {
+    if (e.status === 409) {  // the name is taken in the target scope: ask for another one
+      const n = prompt("'" + (name || t.name) + "'이 " + TPL_SCOPE_LABEL[to] + "에 이미 있습니다. 새 이름 (비우면 취소)", (name || t.name) + "-copy");
+      if (n && n.trim() && TPL_RE.test(n.trim())) tplCopy(t, to, n.trim());
+      else if (n && n.trim()) toast("템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하");
+    } else toast(e.message);
+  }
+}
+function downloadText(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/yaml;charset=utf-8" }));
+  const a = h("a", { href: url, download: filename, style: "display:none" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+async function exportTpl(t) {
+  let r;
+  try { r = await api("GET", "/api/templates/" + encodeURIComponent(t.name) + "/export" + tplScopeQuery(t)); }
+  catch (e) { toast(e.message); return; }
+  const go = () => { downloadText(r.filename, r.yaml); toast("'" + r.filename + "'을 내려받았습니다."); };
+  if (!(r.warnings || []).length) { go(); return; }
+  $("tplBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, "내보내기 전에 확인하세요: " + t.name),
+    h("p", { class: "small" }, "공유하면 곤란한 내용이 들어 있을 수 있습니다 (경고만 하며 막지는 않습니다):"),
+    h("ul", { class: "small tplwarn" }, r.warnings.map((w) => h("li", {}, w))),
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" },
+      h("button", { onclick: () => $("tplDialog").close() }, "취소"),
+      h("button", { class: "primary", onclick: () => { $("tplDialog").close(); go(); } }, "그래도 내보내기"))));
+  $("tplDialog").showModal();
+}
+// import: pick a file → server preview (nothing saved) → name / location / overwrite → save
+function openImportTpl() {
+  importBody({ text: null, pv: null, name: "", scope: "user", overwrite: false, err: "" });
+  $("tplDialog").showModal();
+}
+function importBody(o) {
+  const close = h("button", { onclick: () => $("tplDialog").close() }, "취소");
+  const file = h("input", { type: "file", accept: ".yaml,.yml,text/yaml", "aria-label": "템플릿 파일", onchange: (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    if (f.size > 1024 * 1024) { o.err = "파일이 너무 큽니다 (최대 1 MB)"; importBody(o); return; }
+    const rd = new FileReader();
+    rd.onload = async () => {
+      o.text = String(rd.result); o.err = ""; o.pv = null;
+      try { o.pv = await api("POST", "/api/templates/import/preview", { text: o.text, project: S.project }); o.name = o.pv.name || ""; o.overwrite = false; }
+      catch (er) { o.err = er.message; o.text = null; }
+      importBody(o);
+    };
+    rd.onerror = () => { o.err = "파일을 읽을 수 없습니다"; importBody(o); };
+    rd.readAsText(f);
+  } });
+  const parts = [h("h3", { style: "margin-top:0" }, "템플릿 가져오기"),
+    h("label", { class: "field" }, "템플릿 파일 (.yaml)", file),
+    o.err ? h("p", { class: "small", style: "color:var(--err)" }, o.err) : null];
+  if (!o.pv) {
+    parts.push(h("p", { class: "muted small" }, "파일을 고르면 내용을 먼저 보여 드립니다. 확인하기 전에는 아무것도 저장하지 않습니다."),
+      h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close));
+    $("tplBody").replaceChildren(h("div", { class: "tplimport" }, parts));
+    return;
+  }
+  const pv = o.pv, t = pv.template, model = (m) => (m.kind || "claude") + (m.model ? "/" + m.model : "");
+  const members = [t.orch ? h("li", {}, "◆ orchestrator · " + model(t.orch) + (t.roles.includes("@orch") ? " · 역할 상세" : "")) : null,
+    ...t.agents.map((a) => h("li", {}, "● " + a.name + " · " + model(a) + (t.roles.includes(a.name) ? " · 역할 상세" : ""))),
+    ...t.shells.map((n) => h("li", {}, "■ " + n + " · 쉘"))];
+  const nameErr = TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
+  const exists = (S.templates || []).some((x) => x.name === o.name && (x.scope === o.scope || x.scope === "builtin"));
+  const sameScope = (S.templates || []).some((x) => x.name === o.name && x.scope === o.scope);
+  const where = (key, title, help) => h("label", { class: "opt" }, h("input", { type: "radio", name: "impscope", checked: o.scope === key,
+    onchange: () => { o.scope = key; o.overwrite = false; importBody(o); } }), h("b", {}, title), h("span", { class: "muted small" }, help));
+  const nameIn = h("input", { id: "impName", value: o.name, oninput: (e) => { o.name = e.target.value.trim(); o.overwrite = false; redrawKeepCaret(() => importBody(o), e.target); } });
+  parts.push(
+    pv.description ? h("p", { style: "margin:0 0 6px" }, pv.description) : null,
+    h("p", { class: "muted small", style: "margin:6px 0 2px" }, "멤버"), h("ul", { class: "small tplmem" }, members),
+    h("p", { class: "muted small", style: "margin:6px 0 2px" }, "flow"),
+    t.flows.length ? h("ul", { class: "small tplmem" }, t.flows.map((f) => h("li", {}, f.name + " · " + f.steps + "단계"))) : h("p", { class: "muted small", style: "margin:0" }, "없음"),
+    pv.shell_steps.length ? h("div", { class: "warnbox small" }, h("b", {}, "⚠ shell 단계: 이 PC에서 실행되는 명령입니다. 내용을 확인하세요"),
+      h("pre", { class: "shellpre" }, pv.shell_steps.map((s) => h("span", { class: "shellstep" }, "flow '" + s.flow + "' " + s.step + "단계 [" + s.shell + "]: " + (s.run || "") + "\n")))) : null,
+    pv.warnings.length ? h("div", { class: "warnbox small" }, h("b", {}, "확인할 것"), h("ul", { class: "tplwarn" }, pv.warnings.map((w) => h("li", {}, "⚠ " + w)))) : null,
+    pv.conflicts.length ? h("p", { class: "small" }, "같은 이름이 이미 있는 위치: " + pv.conflicts.map((c) => TPL_SCOPE_LABEL[c] || c).join(", ")) : null,
+    h("label", { class: "field", style: "margin-top:8px" }, "템플릿 이름", nameIn),
+    nameErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, nameErr) : null,
+    h("p", { class: "muted small", style: "margin:10px 0 0" }, "저장 위치"),
+    where("user", "내 템플릿", "~/.config/herdr_ctl/templates/ 에 저장. 이 PC의 모든 프로젝트에서 나만 씁니다."),
+    S.project ? where("project", "프로젝트 템플릿", ".herdr-flow/templates/ 에 저장. 커밋하면 팀과 공유됩니다.") : null,
+    exists ? h("label", { class: "opt" }, h("input", { type: "checkbox", checked: o.overwrite, onchange: (e) => { o.overwrite = e.target.checked; importBody(o); } }),
+      h("b", {}, "덮어쓰기"), h("span", { class: "muted small" }, sameScope ? "같은 이름의 템플릿을 바꿉니다." : "같은 이름의 기본 템플릿을 가립니다 (지우면 기본 템플릿이 돌아옵니다).")) : null,
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close,
+      h("button", { class: "primary", disabled: !!nameErr || (exists && !o.overwrite), onclick: () => doImport(o) }, "가져오기")));
+  $("tplBody").replaceChildren(h("div", { class: "tplimport" }, parts));
+}
+async function doImport(o) {
+  try {
+    const r = await api("POST", "/api/templates/import", { text: o.text, name: o.name, scope: o.scope, overwrite: o.overwrite, project: S.project });
+    tplSaved(r, o.name); $("tplDialog").close();
+    toast("템플릿 '" + o.name + "'을 가져왔습니다." + (o.scope === "project" ? " 팀과 공유하려면 커밋하세요." : ""));
+    render();
+  } catch (e) { o.err = e.message; importBody(o); }
 }
 
 // ------------------------------------------------------------- members

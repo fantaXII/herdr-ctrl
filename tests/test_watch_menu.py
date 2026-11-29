@@ -25,7 +25,8 @@ def test_keys_dispatch_while_polling(project, monkeypatch, capsys):
                  menu=menu)
     assert ran == ["changes", "status", "pending"] and settings == [1]
     assert len(polls) == 3  # change detection kept running
-    assert W.MENU in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert all(ln in out for ln in W.MENU_LINES) and W.MENU not in out  # two short lines, never one 150-column line
 
 
 def test_menu_commands_target_project_and_use_cooked_tty(project):
@@ -64,7 +65,7 @@ def test_non_tty_watch_has_no_menu(project, monkeypatch, capsys):
     monkeypatch.setattr(W.time, "sleep", lambda s: None)
     monkeypatch.setattr(W.select, "select", lambda *a: pytest.fail("stdin read without a tty"))
     W.watch_loop(project, FakeHerdr(), interval=0, iterations=2)
-    assert W.MENU not in capsys.readouterr().out
+    assert W.MENU_LINES[0] not in capsys.readouterr().out
 
 
 def test_cmd_watch_without_tty_uses_plain_loop(project, monkeypatch):
@@ -205,11 +206,11 @@ def test_target_tab_scopes_menu_commands(project):
 
 def test_finish_and_reopen_keys_build_tab_commands(project, monkeypatch):
     ran = []
-    answers = iter(["2", "", "f", "1"])
+    answers = iter(["2", "a", "f", "1"])
     menu = W.Menu(project, run=lambda cmd: ran.append(cmd[cmd.index("--project") + 2:]) or 0,
                   ask=lambda prompt: next(answers))
     monkeypatch.setattr(menu, "tabs", lambda: [{"name": "X", "closed": False, "running": True, "worktree": None,
-                                                "changes": 0}])
+                                                "changes": 0, "members": ["w1", "w2"]}])
     menu.target = "X"
     menu.handle("x")
     assert ran[-1] == ["tab", "end", "X"]
@@ -241,3 +242,220 @@ def test_arrow_keys_move_the_target_and_run_nothing(project):
     for k in "\x1b[1;5C":  # ctrl+→: parameters are swallowed too
         menu.handle(k)
     assert ran == [] and menu.target is None
+
+
+# ------------------------------------------------- cancel rules: Enter is never an action
+CANCEL = "[hctrl] 취소했습니다 (바뀐 것 없음)"
+
+
+def _menu(project, monkeypatch, answers, *, closed=False, running=True):
+    ran = []
+    seq = iter(answers)
+
+    def ask(prompt):
+        a = next(seq)
+        if isinstance(a, BaseException) or (isinstance(a, type) and issubclass(a, BaseException)):
+            raise a
+        return a
+    menu = W.Menu(project, run=lambda cmd: ran.append(cmd[cmd.index("--project") + 2:]) or 0, ask=ask)
+    tab = {"name": "X", "closed": closed, "running": running, "worktree": None, "changes": 0,
+           "members": ["w1", "Boss"]}
+    monkeypatch.setattr(menu, "tabs", lambda: [tab])
+    monkeypatch.setattr(menu, "draw", lambda force=False: None)
+    menu.target = "X"
+    return menu, ran
+
+
+BAD = ["", "q", "Q", "n", "z", "\x1b", "\x1b[A", "yes", "12"]
+
+
+@pytest.mark.parametrize("bad", BAD + [KeyboardInterrupt, EOFError])
+def test_x_cancels_on_anything_but_1_or_2(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, [bad])
+    menu.handle("x")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key,args", [("1", ["down", "X"]), ("2", ["tab", "end", "X"])])
+def test_x_keys_run_the_command(project, monkeypatch, key, args):
+    menu, ran = _menu(project, monkeypatch, [key])
+    menu.handle("x")
+    assert ran == [args]
+
+
+@pytest.mark.parametrize("bad", BAD + [KeyboardInterrupt, EOFError])
+def test_r_first_question_cancels(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, [bad])
+    menu.handle("r")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+def test_r_unknown_agent_is_not_a_member(project, monkeypatch, capsys):
+    menu, ran = _menu(project, monkeypatch, ["ghost"])
+    menu.handle("r")
+    out = capsys.readouterr().out
+    assert ran == [] and "agent가 아닙니다" in out and "w1, Boss" in out and CANCEL in out
+
+
+@pytest.mark.parametrize("bad", [b for b in BAD if b != "n"] + [KeyboardInterrupt, EOFError])  # n = no handoff
+def test_r_second_question_cancels(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, ["a", bad])
+    menu.handle("r")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("who,how,args", [
+    ("a", "c", ["restart", "--tab", "X"]),
+    ("a", "f", ["restart", "--tab", "X", "--fresh"]),
+    ("a", "n", ["restart", "--tab", "X", "--no-handoff"]),
+    ("w1", "c", ["restart", "w1"]),
+    ("Boss", "f", ["restart", "Boss", "--fresh"]),  # agent names keep their case
+    ("boss", "n", ["restart", "Boss", "--no-handoff"]),
+])
+def test_r_keys_build_restart_args(project, monkeypatch, who, how, args):
+    menu, ran = _menu(project, monkeypatch, [who, how])
+    menu.handle("r")
+    assert ran == [args]
+
+
+@pytest.mark.parametrize("bad", BAD + [KeyboardInterrupt, EOFError])
+def test_o_open_closed_tab_cancels(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, [bad], running=False)
+    menu.handle("o")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key,args", [("c", ["tab", "reopen", "X"]), ("f", ["tab", "reopen", "X", "--fresh"])])
+def test_o_keys_build_reopen_args(project, monkeypatch, key, args):
+    menu, ran = _menu(project, monkeypatch, [key], running=False)
+    menu.handle("o")
+    assert ran == [args]
+
+
+@pytest.mark.parametrize("bad", ["", "n", "N", "q", "\x1b", "ok", "yy", KeyboardInterrupt, EOFError])
+def test_o_ended_tab_needs_y(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, [bad], closed=True, running=False)
+    menu.handle("o")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+def test_o_ended_tab_y_opens_fresh(project, monkeypatch):
+    menu, ran = _menu(project, monkeypatch, ["y"], closed=True, running=False)
+    menu.handle("o")
+    assert ran == [["tab", "reopen", "X", "--fresh"]]
+
+
+def test_ctrl_c_in_child_command_cancels_instead_of_ending_watch(project, monkeypatch, capsys):
+    def boom(cmd):
+        raise KeyboardInterrupt
+    menu = W.Menu(project, run=boom)
+    assert menu._hctrl("tab", "delete", "X") == 130
+    assert CANCEL in capsys.readouterr().out
+
+
+def test_help_mentions_new_keys():
+    for text in ("[a]", "[c] 같은 대화", "[Enter]", "[y/N]", "Ctrl-C"):
+        assert text in W.HELP or text == "[Enter]"
+    assert "[Enter] 탭 전체" not in W.HELP and "Enter·q·Esc" in W.HELP
+
+
+# ----------------------------------------------- clearing, dividers, hc.log
+def test_menu_lines_fit_80_columns_and_name_l():
+    assert all(W._width(ln) <= 80 for ln in W.MENU_LINES)
+    assert "[l] 화면 지우기" in W.MENU and "[l]" in W.HELP and "Ctrl-L" in W.HELP and "hc.log" in W.HELP
+
+
+def _fixed(project, monkeypatch, capsys):
+    menu = W.Menu(project, run=lambda cmd: 0, fixed=True)
+    monkeypatch.setattr(menu, "tabs", lambda: [{"name": "X", "closed": False, "running": True, "worktree": None,
+                                                "changes": 0, "members": []}])
+    menu.target = "X"
+    capsys.readouterr()
+    return menu
+
+
+CLEAR = "\x1b[J"
+
+
+def test_command_key_clears_scroll_area_and_prints_divider(project, monkeypatch, capsys):
+    menu = _fixed(project, monkeypatch, capsys)
+    menu.handle("t")
+    out = capsys.readouterr().out
+    assert CLEAR in out and out.index(CLEAR) < out.index("── [t] 상태 · X · ")
+    assert out.count("── [t]") == 1
+
+
+@pytest.mark.parametrize("key", ["\t", "1", "0", "\x1b", "z", "d"])
+def test_target_switch_and_unknown_keys_do_not_clear(project, monkeypatch, capsys, key):
+    menu = _fixed(project, monkeypatch, capsys)
+    menu.handle(key)
+    assert CLEAR not in capsys.readouterr().out
+
+
+def test_arrow_keys_do_not_clear(project, monkeypatch, capsys):
+    menu = _fixed(project, monkeypatch, capsys)
+    for k in "\x1b[C":
+        menu.handle(k)
+    assert CLEAR not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key", ["l", "\x0c"])
+def test_l_and_ctrl_l_clear_without_running_anything(project, monkeypatch, capsys, key):
+    ran = []
+    menu = _fixed(project, monkeypatch, capsys)
+    menu.run = lambda cmd: ran.append(cmd) or 0
+    menu.handle(key)
+    assert CLEAR in capsys.readouterr().out and ran == []
+
+
+def test_every_command_key_gets_a_divider(project, monkeypatch, capsys):
+    menu = _fixed(project, monkeypatch, capsys)
+    monkeypatch.setattr(menu, "settings", lambda: None)
+    menu.ask = lambda p: ""
+    for key in "sctprxoD?":
+        menu.handle(key)
+    out = capsys.readouterr().out
+    for key, label in W.KEY_LABELS.items():
+        if key != "l":
+            assert f"── [{key}] {label} · X · " in out
+
+
+def test_not_fixed_prints_divider_without_clearing(project, monkeypatch, capsys):
+    menu = W.Menu(project, run=lambda cmd: 0)
+    menu.handle("t")
+    out = capsys.readouterr().out
+    assert CLEAR not in out and "── [t] 상태 · " in out
+
+
+def test_hc_log_gets_watcher_lines_and_commands(project, monkeypatch, capsys):
+    menu = W.Menu(project, run=lambda cmd: 3)
+    menu.handle("t")
+    log = (project.var_dir / "hc.log").read_text()
+    assert "── [t] 상태" in log and "$ hctrl status" in log and "종료 코드 3" in log
+
+
+def test_watch_events_are_logged(project, monkeypatch):
+    W.say(project, "[hctrl watch] 변경 감지: x")
+    assert "변경 감지: x" in (project.var_dir / "hc.log").read_text()
+
+
+def test_hc_log_rotates_once_past_1mb(project, monkeypatch):
+    log = project.var_dir / "hc.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("x" * (W.LOG_MAX + 1))
+    W.log_line(project, "new")
+    old = log.with_name("hc.log.1")
+    assert old.stat().st_size == W.LOG_MAX + 1 and "new" in log.read_text() and log.stat().st_size < 100
+    log.write_text("y" * (W.LOG_MAX + 1))
+    W.log_line(project, "again")
+    assert log.with_name("hc.log.1").read_text().startswith("y") and not log.with_name("hc.log.2").exists()
+
+
+def test_child_output_is_not_piped(project, monkeypatch):
+    seen = {}
+
+    def run(cmd, **kw):
+        seen["kw"] = kw
+        return 0
+    W.Menu(project, run=run)._hctrl("status")
+    assert seen["kw"] == {}  # the real runner is subprocess.call: nothing captured, questions stay visible

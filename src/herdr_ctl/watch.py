@@ -491,23 +491,57 @@ def pull_tab_titles(project, h, which=None) -> list[str]:
     return pull_titles(Ctx(project, cfg, h, State(project)), rename_rest=True)
 
 
-MENU_LINES = ("[Tab] 대상 탭 바꾸기  [s] 설정  [c] 변경 반영  [t] 상태  [p] 질문",
-              "[r] 재시작  [x] 탭 종료  [o] 탭 열기  [D] 탭 설정 삭제  [?] 도움말")
+MENU_LINES = ("[Tab] 대상 탭 바꾸기  [s] 설정  [c] 변경 반영  [t] 상태  [l] 화면 지우기",
+              "[p] 질문  [r] 재시작  [x] 탭 종료  [o] 탭 열기  [D] 탭 설정 삭제  [?] 도움말")
 MENU = "  ".join(MENU_LINES)
+CANCELLED = "[hctrl] 취소했습니다 (바뀐 것 없음)"
+LOG_MAX = 1_000_000
+KEY_LABELS = {"s": "설정", "c": "변경 반영", "t": "상태", "p": "질문", "r": "재시작", "x": "탭 종료",
+              "o": "탭 열기", "D": "탭 설정 삭제", "?": "도움말", "l": "화면 지우기"}
+
+
+def log_path(project) -> Path:
+    return project.var_dir / "hc.log"
+
+
+def log_line(project, text: str) -> None:
+    """Append to .herdr-flow/var/hc.log (rotated once to hc.log.1 past 1 MB). Never raises."""
+    try:
+        path = log_path(project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > LOG_MAX:
+            os.replace(path, path.with_name(path.name + ".1"))
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(f"{stamp} {ln}\n" for ln in (text.splitlines() or [""])))
+    except OSError:
+        pass
+
+
+def say(project, text: str) -> None:
+    """A line the watcher prints itself: on screen and in hc.log."""
+    print(text, flush=True)
+    log_line(project, text)
+
+
 MENU_COMMANDS = {"c": ["changes"], "t": ["status"], "p": ["pending"]}
 HELP = """\
 [hctrl] _hc 메뉴 도움말 — 맨 위 '대상'이 지금 고른 탭입니다. 키는 그 탭에만 적용됩니다.
   [Tab] / ←→ / 숫자   대상 탭 바꾸기 (0 = 전체). worktree 탭(별도 workspace)도 여기서 고릅니다.
   [s] 설정 화면(브라우저)   [c] 변경 반영   [t] 상태   [p] 답을 기다리는 질문
-  [r] 재시작: 탭 전체 또는 agent 하나. 기본은 같은 대화로 이어서(설정·skill·MCP 다시 불러옴),
-      [f]를 고르면 인수인계 파일을 남기고 새 대화로, [n]은 인수인계 없이 새 대화로 시작
-      (LLM 오류·context 한도로 agent가 응답하지 못할 때. 손으로 다시 띄운 agent도 이 창의 agent로 다룸)
-  [x] 1) 잠시 닫기  창만 닫음. 다시 열면 이전 대화 이어서
-      2) 탭 종료    이 탭의 hctrl 세션을 끝내고 산출물(작업 폴더·인수인계·실행 기록·대화 기록)을 지움.
+  [l] / Ctrl-L  화면 지우기. 명령 키(s c t p r x o D ?)를 누를 때도 이전 출력을 지우고 구분선을 찍습니다
+                (대상 탭 전환과 감시 이벤트 로그는 지우지 않음). 지운 내용은 .herdr-flow/var/hc.log 에 남습니다
+  [r] 재시작: 먼저 [a] 탭 전체 또는 agent 이름(그 탭의 agent만), 이어서
+      [c] 같은 대화로 이어서(설정·skill·MCP 다시 불러옴)  [f] 인수인계 파일을 남기고 새 대화
+      [n] 인수인계 없이 새 대화 (LLM 오류·context 한도로 agent가 응답하지 못할 때. 손으로 다시 띄운 agent도 이 창의 agent로 다룸)
+  [x] [1] 잠시 닫기  창만 닫음. 다시 열면 이전 대화 이어서
+      [2] 탭 종료    이 탭의 hctrl 세션을 끝내고 산출물(작업 폴더·인수인계·실행 기록·대화 기록)을 지움.
                     탭 설정과 prompt(역할 상세)는 남고, 다시 열면 새 세션으로 시작
       worktree는 기준 브랜치(main 등)에 모두 병합됐을 때만 정리하고, 아니면 남깁니다.
-  [o] 닫힌·종료된 탭 열기
+  [o] 닫힌 탭 열기: [c] 이전 대화 이어서  [f] 새로 시작. 종료된 탭은 [y/N] 확인 뒤 새로 시작
   [D] 탭 설정 삭제 (대문자 D): config.yaml에서 탭과 그 flow를 지움. prompt·작업 파일은 남음
+  취소: 모든 질문에서 Enter·q·Esc·알 수 없는 입력·Ctrl-C는 아무것도 실행하지 않습니다.
+      [y/N] 질문은 y만 실행하고 나머지는 모두 취소입니다. Enter는 실행이 아닙니다.
   LLM(claude/opencode)의 대화 원본은 어떤 경우에도 지우지 않습니다.
 """
 
@@ -602,6 +636,7 @@ class Menu:
             names = {m.name for m in t.members}
             running = any((st.member(n) or {}).get("pane_id") for n in names)
             out.append({"name": t.name, "closed": t.closed, "running": running,
+                        "members": [m.name for m in t.members],
                         "worktree": (t.worktree or {}).get("branch"),
                         "changes": sum(1 for c in pending if c.get("name") in names)})
         return out
@@ -671,22 +706,71 @@ class Menu:
             sys.stdout.flush()
 
     # --------------------------------------------------------------- keys
+    def say(self, text: str) -> None:
+        say(self.project, text)
+
+    def clear(self) -> None:
+        """Erase the scroll area below the header (fixed mode only); what was there stays in hc.log."""
+        if not self.fixed:
+            return
+        top = len(self.header_lines()) + 1  # header + the rule under it
+        sys.stdout.write(f"\x1b[{top + 1};1H\x1b[J")
+        sys.stdout.flush()
+
+    def _begin(self, key: str) -> None:
+        """A menu command starts: clear the scroll area (fixed mode), then a divider naming it."""
+        if key == "l":
+            self.clear()
+            log_line(self.project, "-- 화면 지움 --")
+            return
+        self.clear()
+        self.say(f"── [{key}] {KEY_LABELS[key]} · {self.target or '전체'} · {time.strftime('%H:%M')} ──")
+
     def _hctrl(self, *args: str) -> int:
         cmd = hc_command() + ["--project", str(self.project.root)] + list(args)
+        log_line(self.project, "$ hctrl " + " ".join(args))
+        code = 130
         with self.cooked() if self.cooked else nullcontext():
-            return self.run(cmd)
+            try:  # the child's output is not piped: its questions must reach the terminal
+                code = self.run(cmd)
+            except KeyboardInterrupt:  # Ctrl-C reaches this process too (same foreground group): cancel, keep watching
+                self._cancel()
+        log_line(self.project, f"  → 종료 코드 {code}")
+        return code
 
-    def _input(self, prompt: str) -> str:
+    def _input(self, prompt: str, lower: bool = True) -> str:
+        """One answer line. EOF and Ctrl-C (KeyboardInterrupt) answer "" so they cancel instead of ending _hc."""
         with self.cooked() if self.cooked else nullcontext():
             try:
-                return self.ask(prompt).strip().lower()
-            except EOFError:
+                ans = self.ask(prompt).strip()
+            except (EOFError, KeyboardInterrupt):
+                print(flush=True)
                 return ""
+            return ans.lower() if lower else ans
+
+    def _cancel(self) -> None:
+        say(self.project, CANCELLED)
+
+    def _choose(self, prompt: str, keys: str) -> str | None:
+        """Ask for one of `keys`. Anything else (Enter, q, Esc, unknown) runs nothing: it prints the cancel
+        line and returns None. Enter is never an action."""
+        ans = self._input(prompt)
+        if len(ans) == 1 and ans in keys:
+            return ans
+        self._cancel()
+        return None
+
+    def _yes(self, prompt: str) -> bool:
+        """[y/N]: only y runs; n, Enter and everything else cancel."""
+        if self._input(prompt + " [y/N] > ") == "y":
+            return True
+        self._cancel()
+        return False
 
     def _need_tab(self) -> dict | None:
         tabs = {t["name"]: t for t in self.tabs()}
         if self.target is None or self.target not in tabs:
-            print("[hctrl] 대상 탭을 먼저 고르세요: [Tab] 또는 숫자 키", flush=True)
+            say(self.project, "[hctrl] 대상 탭을 먼저 고르세요: [Tab] 또는 숫자 키")
             return None
         return tabs[self.target]
 
@@ -715,14 +799,22 @@ class Menu:
             self.cycle()
         elif key.isdigit():
             self.pick(int(key))
+        elif key == "\x0c":  # Ctrl-L
+            self._begin("l")
         elif key == "?":
+            self._begin("?")
             print(HELP, flush=True)
         elif key == "D":  # uppercase only: deleting settings should not be one stray keypress away
+            self._begin("D")
             self.delete()
         else:
             key = key.lower()
+            if key in KEY_LABELS and key not in "?D":
+                self._begin(key)
             if key == "s":
                 self.settings()
+            elif key == "l":
+                pass
             elif key in MENU_COMMANDS:
                 extra = []
                 if self.target is not None:
@@ -735,7 +827,7 @@ class Menu:
         if self.fixed:
             self.draw(force=True)
         else:
-            print(MENU, flush=True)
+            print(*MENU_LINES, sep="\n", flush=True)
             self.draw()
 
     def restart(self) -> None:
@@ -743,12 +835,28 @@ class Menu:
         if t is None:
             return
         if t["closed"] or not t["running"]:
-            print(f"[hctrl] '{t['name']}' 탭은 실행 중이 아닙니다. [o]로 여세요", flush=True)
+            say(self.project, f"[hctrl] '{t['name']}' 탭은 실행 중이 아닙니다. [o]로 여세요")
             return
-        who = self._input(f"재시작: [Enter] 탭 '{t['name']}' 전체, 또는 agent 이름 > ")
-        how = self._input("[Enter] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
-                          "[n] 새 대화 (인수인계 없이 — LLM 오류·context 한도로 대화가 망가졌을 때) > ")
-        target = ["--tab", t["name"]] if not who else [who]
+        who = self._input(f"재시작: [a] 탭 '{t['name']}' 전체  또는 agent 이름  [Enter] 취소 > ", lower=False)
+        if not who or who.lower() in ("q", "n") or "\x1b" in who:
+            self._cancel()
+            return
+        if who.lower() == "a":
+            target = ["--tab", t["name"]]
+        else:
+            names = t.get("members") or []
+            match = next((m for m in names if m == who), None) or next((m for m in names if m.lower() == who.lower()), None)
+            if match is None:
+                say(self.project, f"[hctrl] '{who}'은(는) '{t['name']}' 탭의 agent가 아닙니다 "
+                                  f"(agent: {', '.join(names) or '없음'})")
+                self._cancel()
+                return
+            target = [match]
+        how = self._choose("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
+                           "[n] 새 대화 (인수인계 없이 — LLM 오류·context 한도로 대화가 망가졌을 때)  [Enter] 취소 > ",
+                           "cfn")
+        if how is None:
+            return
         flag = {"f": ["--fresh"], "n": ["--no-handoff"]}.get(how, [])
         self._hctrl("restart", *target, *flag)
 
@@ -757,29 +865,29 @@ class Menu:
         if t is None:
             return
         if t["closed"]:
-            print(f"[hctrl] '{t['name']}'은 이미 종료된 탭입니다: [o] 다시 시작  [D] 탭 설정 삭제", flush=True)
+            say(self.project, f"[hctrl] '{t['name']}'은 이미 종료된 탭입니다: [o] 다시 시작  [D] 탭 설정 삭제")
             return
-        ans = self._input(f"'{t['name']}' 탭: [1] 잠시 닫기 (다시 열면 대화 이어서)  "
-                          "[2] 탭 종료 (세션 산출물 정리, 설정·prompt는 남음)  [Enter] 취소 > ")
+        ans = self._choose(f"'{t['name']}' 탭: [1] 잠시 닫기 (다시 열면 대화 이어서)  "
+                           "[2] 탭 종료 (세션 산출물 정리, 설정·prompt는 남음)  [Enter] 취소 > ", "12")
         if ans == "1":
             self._hctrl("down", t["name"])
         elif ans == "2":
             self._hctrl("tab", "end", t["name"])  # lists what goes and what stays, then asks
-        else:
-            print("[hctrl] 취소했습니다 (바뀐 것 없음)", flush=True)
 
     def reopen(self) -> None:
         t = self._need_tab()
         if t is None:
             return
         if t["running"] and not t["closed"]:
-            print(f"[hctrl] '{t['name']}' 탭은 이미 실행 중입니다", flush=True)
+            say(self.project, f"[hctrl] '{t['name']}' 탭은 이미 실행 중입니다")
             return
         if t["closed"]:  # an ended tab has no conversation left to continue
-            self._hctrl("tab", "reopen", t["name"], "--fresh")
+            if self._yes(f"종료된 탭 '{t['name']}'을 새로 시작합니다 (이전 대화 없음)."):
+                self._hctrl("tab", "reopen", t["name"], "--fresh")
             return
-        fresh = self._input("[Enter] 이전 대화 이어서  [f] 새로 시작 > ") == "f"
-        self._hctrl("tab", "reopen", t["name"], *(["--fresh"] if fresh else []))
+        how = self._choose("[c] 이전 대화 이어서  [f] 새로 시작  [Enter] 취소 > ", "cf")
+        if how is not None:
+            self._hctrl("tab", "reopen", t["name"], *(["--fresh"] if how == "f" else []))
 
     def delete(self) -> None:
         t = self._need_tab()
@@ -883,9 +991,9 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
     n = 0
     if keys is not None and menu is not None:
         menu.start()
-    print(f"[hctrl watch] {project.flow_dir} 감시 중 (간격 {interval}s)", flush=True)
+    say(project, f"[hctrl watch] {project.flow_dir} 감시 중 (간격 {interval}s)")
     if keys is not None and menu is None:
-        print(MENU, flush=True)
+        print(*MENU_LINES, sep="\n", flush=True)
     update_seen, update_at = None, -UPDATE_POLL_S  # interactive _hc only: new-version notice (cache read, no network)
     upgrade_told: str | None = None
     while iterations is None or n < iterations:
@@ -898,7 +1006,7 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
         _pause(interval, keys, menu)
         try:
             for line in pull_tab_titles(project, h):
-                print(f"[hctrl watch] {line}", flush=True)
+                say(project, f"[hctrl watch] {line}")
         except (HerdrError, OSError):
             pass
         sig2, changes, err = watch_once(project, h, sig)
@@ -908,7 +1016,7 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
             continue
         sig = sig2
         if err:
-            print("[hctrl watch] 설정 오류:\n" + err, flush=True)
+            say(project, "[hctrl watch] 설정 오류:\n" + err)
             h.notify("hctrl: 설정 오류 (반영 안 함)", err.splitlines()[0])
             continue
         if not changes:
@@ -919,5 +1027,5 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
             continue
         notified = key
         text = ", ".join(f"{c.name} {c.detail}" for c in changes)
-        print(f"[hctrl watch] 변경 감지: {text}", flush=True)
+        say(project, f"[hctrl watch] 변경 감지: {text}")
         h.notify("hctrl: 설정 변경 감지", text[:200] + " — 'hctrl changes' 또는 _hc 탭에서 [c]")

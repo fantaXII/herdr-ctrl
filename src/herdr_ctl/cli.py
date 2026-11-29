@@ -22,7 +22,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "ui", "shell-init", "update", "_update-check", "tab"}
+               "_worker", "_perm-hook", "ui", "shell-init", "update", "_update-check", "tab", "template"}
 
 
 class Fail(Exception):
@@ -319,34 +319,34 @@ def _ask(prompt: str) -> str:
 
 
 def _cancelled() -> int:
-    print("취소했습니다 (바뀐 것 없음)")
+    from .watch import CANCELLED
+    print(CANCELLED)
     return 1
 
 
 def _ask_unmerged(e) -> str | None:
-    """A worktree with work not in its base: keep it (default), remove anyway, or cancel."""
+    """A worktree with work not in its base: [k] keep it and go on, [f] remove anyway (y/N), else cancel the
+    whole operation. Enter is never an action."""
     print(str(e))
     if not tty():
         raise Fail(str(e) + "\n  worktree는 그대로 두려면 --remove-worktree 없이, 그래도 지우려면 --force-worktree")
-    ans = _ask("  [k] worktree는 남기고 진행 (기본)  [f] 그래도 삭제 (브랜치는 유지)  [c] 취소 > ")
-    if ans == "c":
-        return None
-    if ans == "f":
-        if _ask("  정말 지울까요? 병합 안 된 커밋은 브랜치에 남지만 커밋 안 된 파일은 사라집니다 [y/N] > ") == "y":
-            return "force"
-        return None
-    return "keep"
+    ans = _ask("  [k] worktree는 남기고 진행  [f] 그래도 삭제 (브랜치는 유지)  [Enter] 취소 > ")
+    if ans == "k":
+        return "keep"
+    if ans == "f" and _ask("  정말 지울까요? 병합 안 된 커밋은 브랜치에 남지만 커밋 안 된 파일은 사라집니다 [y/N] > ") == "y":
+        return "force"
+    return None
 
 
-def _finish_tab(ctx, tab: str, mode: str, worktree: str) -> int:
+def _finish_tab(ctx, tab: str, mode: str, worktree: str, verbose: bool = False) -> int:
     from .tabops import WorktreeNotMerged, finish
     try:
-        lines = finish(ctx, tab, mode, worktree)
+        lines = finish(ctx, tab, mode, worktree, verbose=verbose)
     except WorktreeNotMerged as e:
         worktree = _ask_unmerged(e)
         if worktree is None:
             return _cancelled()
-        lines = finish(ctx, tab, mode, worktree)
+        lines = finish(ctx, tab, mode, worktree, verbose=verbose)
     for line in lines:
         print("✔ " + line)
     return 0
@@ -360,19 +360,15 @@ def _confirm(question: str, yes: bool) -> bool:
     return _ask(f"{question} [y/N] > ") == "y"
 
 
-def _fmt_bytes(n: int) -> str:
-    return f"{n / 1048576:.1f} MB" if n >= 1048576 else (f"{n // 1024} KB" if n >= 1024 else f"{n} B")
-
-
 def end_tab(ctx, args, name: str) -> int:
     """탭 종료: show the session files that go and what stays, settle the worktree, confirm, end."""
-    from .tabops import CLEAN_LABELS, clean_plan, worktree_info, worktree_summary
+    from .tabops import clean_plan, plan_lines, worktree_info, worktree_summary
     tab = ctx.cfg.tab(name)
     plan = clean_plan(ctx, tab)
     print(f"'{tab.name}' 탭 종료 — 지우는 것 (hctrl 세션 산출물)")
     if plan:
-        for row in plan:
-            print(f"  {CLEAN_LABELS[row['item']]:<14} {row['path']}" + (f"  {_fmt_bytes(row['bytes'])}" if row["bytes"] else ""))
+        for line in plan_lines(plan, getattr(args, "verbose", False)):
+            print("  " + line)
     else:
         print("  (지울 산출물 없음)")
     print("  남는 것: 탭 설정, prompt(역할 상세), LLM 대화 원본")
@@ -380,13 +376,15 @@ def end_tab(ctx, args, name: str) -> int:
     info = worktree_info(ctx, tab)
     if info is not None and worktree == "keep" and tty() and not args.yes:
         if info["safe"]:
-            if _ask(f"  worktree({info['branch']}): {info['base']}에 병합됨 ✔ → 폴더와 브랜치도 정리할까요? [Y/n] > ") != "n":
+            if _ask(f"  worktree({info['branch']}): {info['base']}에 병합됨 ✔ → 폴더와 브랜치도 정리할까요? [y/N] > ") == "y":
                 worktree = "remove"
+            else:
+                print("  worktree는 남겼습니다")
         else:
             print("  " + worktree_summary(info) + " → worktree는 남깁니다")
     if not _confirm("종료할까요?", args.yes):
         return _cancelled()
-    return _finish_tab(ctx, tab.name, "end", worktree)
+    return _finish_tab(ctx, tab.name, "end", worktree, getattr(args, "verbose", False))
 
 
 def delete_tab(ctx, args, name: str) -> int:
@@ -401,7 +399,95 @@ def delete_tab(ctx, args, name: str) -> int:
     print("  💡 구성을 다시 쓰려면 먼저 템플릿으로 저장하세요 (hctrl ui → 템플릿)")
     if not _confirm("설정에서 지울까요?", args.yes):
         return _cancelled()
-    return _finish_tab(ctx, tab.name, "delete", _worktree_mode(args))
+    return _finish_tab(ctx, tab.name, "delete", _worktree_mode(args), getattr(args, "verbose", False))
+
+
+def _template_project(args, need: bool = False):
+    root = getattr(args, "project", None) or os.environ.get("HC_PROJECT")
+    p = find_project(Path(root)) if root else find_project()
+    if p is None and need:
+        raise Fail("project 범위는 프로젝트 안에서 쓸 수 있습니다 (프로젝트 폴더에서 실행하거나 --project 경로를 주세요)")
+    return p
+
+
+def _print_preview(pv: dict, scope: str, name: str) -> None:
+    t = pv["template"]
+    print(f"템플릿 '{name}' 가져오기 — 저장 위치: {scope}")
+    if pv["description"]:
+        print(f"  설명: {pv['description']}")
+    who = ([f"orchestrator({t['orch']['kind']}/{t['orch']['model']})"] if t["orch"] else []) \
+        + [f"{a['name']}({a['kind']}/{a['model']})" for a in t["agents"]] + [f"{n}(shell)" for n in t["shells"]]
+    print("  멤버: " + (", ".join(who) or "없음"))
+    for f in t["flows"]:
+        print(f"  flow {f['name']}: {f['steps']}단계")
+    if pv["shell_steps"]:
+        print("  ⚠ shell 단계 — 이 명령이 이 PC에서 실행됩니다. 내용을 확인하세요:")
+        for st in pv["shell_steps"]:
+            print(f"    flow '{st['flow']}' {st['step']}단계 [{st['shell']}]: {st['run']}")
+    for w in pv["warnings"]:
+        print(f"  ⚠ {w}")
+
+
+def cmd_template(args) -> int:
+    from . import templates as T
+    if _managed_pane():
+        raise ScopeError("agent 창에서는 hctrl template을 사용할 수 없습니다 (사용자 전용)")
+    project = _template_project(args)
+    if args.action == "list":
+        rows = [t for t in T.list_templates(project) if args.scope in (None, t["scope"])]
+        if not rows:
+            print("(템플릿 없음)")
+        for t in rows:
+            note = f"  (가려짐: {t['shadowed_by']} 우선)" if t["shadowed_by"] else ""
+            print(f"{t['name']:<22} {t['scope']:<8} {t['description']}{note}")
+        return 0
+    if args.action == "export":
+        if not args.target:
+            raise Fail("내보낼 템플릿 이름을 주세요")
+        text, warnings = T.export_text(args.target, args.scope, project)
+        if args.output:
+            out = Path(args.output)
+            if out.exists():
+                if not tty():
+                    raise Fail(f"'{args.output}'이(가) 이미 있습니다: 다른 파일 이름을 쓰거나 먼저 지우세요")
+                if not _confirm(f"'{args.output}'이(가) 이미 있습니다. 덮어쓸까요?", False):
+                    return _cancelled()
+            out.write_text(text, encoding="utf-8")
+            print(f"✔ {args.output} 에 저장")
+        else:
+            sys.stdout.write(text)
+        for w in warnings:
+            print(f"⚠ 공유 전에 확인: {w}", file=sys.stderr)
+        return 0
+    # import
+    if not args.target:
+        raise Fail("가져올 파일을 주세요: hctrl template import <파일>")
+    try:
+        text = Path(args.target).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"파일을 읽을 수 없습니다: {args.target} ({e})") from e
+    scope = "project" if args.to_project else "user"
+    if scope == "project" and project is None:
+        raise Fail("--project는 프로젝트 안에서만 쓸 수 있습니다")
+    pv = T.preview(text, project)
+    name = args.as_name or pv["name"]
+    if not name:
+        raise Fail("템플릿에 이름이 없습니다: --as <이름>으로 지정하세요")
+    T._check_name(name)
+    _print_preview(pv, scope, name)
+    taken = T._file(name, scope, project) is not None or T._file(name, "builtin", None) is not None
+    if taken and args.yes:
+        raise Fail(f"템플릿 '{name}'이 이미 있습니다: --as <다른 이름>으로 가져오세요")
+    q = "저장할까요?" if not taken else f"같은 이름 '{name}'이 이미 있습니다 (기본 템플릿이면 이 범위가 우선합니다). 덮어쓸까요?"
+    if not _confirm(q, args.yes):
+        return _cancelled()
+    path = T.commit_import(text, name, scope, overwrite=taken, project=project)
+    print(f"✔ 저장: {path}")
+    if scope == "project":
+        share = T.share_status(project, path)
+        if share.get("git_ignored"):
+            print(f"  ⚠ git이 이 파일을 무시합니다. {share['hint']}")
+    return 0
 
 
 def cmd_down(args) -> int:
@@ -411,7 +497,7 @@ def cmd_down(args) -> int:
     if args.tab is not None:
         if ctx.cfg.tab(args.tab) is None:
             raise Fail(f"탭 '{args.tab}'이 설정에 없습니다")
-        return _finish_tab(ctx, args.tab, "close", _worktree_mode(args))
+        return _finish_tab(ctx, args.tab, "close", _worktree_mode(args), getattr(args, "verbose", False))
     closed = down(ctx)
     print("정리: " + (", ".join(closed) or "없음"))
     if args.remove_worktree or args.force_worktree:
@@ -913,6 +999,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--remove-worktree", action="store_true", help="기준 브랜치에 병합됐을 때만 worktree 폴더 정리")
     s.add_argument("--force-worktree", action="store_true", help="병합 안 됐어도 worktree 폴더 삭제 (브랜치는 유지)")
     s.add_argument("--stop-session", action="store_true", help="(전체 정리 시) herdr 세션도 정지")
+    s.add_argument("-v", "--verbose", action="store_true", help="같은 종류의 파일도 하나씩 나열")
     s = sub.add_parser("tab", help="탭 관리: end <탭> (세션 종료·산출물 정리) | reopen <탭> | delete <탭> (설정 삭제) "
                                    "| rename <이전> <새>")
     s.add_argument("action", choices=["end", "reopen", "delete", "rename"])
@@ -922,6 +1009,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--remove-worktree", action="store_true", help="end/delete: 병합됐을 때만 worktree 폴더 정리")
     s.add_argument("--force-worktree", action="store_true", help="병합 안 됐어도 worktree 폴더 삭제 (브랜치는 유지)")
     s.add_argument("--yes", action="store_true", help="확인 없이 진행")
+    s.add_argument("-v", "--verbose", action="store_true", help="같은 종류의 파일도 하나씩 나열")
+    s = sub.add_parser("template", help="팀 템플릿: list | export <이름> [-o 파일] | import <파일> [--as 이름] [--project]")
+    s.add_argument("action", choices=["list", "export", "import"])
+    s.add_argument("target", nargs="?", help="export: 템플릿 이름 / import: 파일")
+    s.add_argument("--scope", choices=["user", "project", "builtin"], help="list/export: 이 범위만 (기본: 우선순위로)")
+    s.add_argument("-o", "--output", help="export: 파일로 저장 (기본: 화면에 출력)")
+    s.add_argument("--as", dest="as_name", help="import: 저장할 이름")
+    s.add_argument("--project", dest="to_project", action="store_true", help="import: 프로젝트 범위(.herdr-flow/templates)에 저장")
+    s.add_argument("--yes", action="store_true", help="확인 없이 저장 (같은 이름이 있으면 실패)")
     s = sub.add_parser("status", help="상태")
     s.add_argument("tab", nargs="?")
     s = sub.add_parser("zoom", help="창 하나 크게 보기 / 복귀")
@@ -993,7 +1089,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
             "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "ui": cmd_ui, "shell-init": cmd_shell_init,
-            "tab": cmd_tab}
+            "tab": cmd_tab, "template": cmd_template}
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)

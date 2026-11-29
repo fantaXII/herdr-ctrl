@@ -221,7 +221,8 @@ def test_builtin_is_read_only_but_can_be_shadowed_and_restored(proj):
     T.save("dev-team", T.build(proj, "X"), overwrite=True, description="내 dev")
     t = T.load("dev-team")
     assert not t["builtin"] and t["overrides_builtin"] and t["description"] == "내 dev"
-    assert [x["name"] for x in T.list_templates()].count("dev-team") == 1
+    both = [x for x in T.list_templates() if x["name"] == "dev-team"]  # all scopes are listed; the builtin is hidden
+    assert [(x["scope"], x["shadowed_by"]) for x in both] == [("user", None), ("builtin", "user")]
     T.delete("dev-team")  # back to the built-in
     assert T.load("dev-team")["builtin"]
 

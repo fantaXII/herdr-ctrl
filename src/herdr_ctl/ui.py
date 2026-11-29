@@ -360,30 +360,77 @@ class UIServer:
                 "opencode_agents_status": self._oc_agents_status}
 
     def templates_api(self, method: str, rest: list[str], body: Any) -> Any:
-        """Team templates (templates.py): list / get / save from a saved tab / rename / delete."""
+        """Team templates (templates.py): list / get / save from a saved tab / export / import / copy /
+        rename / delete. `scope` is user | project | builtin; GET reads its options from the query string."""
         from . import templates as T
+        q = body if isinstance(body, dict) else {}
+        pname = str(q.get("project") or "")
+        project = self.project(pname) if pname else None
+        scope = q.get("scope") or None
+
+        def listing() -> list[dict]:
+            return T.list_templates(project)
+
+        def need_project(sc) -> None:
+            if sc == "project" and project is None:
+                raise ApiError(400, "project 범위는 프로젝트를 지정해야 합니다")
         try:
             if rest == [] and method == "GET":
-                return {"templates": T.list_templates()}
+                return {"templates": listing()}
             if rest == [] and method == "POST":
-                project = self.project(str(body.get("project") or ""))
                 name, tab = body.get("name"), str(body.get("tab") or "")
+                sc = scope or "user"
                 T.path_for(name)  # validate the name first
+                T._check_scope(sc, writable=True)
+                need_project(sc)
+                if project is None:
+                    raise ApiError(400, "저장할 탭의 프로젝트를 지정하세요")
                 try:
                     path = T.save(name, T.build(project, tab), {"project": project.name, "tab": tab},
                                   overwrite=bool(body.get("overwrite")),
-                                  description=str(body.get("description") or ""))
+                                  description=str(body.get("description") or ""), scope=sc, project=project)
                 except FileExistsError:
                     raise ApiError(409, f"템플릿 '{name}'이 이미 있습니다") from None
-                return {"name": name, "path": str(path), "templates": T.list_templates()}
+                share = T.share_status(project, path) if sc == "project" else {}
+                return {"name": name, "scope": sc, "path": str(path), **share, "templates": listing()}
+            if rest == ["import", "preview"] and method == "POST":
+                models = {m for v in self._oc.values() for m in v} if self._oc else None
+                return T.preview(str(body.get("text") or ""), project, models)
+            if rest == ["import"] and method == "POST":
+                sc = body.get("scope") or "user"
+                T._check_scope(sc, writable=True)
+                need_project(sc)
+                try:
+                    path = T.commit_import(str(body.get("text") or ""), body.get("name") or None, sc,
+                                           bool(body.get("overwrite")), project)
+                except FileExistsError:
+                    raise ApiError(409, f"템플릿 '{body.get('name') or ''}'이 이미 있습니다 (덮어쓰려면 overwrite)") from None
+                share = T.share_status(project, path) if sc == "project" else {}
+                return {"name": path.stem, "scope": sc, "path": str(path), **share, "templates": listing()}
             if len(rest) == 1 and method == "GET":
-                return T.load(rest[0])
+                need_project(scope)
+                return T.load(rest[0], scope=scope, project=project)
+            if len(rest) == 2 and rest[1] == "export" and method == "GET":
+                need_project(scope)
+                text, warnings = T.export_text(rest[0], scope, project)
+                return {"name": rest[0], "filename": f"{rest[0]}.yaml", "yaml": text, "warnings": warnings}
+            if len(rest) == 2 and rest[1] == "copy" and method == "POST":
+                src, dst = body.get("from"), body.get("to")
+                need_project(src)
+                need_project(dst)
+                try:
+                    path = T.copy_template(rest[0], src, dst, body.get("name") or None, project,
+                                           bool(body.get("overwrite")))
+                except FileExistsError:
+                    raise ApiError(409, f"템플릿 '{body.get('name') or rest[0]}'이 {dst} 범위에 이미 있습니다") from None
+                share = T.share_status(project, path) if dst == "project" else {}
+                return {"name": path.stem, "scope": dst, "path": str(path), **share, "templates": listing()}
             if len(rest) == 2 and rest[1] == "delete" and method == "POST":
-                T.delete(rest[0])
-                return {"templates": T.list_templates()}
+                T.delete(rest[0], body.get("scope") or None, project)
+                return {"templates": listing()}
             if len(rest) == 2 and rest[1] == "rename" and method == "POST":
-                T.rename(rest[0], body.get("name"))
-                return {"templates": T.list_templates()}
+                T.rename(rest[0], body.get("name"), body.get("scope") or None, project)
+                return {"templates": listing()}
         except T.TemplateError as e:
             raise ApiError(400, str(e)) from e
         raise ApiError(404, "없음")
@@ -892,7 +939,7 @@ class _Handler(BaseHTTPRequestHandler):
         if url.path == "/":
             self._send(200, self.ui.page, "text/html; charset=utf-8")
             return
-        self._dispatch("GET", url.path, None)
+        self._dispatch("GET", url.path, {k: v[0] for k, v in q.items()})
 
     def _write(self, method: str) -> None:
         if not self._guard():
