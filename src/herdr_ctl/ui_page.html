@@ -270,6 +270,7 @@ details.adv .advsum { font-weight: 400; color: var(--orch); margin-left: 6px; }
 .issues li { cursor: pointer; } .issues li:hover { text-decoration: underline; }
 .issues .ihead { display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; }
 .issues .ihead.has-err { color: var(--err); font-weight: 800; }
+.issues .isec { margin-top: 6px; } .issues .isec-head { cursor: pointer; font-weight: 600; } .issues .isec-head.has-err { color: var(--err); font-weight: 800; }
 body.nohelp .desc, body.nohelp .form > .hint, body.nohelp .legend, body.nohelp .qhint { display: none; }
 body.nohelp .form { grid-template-columns: max-content minmax(180px, 420px); }
 @media (max-width: 760px) { body.nohelp .form { grid-template-columns: minmax(0, 1fr); } }
@@ -655,36 +656,53 @@ function renderHeader() {
       dirty() ? "저장하고 세션 열기" : "세션 열기") : null].filter(Boolean));
 }
 
-// same level + same message on different paths is one line: "⚠ coder, tester: message" (full paths stay in the title)
+// what a check path points at, in words: tabs.T.agents.coder.permission → coder, tabs.T.worktree → worktree,
+// flows.dev.steps[0].agent → "dev 단계 1", flows.dev → dev; anything else (session, ...) stays as written
 function issueName(path) {
   const parts = String(path).replace(/\[(\d+)\]/g, ".$1").split(".");
-  const m = parts.findIndex((x, i) => i >= 2 && (x === "agents" || x === "shells"));
-  if (m >= 0 && parts[m + 1]) return parts[m + 1];
-  if (parts[0] === "tabs" && parts[2] === "orchestrator") return "orchestrator";
-  return parts.length > 1 ? parts[parts.length - 2] : parts[0];
+  if (parts[0] === "tabs" && parts.length >= 3) {
+    if ((parts[2] === "agents" || parts[2] === "shells") && parts[3]) return parts[3];
+    return parts[2];
+  }
+  if (parts[0] === "flows" && parts.length >= 2) {
+    if (parts[2] === "steps" && /^\d+$/.test(parts[3] || "")) return parts[1] + " 단계 " + (+parts[3] + 1);
+    return parts[1];
+  }
+  return String(path);
 }
+// same level + same message is one line: "⚠ coder, tester: message" (full paths in the title); callers pass the
+// issues of one tab / flow list / project part, so names need no tab prefix
 function groupIssues(issues) {
   const groups = [], byKey = new Map();
   for (const i of issues) {
     const key = i.level + "\u0000" + i.message;
     let g = byKey.get(key);
-    if (!g) { g = { level: i.level, message: i.message, paths: [], names: [], tabs: new Set() }; byKey.set(key, g); groups.push(g); }
+    if (!g) { g = { level: i.level, message: i.message, paths: [], names: [] }; byKey.set(key, g); groups.push(g); }
     g.paths.push(String(i.path));
-    const tab = (String(i.path).match(/^tabs\.([^.\[]+)/) || [])[1];
-    if (tab) g.tabs.add(tab);
   }
   for (const g of groups) {
-    const many = g.tabs.size > 1;  // names alone would be ambiguous across tabs
-    g.names = g.paths.map((p) => {
-      const n = issueName(p), tab = (p.match(/^tabs\.([^.\[]+)/) || [])[1];
-      return many && tab ? tab + "/" + n : n;
-    });
-    g.names = g.names.filter((n, k) => g.names.indexOf(n) === k);
+    g.names = g.paths.map(issueName).filter((n, k, all) => all.indexOf(n) === k);
     g.first = g.paths[0];
-    g.text = g.paths.length === 1 ? g.paths[0] + ": " + g.message : g.names.join(", ") + ": " + g.message;
-    g.title = g.paths.length === 1 ? "" : g.paths.join("\n");
+    g.text = g.names.join(", ") + ": " + g.message;
+    g.title = g.paths.join("\n");
   }
   return groups;
+}
+// the bottom panel by place: the tab being looked at first, other tabs in menu order, then flows, then the rest.
+// ctx: {order: tab ids in menu order, label: id → shown name, current: tab id or null}
+function issueSections(issues, ctx) {
+  const tabOf = (i) => (String(i.path).match(/^tabs\.([^.\[]+)/) || [])[1];
+  const place = (i) => { const t = tabOf(i); return t ? "t:" + t : /^flows(\.|\[|$)/.test(String(i.path)) ? "flow" : "project"; };
+  const by = new Map();
+  for (const i of issues) { const k = place(i); if (!by.has(k)) by.set(k, []); by.get(k).push(i); }
+  const ids = [...ctx.order.filter((id) => by.has("t:" + id)), ...[...by.keys()].filter((k) => k.startsWith("t:") && !ctx.order.includes(k.slice(2))).map((k) => k.slice(2))];
+  if (ctx.current && ids.includes(ctx.current)) ids.splice(0, 0, ...ids.splice(ids.indexOf(ctx.current), 1));
+  const keys = [...ids.map((id) => "t:" + id), ...["flow", "project"].filter((k) => by.has(k))];
+  return keys.map((k) => {
+    const list = by.get(k), nErr = list.filter((i) => i.level === "error").length;
+    const label = k === "flow" ? "flow" : k === "project" ? "프로젝트" : ctx.label(k.slice(2));
+    return { key: k, label, nErr, nWarn: list.length - nErr, first: String(list[0].path), groups: groupIssues(list) };
+  });
 }
 // "(이 탭 K)" for the tab / flow screen being looked at; no brackets elsewhere
 function issueScope() {
@@ -700,9 +718,19 @@ function renderIssues() {
   box.replaceChildren(h("div", { class: "ihead" + (nErr ? " has-err" : ""), onclick: () => { S.issuesOpen = !S.issuesOpen; renderIssues(); } },
       h("span", { class: "dot " + (nErr ? "err" : "warn") }),
       "검사 결과 · 오류 " + nErr + " · 경고 " + (S.issues.length - nErr) + issueScope(), h("span", { class: "muted small" }, S.issuesOpen ? "▾ 접기" : "▸ 펼치기")),
-    S.issuesOpen ? h("ul", {}, groupIssues(S.issues).map((g) => h("li", { class: g.level, title: (g.title ? g.title + "\n" : "") + "눌러서 해당 위치로 이동", onclick: () => goIssue(g.first) },
-      (g.level === "error" ? "✘ " : "⚠ ") + g.text))) : null);
+    S.issuesOpen ? h("div", {}, issueSections(S.issues, { order: tabMenuOrder(), label: tabLabel, current: S.view === "tab" ? S.tab : null }).map((sec) =>
+      h("div", { class: "isec" },
+        h("div", { class: "isec-head" + (sec.nErr ? " has-err" : ""), title: "눌러서 이동", onclick: () => goIssue(sec.first) },
+          sec.label + " · " + [sec.nErr ? "오류 " + sec.nErr : "", sec.nWarn ? "경고 " + sec.nWarn : ""].filter(Boolean).join(" · ")),
+        h("ul", {}, sec.groups.map((g) => h("li", { class: g.level, title: g.title + "\n눌러서 해당 위치로 이동", onclick: () => goIssue(g.first) },
+          (g.level === "error" ? "✘ " : "⚠ ") + g.text)))))) : null);
 }
+// the menu's tab order (active tabs, then ended ones) and its tab name, for the panel
+function tabMenuOrder() {
+  const ids = Object.keys((S.data && S.data.tabs) || {}), ended = (id) => S.data.tabs[id] && S.data.tabs[id].closed === true;
+  return [...ids.filter((id) => !ended(id)), ...ids.filter(ended)];
+}
+const tabLabel = (id) => { const t = S.data && S.data.tabs && S.data.tabs[id]; return t && t.title ? t.title + " (" + id + ")" : id; };
 function goIssue(path) {
   const m = String(path).match(/^(tabs|flows)\.([^.\[]+)/);
   if (m && m[1] === "tabs" && S.data.tabs[m[2]]) { S.view = "tab"; S.tab = m[2]; }
