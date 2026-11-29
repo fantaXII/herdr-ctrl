@@ -128,7 +128,7 @@ def test_init_template_creates_valid_config_with_roles(proj, tmp_path, capsys):
 
 def test_init_template_missing_and_existing_config(proj, tmp_path, capsys):
     assert not run_init_template(proj, "nope", ask=lambda q: "")
-    assert "저장된 템플릿: debug-team, design-review-team, dev-team" in capsys.readouterr().out  # the built-ins are always there
+    assert "저장된 템플릿: debug-team, design-review-team, dev-team, docs-team, review-team" in capsys.readouterr().out  # the built-ins are always there
     T.save("x-team", T.build(proj, "X"))
     before = proj.config_path.read_text()
     assert not run_init_template(proj, "x-team", ask=lambda q: "n")  # keep the existing config
@@ -181,7 +181,7 @@ def test_save_with_role_texts_creates_role_files(client, proj):
 
 
 # ------------------------------------------------------------ built-in templates
-BUILTINS = ["debug-team", "design-review-team", "dev-team"]
+BUILTINS = ["debug-team", "design-review-team", "dev-team", "docs-team", "review-team"]
 
 
 def test_builtins_are_listed_after_user_templates(proj):

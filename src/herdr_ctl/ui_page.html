@@ -63,6 +63,9 @@ header .spacer { flex: 1; }
 .shellstep { color: var(--err); font-weight: 700; }
 .tplwarn { margin: 4px 0; padding-left: 18px; } .tplmem { margin: 0; padding-left: 18px; }
 .shellpre { white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; font-size: 12px; max-height: 200px; overflow: auto; }
+#tplEditDialog { width: min(760px, 94vw); } #tplEditBody { max-height: 80vh; overflow: auto; }
+.tpltabs button.on { background: var(--accent); color: #fff; } .tpledrow { margin-bottom: 6px; }
+.tpledstep { display: grid; grid-template-columns: 28px 130px minmax(0, 1fr); gap: 6px; align-items: start; flex: 1; } .tpledflow { margin-bottom: 8px; }
 #tplDialog { max-width: min(560px, 94vw); } #tplDialog .tplimport { max-height: 80vh; overflow: auto; }
 .tplfilter { flex-wrap: wrap; }
 #updateDialog dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0 0 12px; }
@@ -292,6 +295,7 @@ body.nohelp .form { grid-template-columns: max-content minmax(180px, 420px); }
 <dialog id="copyDialog"><div id="copyBody"></div></dialog>
 <dialog id="tabOpDialog"><div id="tabOpBody"></div></dialog>
 <dialog id="tplDialog"><div id="tplBody"></div></dialog>
+<dialog id="tplEditDialog"><div id="tplEditBody"></div></dialog>
 <dialog id="updateDialog"><div id="updateBody"></div></dialog>
 <dialog id="roleDialog">
   <h3 style="margin-top:0" id="roleTitle">역할</h3>
@@ -1047,8 +1051,11 @@ function tplDiff(old, nu) {
     if (n.shell) continue;
     if (model(o.spec) !== model(n.spec)) add("멤버", "~", n.label + ": " + model(o.spec) + " → " + model(n.spec));
     if (o.one !== n.one) add("멤버", "~", n.label + " 역할 한 줄: \"" + o.one + "\" → \"" + n.one + "\"");
-    const a = oR[o.rk] || 0, b = nR[n.rk] || 0;
-    if (a !== b) add("역할 상세", "~", n.label + ": 변경됨 (" + a + "줄 → " + b + "줄)");
+    // role detail: a number is a line count (compared as counts); text is compared by content
+    const a = oR[o.rk], b = nR[n.rk], cnt = (v) => typeof v === "string" ? v.split("\n").filter((l, i) => l.trim() && !(i === 0 && l.startsWith("# 역할:"))).length : (v || 0);
+    const ta = typeof a === "string" ? a : a ? null : "", tb = typeof b === "string" ? b : b ? null : "";
+    const same = (typeof a === "string" || typeof b === "string") && ta !== null && tb !== null ? ta.trim() === tb.trim() : cnt(a) === cnt(b);
+    if (!same) add("역할 상세", "~", n.label + ": 변경됨 (" + cnt(a) + "줄 → " + cnt(b) + "줄" + (cnt(a) === cnt(b) ? ", 내용만 다름" : "") + ")");
   }
   for (const [k, o] of om) if (!nm.has(k)) add("멤버", "−", o.label + (o.shell ? " · 쉘" : " · " + model(o.spec)));
   const steps = (f) => Array.isArray(f && f.steps) ? f.steps : [];
@@ -1212,6 +1219,190 @@ async function saveTpl(o, overwrite) {
     } else { o.step = "form"; saveTplBody(o, e.message); }
   }
 }
+// ---- template editor ([편집] in the template detail): basic / members / role details / flows, then a content diff, then save
+const TPL_MEMBER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+function openEditTpl(t) {
+  const o = { scope: t.scope, orig: t.name, name: t.name, description: t.description || "", tab: clone(t.tab || {}), flows: clone(t.flows || {}),
+    roles: clone(t.roles || {}), old: t, section: "basic", step: "edit", err: "" };
+  o.tab.agents = o.tab.agents || {}; o.tab.shells = o.tab.shells || {};
+  editTplBody(o);
+  $("tplEditDialog").showModal();
+}
+function editTplMembers(o) { return [...Object.keys(o.tab.agents), ...Object.keys(o.tab.shells)]; }
+function editTplRename(o, from, to, isShell) {  // member rename: flow steps, prompts, role details and one-liners follow
+  const bag = isShell ? o.tab.shells : o.tab.agents;
+  if (to === from) return true;
+  if (!TPL_MEMBER_RE.test(to)) { o.err = "멤버 이름: 영문 소문자로 시작, 소문자/숫자/_- 32자 이하"; return false; }
+  if (editTplMembers(o).includes(to)) { o.err = "이미 있는 멤버 이름입니다: " + to; return false; }
+  const map = { [from]: to };
+  (isShell ? o.tab.shells = renameKey(bag, from, to) : o.tab.agents = renameKey(bag, from, to));
+  if (!isShell && from in o.roles) o.roles = renameKey(o.roles, from, to);
+  for (const k of Object.keys(o.roles)) o.roles[k] = renameRefs(o.roles[k], map);
+  if (hasOrch(o.tab) && o.tab.orchestrator.goal) o.tab.orchestrator.goal = renameRefs(o.tab.orchestrator.goal, map);
+  for (const m of Object.values(o.tab.agents)) if (m && m.role) m.role = renameRefs(m.role, map);
+  for (const f of Object.values(o.flows)) for (const st of f.steps || []) {
+    if (st.agent === from) st.agent = to;
+    if (st.shell === from) st.shell = to;
+    if (st.prompt) st.prompt = renameRefs(st.prompt, map);
+    if (st.run) st.run = renameRefs(st.run, map);
+  }
+  o.err = ""; return true;
+}
+function editTplRemove(o, name, isShell) {
+  const users = Object.entries(o.flows).flatMap(([fn, f]) => (f.steps || []).filter((st) => st.agent === name || st.shell === name).map(() => fn));
+  if (users.length && !confirm("'" + name + "'을(를) 쓰는 flow 단계 " + users.length + "개도 함께 지울까요? (" + [...new Set(users)].join(", ") + ")")) return;
+  for (const f of Object.values(o.flows)) f.steps = (f.steps || []).filter((st) => st.agent !== name && st.shell !== name);
+  if (isShell) delete o.tab.shells[name]; else { delete o.tab.agents[name]; delete o.roles[name]; }
+  editTplBody(o);
+}
+function editTplFreeName(o, base) {
+  const used = new Set(editTplMembers(o));
+  for (let k = 1; ; k++) if (!used.has(base + k)) return base + k;
+}
+function editTplBody(o) {
+  const box = $("tplEditBody"), top = box.scrollTop;
+  const bad = (m) => { o.err = m; };
+  const close = h("button", { onclick: () => $("tplEditDialog").close() }, "취소");
+  const head = h("h3", { style: "margin-top:0" }, "템플릿 편집: " + TPL_SCOPE_LABEL[o.scope] + " · " + o.orig);
+  if (o.step === "confirm") { editTplConfirm(o, head); box.scrollTop = 0; return; }
+  const tabs = [["basic", "기본"], ["members", "멤버"], ["roles", "역할 상세"], ["flows", "flow"]];
+  const bar = h("div", { class: "row tpltabs", style: "gap:4px;margin-bottom:8px" }, tabs.map(([k, label]) =>
+    h("button", { class: o.section === k ? "on" : "", onclick: () => { o.section = k; o.err = ""; editTplBody(o); } }, label)));
+  const redraw = () => editTplBody(o);
+  const modelList = (spec) => { const k = spec.kind || "claude"; return k === "claude" ? (S.models && S.models.claude) || [] : k === "opencode" ? Object.values((S.models && S.models.opencode) || {}).flat() : []; };
+  const kinds = (S.models && S.models.kinds) || ["claude", "opencode"];
+  const kindSel = (spec) => h("select", { "aria-label": "종류", onchange: (e) => { spec.kind = e.target.value; delete spec.model; redraw(); } },
+    kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
+  const modelIn = (spec) => { const id = "tplml" + Math.random().toString(36).slice(2, 7);
+    return [h("input", { "aria-label": "모델", value: spec.model || "", placeholder: "(기본)", size: 22, list: id,
+      onchange: (e) => { const v = e.target.value.trim(); if (v) spec.model = v; else delete spec.model; } }),
+      h("datalist", { id }, modelList(spec).map((m) => h("option", { value: m })))]; };
+  let body;
+  if (o.section === "basic") {
+    const nameErr = TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
+    body = [h("label", { class: "field" }, "템플릿 이름", h("input", { id: "tplEditName", value: o.name, oninput: (e) => {
+        o.name = e.target.value.trim(); redrawKeepCaret(redraw, e.target); } })),
+      nameErr ? h("p", { class: "small", style: "color:var(--err);margin:4px 0" }, nameErr) : null,
+      h("label", { class: "field", style: "margin-top:8px" }, "설명", h("input", { "aria-label": "설명", value: o.description, maxlength: 200,
+        oninput: (e) => { o.description = e.target.value; } }))];
+  } else if (o.section === "members") {
+    const orch = hasOrch(o.tab);
+    const orchRow = h("div", { class: "tpledrow" }, h("label", { class: "row small" }, h("input", { type: "checkbox", checked: orch, onchange: (e) => {
+        if (e.target.checked) o.tab.orchestrator = { kind: "claude", model: "opus", goal: "" };
+        else { delete o.tab.orchestrator; delete o.roles["@orch"]; }
+        redraw(); } }), h("b", {}, "◆ orchestrator")),
+      orch ? h("div", { class: "row small" }, kindSel(o.tab.orchestrator), modelIn(o.tab.orchestrator),
+        h("input", { "aria-label": "orchestrator 역할 한 줄", placeholder: "역할 한 줄 (goal)", value: o.tab.orchestrator.goal || "", size: 26,
+          oninput: (e) => { o.tab.orchestrator.goal = e.target.value; } })) : null);
+    const agentRows = Object.entries(o.tab.agents).map(([n, m]) => { m = o.tab.agents[n] = m || {};
+      return h("div", { class: "tpledrow row small" }, "●", h("input", { "aria-label": "agent 이름", value: n, size: 12, onchange: (e) => {
+          if (!editTplRename(o, n, e.target.value.trim(), false)) e.target.value = n; redraw(); } }),
+        kindSel(m), modelIn(m), h("input", { "aria-label": n + " 역할 한 줄", placeholder: "역할 한 줄", value: m.role || "", size: 20, oninput: (e) => { m.role = e.target.value; } }),
+        h("button", { class: "danger", "aria-label": n + " 삭제", onclick: () => editTplRemove(o, n, false) }, "삭제")); });
+    const shellRows = Object.keys(o.tab.shells).map((n) => h("div", { class: "tpledrow row small" }, "■", h("input", { "aria-label": "쉘 이름", value: n, size: 12,
+      onchange: (e) => { if (!editTplRename(o, n, e.target.value.trim(), true)) e.target.value = n; redraw(); } }), h("span", { class: "muted" }, "쉘"),
+      h("button", { class: "danger", "aria-label": n + " 삭제", onclick: () => editTplRemove(o, n, true) }, "삭제")));
+    body = [orchRow, agentRows, shellRows,
+      h("p", { class: "row small" }, h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = { kind: "claude", model: "sonnet", role: "" }; redraw(); } }, "+ agent 추가"),
+        h("button", { onclick: () => { o.tab.shells[editTplFreeName(o, "shell")] = {}; redraw(); } }, "+ 쉘 추가"))];
+  } else if (o.section === "roles") {
+    const keys = [hasOrch(o.tab) ? "@orch" : null, ...Object.keys(o.tab.agents)].filter(Boolean);
+    body = keys.length ? keys.map((k) => h("label", { class: "field", style: "margin-bottom:8px" }, (k === "@orch" ? "◆ orchestrator" : "● " + k) + " 역할 상세 (prompt)",
+      h("textarea", { rows: 8, "aria-label": k + " 역할 상세", oninput: (e) => { if (e.target.value.trim()) o.roles[k] = e.target.value; else delete o.roles[k]; } }, o.roles[k] || ""))
+    ) : [h("p", { class: "muted small" }, "역할 상세를 쓸 멤버가 없습니다.")];
+    for (const k of Object.keys(o.roles)) if (!keys.includes(k)) delete o.roles[k];
+  } else {
+    const members = Object.keys(o.tab.agents), shells = Object.keys(o.tab.shells);
+    const flowBox = (fn, f) => {
+      f.steps = f.steps || [];
+      const move = (i, d) => { const j = i + d; if (j < 0 || j >= f.steps.length) return; [f.steps[i], f.steps[j]] = [f.steps[j], f.steps[i]]; redraw(); };
+      const optsOf = (list, cur) => [...list, ...(cur && !list.includes(cur) ? [cur] : [])].map((x) => h("option", { value: x, selected: x === cur }, x + (list.includes(x) ? "" : " (없음)")));
+      const stepRow = (st, i) => st.shell !== undefined
+        ? h("div", { class: "tpledstep" }, h("span", { class: "shellstep" }, "⚠ " + (i + 1) + "."),
+          h("select", { "aria-label": "쉘", onchange: (e) => { st.shell = e.target.value; } }, optsOf(shells, st.shell)),
+          h("input", { "aria-label": "shell 명령", value: st.run || "", placeholder: "이 PC에서 실행되는 명령", oninput: (e) => { st.run = e.target.value; } }))
+        : h("div", { class: "tpledstep" }, h("span", {}, (i + 1) + "."),
+          h("select", { "aria-label": "agent", onchange: (e) => { st.agent = e.target.value; } }, optsOf(members, st.agent)),
+          h("textarea", { rows: 2, "aria-label": "prompt", oninput: (e) => { st.prompt = e.target.value; } }, st.prompt || ""));
+      return h("div", { class: "card tpledflow" },
+        h("div", { class: "row" }, h("input", { "aria-label": "flow 이름", value: fn, size: 20, onchange: (e) => {
+            const nv = e.target.value.trim();
+            if (nv === fn) return;
+            if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(nv) || nv in o.flows) { bad(nv in o.flows ? "이미 있는 flow 이름입니다: " + nv : "flow 이름: 영문/숫자로 시작, 영문/숫자/_- 64자 이하"); e.target.value = fn; redraw(); return; }
+            o.flows = renameKey(o.flows, fn, nv); o.err = ""; redraw(); } }),
+          h("span", { class: "grow" }), h("button", { class: "danger", onclick: () => { if (confirm("flow '" + fn + "'을 지울까요?")) { delete o.flows[fn]; redraw(); } } }, "flow 삭제")),
+        f.steps.map((st, i) => h("div", { class: "row", style: "flex-wrap:nowrap;align-items:flex-start" }, stepRow(st, i),
+          h("span", { class: "row", style: "gap:2px;flex-wrap:nowrap" },
+            h("button", { "aria-label": "위로", disabled: i === 0, onclick: () => move(i, -1) }, "↑"),
+            h("button", { "aria-label": "아래로", disabled: i === f.steps.length - 1, onclick: () => move(i, 1) }, "↓"),
+            h("button", { class: "danger", "aria-label": "단계 삭제", onclick: () => { f.steps.splice(i, 1); redraw(); } }, "×")))),
+        h("p", { class: "row small", style: "margin-bottom:0" },
+          h("button", { disabled: !members.length, onclick: () => { f.steps.push({ agent: members[0], prompt: "" }); redraw(); } }, "+ agent 단계"),
+          h("button", { disabled: !shells.length, title: shells.length ? "" : "쉘 멤버가 없습니다", onclick: () => { f.steps.push({ shell: shells[0], run: "" }); redraw(); } }, "+ shell 단계 ⚠")));
+    };
+    body = [...Object.entries(o.flows).map(([fn, f]) => flowBox(fn, f)),
+      h("p", { class: "row small" }, h("button", { onclick: () => {
+        let n = "flow", k = 1; while (n in o.flows) n = "flow" + (++k);
+        o.flows[n] = { tab: "@tab", steps: [] }; redraw(); } }, "+ flow 추가"))];
+  }
+  const nameErr = !TPL_RE.test(o.name);
+  box.replaceChildren(h("div", {}, head, bar, body,
+    o.err ? h("p", { class: "small", style: "color:var(--err)" }, o.err) : null,
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, close,
+      h("button", { class: "primary", disabled: nameErr, onclick: () => { const e = editTplCheck(o); if (e) { o.err = e; redraw(); return; } o.err = ""; o.step = "confirm"; redraw(); } }, "저장 (변화 확인)"))));
+  box.scrollTop = top;
+}
+function editTplCheck(o) {  // what the page can see is wrong before asking the server
+  const names = editTplMembers(o);
+  for (const [fn, f] of Object.entries(o.flows)) for (const [i, st] of (f.steps || []).entries()) {
+    const who = st.shell !== undefined ? st.shell : st.agent;
+    if (st.shell !== undefined ? !(st.shell in o.tab.shells) : !(who in o.tab.agents || String(who).endsWith("-orch")))  // a tab-saved template names its orchestrator "<tab>-orch"
+      return "flow '" + fn + "' " + (i + 1) + "단계가 없는 멤버를 가리킵니다: " + who;
+  }
+  return names.length || hasOrch(o.tab) ? "" : "멤버가 하나도 없습니다";
+}
+function editTplDoc(o) { return { tab: o.tab, flows: o.flows, roles: o.roles, description: o.description }; }
+function editTplConfirm(o, head) {
+  const back = h("button", { onclick: () => { o.step = "edit"; editTplBody(o); } }, "뒤로");
+  const old = o.old, diff = tplDiff({ tab: old.tab, flows: old.flows, roles: old.roles, description: old.description }, editTplDoc(o));
+  const groups = [...new Set(diff.map((d) => d.group))];
+  const list = groups.map((g) => h("div", {}, g ? h("p", { class: "muted small", style: "margin:6px 0 2px" }, g) : null,
+    h("ul", { class: "small tplmem" }, diff.filter((d) => d.group === g).map((d) => h("li", { class: d.warn ? "shellstep" : "" }, d.sym + " " + d.text)))));
+  const renamed = o.name !== o.orig;
+  $("tplEditBody").replaceChildren(h("div", {}, head,
+    h("p", { class: "small", style: "margin:0 0 4px" }, h("b", {}, TPL_SCOPE_LABEL[o.scope] + " · " + (renamed ? o.orig + " → " + o.name : o.name)), " 을(를) 저장합니다."),
+    renamed ? h("p", { class: "small" }, "이름을 바꾸면 새 이름으로 저장하고 옛 이름 파일을 지웁니다. 새 이름이 이미 있으면 저장하지 않습니다.") : null,
+    list, o.scope === "project" ? h("div", { class: "warnbox small" }, "⚠ 프로젝트 템플릿입니다. git 변경으로 남고, 커밋하면 팀원에게도 바뀝니다.") : null,
+    o.err ? h("p", { class: "small", style: "color:var(--err)" }, o.err) : null,
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, back,
+      h("button", { class: "primary", onclick: () => saveEditTpl(o) }, "저장"))));
+}
+async function saveEditTpl(o) {
+  try {
+    const r = await api("POST", "/api/templates/" + encodeURIComponent(o.orig) + "/update",
+      { ...editTplDoc(o), project: S.project, scope: o.scope, new_name: o.name !== o.orig ? o.name : undefined });
+    tplSaved(r, o.name); $("tplEditDialog").close();
+    toast("템플릿 '" + o.name + "'을 저장했습니다." + (o.scope === "project" ? " 팀과 공유하려면 커밋하세요." : ""));
+    render();
+  } catch (e) { o.err = e.status === 409 ? "'" + o.name + "'이 이 범위에 이미 있습니다. 다른 이름을 쓰세요." : e.message; o.step = "edit"; editTplBody(o); }
+}
+// [편집]: own/project templates open the editor; a built-in is copied first (the copy is edited)
+function editTplStart(t) {
+  if (t.scope !== "builtin") { openEditTpl(t); return; }
+  const pick = (to) => { $("tplDialog").close(); tplCopy(t, to, undefined, false, (r) => editTplAfterCopy(r)); };
+  $("tplBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, "기본 템플릿 '" + t.name + "'은 고칠 수 없습니다"),
+    h("p", {}, "어디로 복사해서 편집할까요?"),
+    h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, h("button", { onclick: () => $("tplDialog").close() }, "취소"),
+      h("button", { onclick: () => pick("user") }, "내 템플릿"),
+      S.project ? h("button", { onclick: () => pick("project") }, "프로젝트 템플릿") : null)));
+  $("tplDialog").showModal();
+}
+async function editTplAfterCopy(r) {
+  try {
+    const x = (r.templates || []).find((y) => y.name === r.name && y.scope === r.scope) || { name: r.name, scope: r.scope };
+    openEditTpl(await api("GET", "/api/templates/" + encodeURIComponent(x.name) + tplScopeQuery(x)));
+  } catch (e) { toast(e.message); }
+}
 // template view (nav "4 템플릿"): list (project, mine, built-in) + the picked one's details
 S.tplCache = {}; S.tplQuery = ""; S.tplFilter = "all"; S.tplPick = null;
 function tplGroupOpen(key, dflt) {
@@ -1310,10 +1501,6 @@ function renderTplDetail() {
       h("pre", {}, flowSteps(f)));
   });
   const q = S.project ? { project: S.project } : {};
-  const rename = () => {
-    const n = prompt("새 템플릿 이름", t.name);
-    if (n && n.trim() !== t.name) tplAct(() => api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/rename", { name: n.trim(), scope: t.scope, ...q }), t.scope + ":" + n.trim());
-  };
   const del = () => {
     const msg = t.scope === "project" ? "프로젝트 템플릿 '" + t.name + "'을 삭제할까요? (파일이 지워지고 git 변경으로 남습니다. 이미 만든 탭은 그대로입니다)"
       : t.overrides_builtin ? "내 템플릿 '" + t.name + "'을 지우고 기본 템플릿으로 되돌릴까요?" : "템플릿 '" + t.name + "'을 삭제할까요? (이미 만든 탭은 그대로입니다)";
@@ -1339,23 +1526,24 @@ function renderTplDetail() {
     t.scope === "builtin" ? h("p", { class: "muted small", style: "margin-bottom:0" }, "기본 템플릿은 고칠 수 없습니다. 추가한 뒤 고치고 [＋ 템플릿 만들기]로 저장하면 내 템플릿이 됩니다.") : null,
     h("p", { class: "row small tplactions", style: "margin-bottom:0" },
       h("button", { onclick: () => exportTpl(t) }, "⇪ 내보내기"), copyBtns, h("span", { class: "grow" }),
-      t.scope === "builtin" ? null : [h("button", { onclick: rename }, "이름 바꾸기"),
-        h("button", { class: "danger", onclick: del }, t.scope === "user" && t.overrides_builtin ? "기본값으로 되돌리기" : "삭제")]));
+      h("button", { title: t.scope === "builtin" ? "복사한 사본을 편집합니다" : "멤버·역할 상세·flow·이름을 고칩니다", onclick: () => editTplStart(t) }, "편집"),
+      t.scope === "builtin" ? null : [h("button", { class: "danger", onclick: del }, t.scope === "user" && t.overrides_builtin ? "기본값으로 되돌리기" : "삭제")]));
 }
 async function tplAct(fn, pick) {
   try { S.templates = (await fn()).templates; S.tplCache = {}; S.tplPick = pick; render(); }
   catch (e) { toast(e.message); }
 }
-async function tplCopy(t, to, name, overwrite) {
+async function tplCopy(t, to, name, overwrite, then) {
   try {
     const r = await api("POST", "/api/templates/" + encodeURIComponent(t.name) + "/copy", { from: t.scope, to, name: name || undefined, overwrite: !!overwrite, project: S.project });
     tplSaved(r, name || t.name);
     toast("'" + (name || t.name) + "'을 " + TPL_SCOPE_LABEL[to] + "으로 복사했습니다." + (to === "project" ? " 팀과 공유하려면 커밋하세요." : ""));
     render();
+    if (then) then(r);
   } catch (e) {
     if (e.status === 409) {  // the name is taken in the target scope: ask for another one
       const n = prompt("'" + (name || t.name) + "'이 " + TPL_SCOPE_LABEL[to] + "에 이미 있습니다. 새 이름 (비우면 취소)", (name || t.name) + "-copy");
-      if (n && n.trim() && TPL_RE.test(n.trim())) tplCopy(t, to, n.trim());
+      if (n && n.trim() && TPL_RE.test(n.trim())) tplCopy(t, to, n.trim(), false, then);
       else if (n && n.trim()) toast("템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하");
     } else toast(e.message);
   }

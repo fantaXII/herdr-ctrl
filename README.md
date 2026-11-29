@@ -263,10 +263,12 @@ hctrl --list     # 등록된 프로젝트와 세션 상태
 | `dev-team` | orchestrator(opus), coder(sonnet), tester(haiku), 쉘 build | 설계·분배 → 구현 → 테스트·git. flow `dev`: 구현 → 테스트 작성·실행 → 실패 수정 |
 | `design-review-team` | orchestrator(opus), designer(opus), reviewer(sonnet), critic(opus) | 요구 → 설계 문서 → 일반 리뷰 + **적대적 리뷰** 반복(최대 3회, 사용자 확인) → 코드를 포함한 구현 spec. flow `design-draft`, `design-review`, `design-spec` |
 | `debug-team` | orchestrator(opus), investigator(opus), fixer(sonnet), verifier(haiku), 쉘 test | 증상 → root cause 확인 → 실패하는 재현 테스트 → 최소 수정 → 재현 테스트 + 기존 전체 테스트 통과. flow `debug` |
+| `review-team` | orchestrator(opus), reviewer(sonnet), critic(opus), fixer(sonnet) | 리뷰 대상 정리 → 일반 리뷰 + **반례·보안 리뷰** → orchestrator가 지적을 판정(수용/기각) → 수용된 지적만 수정 → 테스트 확인. flow `review` |
+| `docs-team` | orchestrator(sonnet), writer(sonnet), checker(haiku) | 문서 작성 → 명령·옵션·경로·코드 예시를 실제로 실행하거나 코드와 대조해 검증 → 수정. flow `docs` |
 
-- 작업 내용은 orchestrator 창에 말로 주면 됩니다. orchestrator가 `.herdr-flow/work/<탭 ID>/` 아래 작업 파일(task.md / brief.md / issue.md)에 정리한 뒤 flow를 돌리고, 반복(리뷰 재실행, 수정 후 재검증)과 판정을 맡습니다. 같은 템플릿을 두 번 추가하면(기능별 팀) 두 번째 팀의 멤버·flow 이름과 작업 폴더가 바뀌고, 역할 상세와 flow prompt 속 이름도 함께 바뀝니다.
+- 작업 내용은 orchestrator 창에 말로 주면 됩니다. orchestrator가 `.herdr-flow/work/<탭 ID>/` 아래 작업 파일(task.md / brief.md / issue.md / target.md)에 정리한 뒤 flow를 돌리고, 반복(리뷰 재실행, 수정 후 재검증)과 판정을 맡습니다. 같은 템플릿을 두 번 추가하면(기능별 팀) 두 번째 팀의 멤버·flow 이름과 작업 폴더가 바뀌고, 역할 상세와 flow prompt 속 이름도 함께 바뀝니다.
 - 기본 템플릿은 hctrl에 들어 있어 고칠 수 없습니다. 탭으로 추가해 고친 뒤 **[＋ 템플릿 만들기]**(템플릿 화면 위쪽)하면 내 템플릿이 됩니다. 같은 이름으로 저장하면 기본 템플릿을 덮어쓰고, 그 내 템플릿을 지우면(**[기본값으로 되돌리기]**) 기본 템플릿이 돌아옵니다.
-- 내 템플릿은 프로젝트 밖(`~/.config/herdr_ctl/templates/`)에 저장됩니다. 담기는 것은 탭 구성(모델·역할·권한·limits 등), 그 탭의 flow, 멤버별 역할 상세(prompt) 전문이고, 작업 폴더(`cwd`)·`worktree`·표시 이름은 빠집니다. 저장된 설정으로 만들어지므로 먼저 [저장]하세요. 이름 바꾸기·삭제는 템플릿 화면에서 합니다.
+- 내 템플릿은 프로젝트 밖(`~/.config/herdr_ctl/templates/`)에 저장됩니다. 담기는 것은 탭 구성(모델·역할·권한·limits 등), 그 탭의 flow, 멤버별 역할 상세(prompt) 전문이고, 작업 폴더(`cwd`)·`worktree`·표시 이름은 빠집니다. 저장된 설정으로 만들어지므로 먼저 [저장]하세요. 템플릿 화면의 **[편집]**(멤버·역할 상세·flow·이름 바꾸기)과 삭제로 고칩니다. 기본 템플릿은 [편집]을 누르면 내 템플릿이나 프로젝트 템플릿으로 복사한 사본을 편집합니다.
 - 내 템플릿이 생기면 목록에서 내 템플릿이 위에 펼쳐지고 기본 템플릿은 접힙니다(펼침 상태는 브라우저가 기억합니다).
 - 추가할 때 멤버 이름은 겹치지 않으면 그대로, 겹치면 탭 이름이 붙습니다. 추가 창의 **멤버 이름** 칸에서 직접 바꿀 수도 있고, 바꾼 이름은 flow 단계·flow prompt·역할 상세에 함께 반영됩니다. 추가한 뒤에는 프로젝트의 파일이라 템플릿을 고쳐도 바뀌지 않습니다.
 - 새 프로젝트(config.yaml이 없을 때)에서 추가하면 **기본 탭(work1) 대신 사용**이 켜져 있어 템플릿으로 시작합니다. 명령으로는 `hctrl init --template <이름>`(예: `hctrl init --template debug-team`, 탭 ID = 템플릿 이름).
@@ -334,7 +336,7 @@ orchestrator? [claude/opus] / none
 검사 중... ✔ 오류 0, 경고 0
 ```
 
-[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
+[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team`, `review-team`, `docs-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
 
 ### 검사: `hctrl check` (자동)
 

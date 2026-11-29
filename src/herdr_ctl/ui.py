@@ -428,6 +428,16 @@ class UIServer:
             if len(rest) == 2 and rest[1] == "delete" and method == "POST":
                 T.delete(rest[0], body.get("scope") or None, project)
                 return {"templates": listing()}
+            if len(rest) == 2 and rest[1] == "update" and method == "POST":
+                sc = scope or ""
+                need_project(sc)
+                new = body.get("new_name") or None
+                try:
+                    path = T.update(rest[0], sc, body, new, project)
+                except FileExistsError:
+                    raise ApiError(409, f"템플릿 '{new}'이 {sc} 범위에 이미 있습니다") from None
+                share = T.share_status(project, path) if sc == "project" else {}
+                return {"name": path.stem, "scope": sc, "path": str(path), **share, "templates": listing()}
             if len(rest) == 2 and rest[1] == "rename" and method == "POST":
                 T.rename(rest[0], body.get("name"), body.get("scope") or None, project)
                 return {"templates": listing()}

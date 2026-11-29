@@ -518,6 +518,29 @@ def commit_import(text: str, name: str | None = None, scope: str = "user", overw
                 scope=scope, project=project)
 
 
+def update(name: str, scope: str, doc: dict, new_name: str | None = None,
+           project: Project | None = None) -> Path:
+    """Edit a user/project template in place: `doc` is the edited {tab, flows, roles, description}, checked
+    with parse_import like a shared file. A new name saves under it, then removes the old file; FileExistsError
+    when that name is taken in the scope (or is a built-in), nothing is overwritten. Keeps `source`."""
+    _check_name(name)
+    if scope == "builtin":
+        raise TemplateError(BUILTIN_RO)
+    _check_scope(scope, writable=True)
+    old = load(name, scope=scope, project=project)
+    new_name = new_name or name
+    _check_name(new_name)
+    text = yaml.safe_dump({k: doc.get(k) for k in ("description", "tab", "flows", "roles")}, allow_unicode=True,
+                          sort_keys=False, width=120)
+    checked = parse_import(text)
+    path = save(new_name, {"tab": checked["tab"], "flows": checked["flows"], "roles": checked["roles"]},
+                source=old["source"], overwrite=new_name == name, description=checked["description"],
+                scope=scope, project=project)
+    if new_name != name:
+        path_for(name, scope, project).unlink()
+    return path
+
+
 def instantiate(t: dict, tab_id: str) -> tuple[dict, dict, dict[str, str]]:
     """(tab, flows, role texts by member) for a NEW project: member names stay as saved
     (nothing to collide with); the orchestrator follows the tab id."""

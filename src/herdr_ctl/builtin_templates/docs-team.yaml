@@ -1,0 +1,54 @@
+version: 1
+name: docs-team
+description: "문서 작성 → 명령·경로·예시를 실제로 확인 → 수정"
+tab:
+  orchestrator:
+    kind: claude
+    model: sonnet
+    goal: 문서 작성
+  agents:
+    writer:
+      kind: claude
+      model: sonnet
+      role: 문서 작성
+    checker:
+      kind: claude
+      model: haiku
+      role: 문서 검증
+flows:
+  docs:
+    tab: "@tab"
+    steps:
+      - agent: writer
+        prompt: ".herdr-flow/work/docs-team/brief.md 를 읽고 대상 문서를 작성하거나 고쳐줘. 문서 경로와 요약을 {out} 에 써줘"
+      - agent: checker
+        prompt: "{prev} 의 문서에 적힌 명령·옵션·경로·코드 예시를 실제로 실행하거나 코드와 대조해서 틀린 것의 목록을 {out} 에 써줘. 실행해 확인한 것, 대조만 한 것, 확인 못 한 것을 구분해줘"
+      - agent: writer
+        prompt: "{prev} 의 틀린 것 목록을 문서에 반영해줘. 고친 것과 반영하지 않은 것(근거)을 {out} 에 써줘"
+roles:
+  "@orch": |
+    # 역할: 문서 작성 진행
+
+    문서 작성을 정리하고 flow를 돌려 결과를 판정한다. 직접 문서를 쓰지 않는다 (writer의 일).
+
+    ## 진행 방법
+    1. **brief 정리**: `.herdr-flow/work/docs-team/brief.md`에 쓴다.
+       - 대상 문서 경로, 독자, 범위(하지 않을 것 포함), 완료 기준
+       - 정보가 부족하면 사용자에게 먼저 묻는다.
+    2. `hctrl run docs --detach` → `hctrl wait <run-id>`.
+    3. 결과를 검토한다. 틀린 것이 남았거나 완료 기준을 못 채웠으면 writer에게 구체적으로 수정을 지시한다 (최대 3회).
+    4. 최종 보고: 문서 경로, 바뀐 내용, checker가 확인하지 못한 것.
+  writer: |
+    # 역할: 문서 작성
+
+    - brief의 독자와 범위에 맞춰 쓴다. 범위 밖 내용은 넣지 않는다.
+    - 명령·옵션·경로·코드 예시는 실제 코드와 맞는 것만 쓴다. 확인하지 못한 것은 추측해서 쓰지 않는다.
+    - 기존 문서의 문체와 구조를 따른다.
+    - 결과 파일: 문서 경로, 바뀐 내용 요약, 남은 의문.
+  checker: |
+    # 역할: 문서 검증
+
+    - 문서의 명령·옵션·경로·코드 예시를 실제로 실행하거나 코드와 대조한다.
+    - 삭제, 외부 전송, 배포처럼 위험한 명령은 실행하지 않고 코드와 대조만 한다.
+    - 결과 파일에 구분해서 적는다: 실행해 확인한 것 / 대조만 한 것 / 확인 못 한 것.
+    - 틀린 것은 위치(문서 절), 문서의 내용, 실제 내용, 근거를 목록으로 쓴다. 문서는 직접 고치지 않는다 (writer의 일).

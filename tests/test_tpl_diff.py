@@ -105,3 +105,20 @@ def test_old_template_without_roles_flows_description():
     assert "~ ● coder: 변경됨 (0줄 → 3줄)" in t
     assert "+ ◆ orchestrator · claude" in t
     assert not any("설명" in i["group"] for i in diff(old, new))
+
+
+def test_role_text_is_compared_by_content():
+    a = tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": "# 역할: r\n\n하나\n둘\n"})
+    same = tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": "# 역할: r\n\n하나\n둘\n\n"})
+    assert diff(a, same)[0]["sym"] == "="  # trailing blank lines do not count
+    other = tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": "# 역할: r\n\n하나\n셋\n"})
+    assert texts(diff(a, other)) == ["~ ● coder: 변경됨 (2줄 → 2줄, 내용만 다름)"]
+    longer = tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": "# 역할: r\n\n하나\n둘\n셋\n"})
+    assert texts(diff(a, longer)) == ["~ ● coder: 변경됨 (2줄 → 3줄)"]
+    assert texts(diff(tpl({"coder": {"kind": "claude", "role": "r"}}), a)) == ["~ ● coder: 변경됨 (0줄 → 2줄)"]  # none → text
+
+
+def test_role_numbers_still_compare_as_line_counts():
+    a = tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": 2})
+    assert diff(a, a)[0]["sym"] == "="
+    assert texts(diff(a, tpl({"coder": {"kind": "claude", "role": "r"}}, roles={"coder": "# 역할: r\n\n하나\n둘\n"}))) == ["= 구성 변화 없음"]  # 2 lines each
