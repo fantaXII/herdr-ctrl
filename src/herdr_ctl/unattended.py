@@ -322,10 +322,46 @@ def end_interval(ctx, tab, reason: str, by: str = "system", include_answered: bo
           interval_since=st.get("since"))
     n = expire_tab_questions(ctx.project, tab.name, f"무인 모드 off ({reason})", include_answered)
     try:
-        ctx.h.notify(f"hctrl: 탭 {tab.name} 무인 모드 off", f"{reason}. 대기 질문 {n}개는 사용자가 처리하세요")
+        ctx.h.notify(f"hctrl: {tab.name} 무인 모드 꺼짐 ({reason})",
+                     f"요약: hctrl auto off · 대기 질문 {n}개는 사용자가 처리하세요")
     except Exception:  # noqa: BLE001 - the UI server may have no live session to notify through
         pass
+    refresh_title(ctx)
     return True
+
+
+def refresh_title(ctx) -> None:
+    """Put/remove the "[무인 …]" tag on the orchestrator tab right after a switch. Silent without herdr or a live tab."""
+    try:
+        from .up import sync_mode_titles
+        sync_mode_titles(ctx)
+    except Exception:  # noqa: BLE001 - a display detail
+        pass
+
+
+def human_span(sec: float) -> str:
+    sec = int(round(sec))
+    if sec >= 3600 and sec % 3600 == 0:
+        return f"{sec // 3600}시간"
+    if sec >= 3600:
+        return f"{sec // 3600}시간 {sec % 3600 // 60}분"
+    return f"{max(1, sec // 60)}분" if sec >= 60 else f"{sec}초"
+
+
+def mode_summary(ctx, tab) -> str:
+    """'무인 approve · 남은 42분' / '무인 answer · 남은 답변 12 · 지시 8' for `hctrl status`; '' when off."""
+    mode = effective_mode(ctx, tab)
+    if mode == "off":
+        return ""
+    st = read_mode(ctx.project, tab.name) or {}
+    label = "approve" if mode == "approve" else "answer"
+    if not st.get("interval"):
+        return f"무인 {label} (시작 기본 모드)"
+    if st.get("kind") == "time":
+        return f"무인 {label} · 남은 {human_span(max(0.0, st['until'] - time.time()))}"
+    b, u = st.get("budget") or {}, st.get("used") or {}
+    left = [f"{nm} {max(0, b[k] - u.get(k, 0))}" for k, nm in (("answers", "답변"), ("steps", "지시")) if b.get(k) is not None]
+    return f"무인 {label} · 남은 " + " · ".join(left)
 
 
 def start_interval(ctx, tab, by: str, mode: str, for_s: float | None = None, answers: int | None = None,
@@ -385,6 +421,9 @@ def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
     agent-editable, so the running process's own arguments count as well."""
     from .config import DANGEROUS_ARGS
     o = tab.orchestrator
+    if actor_kind == "orch" and (o.kind or "claude") != "claude":
+        # only claude gets the `permissions.ask` rule that puts a confirmation dialog in front of `hctrl auto on`
+        return f"{o.kind} orchestrator는 확인창을 띄울 수 없습니다"
     bad = ("bypass", "auto") if actor_kind == "orch" else ("bypass",)
     if o.permission in bad:
         return f"설정(permission: {o.permission})"
@@ -419,6 +458,9 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
     if why:
         if "bypass" in why or "permission: bypass" in why:
             raise ScopeError(f"orchestrator 권한이 bypass라 무인 모드를 켤 수 없습니다 ({why}). bypass는 확인창과 안전장치를 모두 건너뜁니다")
+        if "확인창을 띄울 수 없습니다" in why:
+            raise ScopeError(f"{tab.orchestrator.kind} orchestrator는 확인창을 띄울 수 없어 무인 모드를 직접 켤 수 없습니다. "
+                             "UI의 탭 화면이나 터미널의 hctrl auto on으로 켜세요")
         raise ScopeError(f"orchestrator 권한이 auto라 orchestrator 창에서는 무인 모드를 켤 수 없습니다 ({why}). "
                          "auto 모드는 확인창 없이 실행되는 우회 형태를 허용할 수 있습니다. UI의 탭 화면이나 터미널의 `hctrl auto on`으로 켜세요")
     for v, nm in ((answers, "--answers"), (steps, "--steps")):
@@ -429,8 +471,17 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
         for_s = parse_duration(for_text) if for_text is not None else float(DEFAULT_INTERVAL_S)
         if for_s is None or not 60 <= for_s <= MAX_INTERVAL_S:
             raise ValueError("--for는 1분 이상 24시간 이하여야 합니다 (예: 90m, 6h)")
-    return start_interval(ctx, tab, by, CLI_MODES[mode_word], for_s=for_s, answers=answers, steps=steps,
-                          flood_guard=flood_guard)
+    st = start_interval(ctx, tab, by, CLI_MODES[mode_word], for_s=for_s, answers=answers, steps=steps,
+                        flood_guard=flood_guard)
+    span = human_span(for_s) if for_s is not None else " · ".join(
+        f"{nm} {v}회" for v, nm in ((answers, "답변"), (steps, "지시")) if v is not None)
+    try:
+        ctx.h.notify(f"hctrl: {tab.name} 무인 모드 켜짐 ({'approve' if CLI_MODES[mode_word] == 'approve' else 'answer'}, {span})",
+                     "끄기: hctrl auto off (UI의 탭 화면 [끄기])")
+    except Exception:  # noqa: BLE001
+        pass
+    refresh_title(ctx)
+    return st
 
 
 def read_audit(project: Project) -> list[dict]:

@@ -663,12 +663,14 @@ pending ──(hctrl answer)──▶ answered ──(훅 또는 runner가 전�
 **`hctrl auto`.** `auto | auto on <answer|approve> (--for 6h | --answers N --steps N) [--tab T] [--no-flood-guard] | auto off`. CLI의 `answer`는 저장 어휘 `questions`의 별칭이다.
 - 끝나는 기준은 시간(`--for`, 기본 1시간, 1분~24시간) 또는 횟수(답변·지시, 안전 상한 24시간) 중 하나다. 구간은 `max_answers_per_ask`, 지시 횟수, 120분 상한을 대신하고, 같은 지시 반복 상한(`max_retries_per_agent`)은 유지한다.
 - 폭주 감지: 구간 안에서 `window` 동안 답변 또는 지시가 `max`를 넘으면 구간을 **종료**(off, 사유 폭주 감지)하고 그 동작을 거부한다. 일시정지/재개는 만들지 않았다.
-- 실행자: 사용자는 모든 탭, orchestrator는 자기 탭, 작업 agent와 다른 프로젝트는 거부. orchestrator 권한이 bypass이면 누구에게도 거부(설정과 실행 중 프로세스 인자 모두 확인), auto이면 orchestrator 실행자만 거부(auto 모드 분류기가 `/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 같은 우회 형태를 확인 없이 허용할 수 있음).
+- 실행자: 사용자는 모든 탭, orchestrator는 자기 탭, 작업 agent와 다른 프로젝트는 거부. orchestrator 권한이 bypass이면 누구에게도 거부(설정과 실행 중 프로세스 인자 모두 확인), auto이면 orchestrator 실행자만 거부, orchestrator가 claude가 아니면(확인창용 ask 규칙이 없음) orchestrator 실행자만 거부(`off`와 상태 보기는 허용)(auto 모드 분류기가 `/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 같은 우회 형태를 확인 없이 허용할 수 있음).
 - UI 서버는 실행자가 사용자인 경로로 같은 함수(`auto_on/auto_off/status_data`)를 호출한다(`POST /api/project/<p>/tab/<탭>/auto-on|auto-off`).
 
 **orchestrator 쪽.** claude orchestrator는 `--settings`로 `permissions.ask: [Bash(hctrl auto on:*), Bash(hctrl * auto on*), herdr_ctl 두 형태]`를 받는다(실측: `ask`는 `--allowedTools Bash(hctrl:*)`보다 우선하고 모든 권한 모드에서 확인창을 띄운다. `:*`는 리터럴 접두사라 `hctrl --project X auto on`은 `*` 형태로 따로 걸어야 한다). `--plugin-dir <secure_dir>/plugin`으로 플러그인 `hctrl`(`.claude-plugin/plugin.json`, `commands/auto.md`, `disable-model-invocation: true`)을 주입해 `/hctrl:auto`를 제공한다(플러그인 명령에는 네임스페이스가 붙는다). 명령 본문의 `!` 사전 실행은 deny 아래에서 막혀 쓰지 않는다. orchestrator 규칙에는 무인 모드 절이 항상 들어가고 "켜져 있을 때"로 적용된다.
 
 **두 구간 대기.** 질문에 `seen_at`을 둔다(orchestrator가 `hctrl pending`으로 조회하거나 `hctrl wait`가 exit 3으로 qid를 돌려준 때, orchestrator 실행자일 때만). 확인 대기는 `created → seen_at`에 `answer_timeout`(기본 10분), 답변 작성은 `seen_at →` 답에 `answer_work_timeout`(기본 30분)이며, orchestrator가 idle/done인데 답이 없으면 1분(`HC_ORCH_IDLE_S`) 뒤 사용자에게 넘긴다. 질문을 기다리는 시간 동안은 단계 deadline이 멈춘다. 늦은 답은 전달하지 않는다(실측: 훅 종료 후에도 확인창은 남지만 외부 전달 수단은 화면 키뿐이고, 영구 허용 선택지가 있는 화면에 키를 보내는 위험이 되살아난다).
+
+**표시 (2026-11-29).** 모드가 켜져 있으면 orchestrator가 든 herdr 탭의 제목 뒤에 ` [무인 approve|answer]`를 붙이고(`up.sync_mode_titles`; 남은 시간은 넣지 않음), `hctrl status` 탭 줄에 `무인 approve · 남은 42분`(횟수 기준은 남은 답변·지시), 켤 때와 꺼질 때 herdr 알림을 보낸다. 꼬리표는 `strip_tag`로 떼고 비교하므로 설정 title·`tab_titles.json`에 들어가지 않고, 사용자가 herdr에서 제목을 바꿔도 중복되지 않는다. 자동 종료는 `effective_mode`가 감지하며 watch 루프(30초)가 실제 제목과 기대 제목을 맞춘다.
 
 ### 10.8 진행 신호 (`progress.py`)
 

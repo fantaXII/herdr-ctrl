@@ -182,7 +182,7 @@ def ensure_tab_workspace(ctx: Ctx, tab: TabCfg, main_wid: str, report: UpReport)
         rec["base"] = base  # what "merged?" is checked against when the tab is cleaned up
     st["worktrees"][tab.name] = rec
     if res.get("tab"):
-        h.tab_rename(res["tab"]["tab_id"], tab.display)
+        h.tab_rename(res["tab"]["tab_id"], tab.display + mode_tag(ctx, tab))
         st["tabs"][tab.name] = {"tab_id": res["tab"]["tab_id"], "workspace_id": wid}
     report.created_tabs.append(f"{tab.name} (worktree {tab.worktree['branch']} {how})")
     if how == "생성" and cwd:
@@ -222,9 +222,9 @@ def ensure_group(ctx: Ctx, group: TabGroup, wid: str, report: UpReport) -> None:
     if tab_id not in live_tabs:
         claimed = {r.get("tab_id") for r in st["tabs"].values()} | {(st.get("control") or {}).get("tab_id")}
         tab_id = next((t["tab_id"] for t in live_tabs.values()
-                       if t["tab_id"] not in claimed and t.get("label") in (group.title, group.label)), None)
-    if tab_id in live_tabs and live_tabs[tab_id].get("label") != group.title:
-        h.tab_rename(tab_id, group.title)  # title edited: rename in place, panes and agents untouched
+                       if t["tab_id"] not in claimed and strip_tag(t.get("label") or "") in (group.title, group.label)), None)
+    if tab_id in live_tabs and live_tabs[tab_id].get("label") != group_label(ctx, group):
+        h.tab_rename(tab_id, group_label(ctx, group))  # title edited: rename in place, panes and agents untouched
     if group.label == group.cfg.name:
         record_titles(ctx.project, {group.cfg.name: group.title})
     panes = {p["pane_id"]: p for p in h.pane_list(wid)}
@@ -240,7 +240,7 @@ def ensure_group(ctx: Ctx, group: TabGroup, wid: str, report: UpReport) -> None:
         slots.append(pid if pid in panes and panes[pid].get("tab_id") == tab_id else None)
     if tab_id is None:
         first = group.members[0]
-        res = h.tab_create(wid, group.title, member_cwd(ctx, group.cfg, first))
+        res = h.tab_create(wid, group_label(ctx, group), member_cwd(ctx, group.cfg, first))
         tab_id = res["tab"]["tab_id"]
         report.created_tabs.append(group.label)
         slots[0] = res["root_pane"]["pane_id"]
@@ -586,6 +586,7 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
     ctx.state["applied_flows"] = flows_fingerprint(ctx.cfg)
     ctx.state["session"] = ctx.cfg.session
     ctx.state.save()
+    sync_mode_titles(ctx)  # "[무인 …]" on the orchestrator tab when the mode is on
     from .orchestrator import register_panes
     register_panes(ctx)  # pane → member identity lives outside the project
     reapply_launch_args(ctx, list(report.skipped), report)
@@ -730,9 +731,9 @@ def sync_titles(ctx: Ctx) -> list[str]:
     for t in ctx.cfg.open_tabs:
         for group in group_tab(t):
             tab_id = (ctx.state["tabs"].get(group.label) or {}).get("tab_id")
-            if tab_id in live and live[tab_id].get("label") != group.title:
-                ctx.h.tab_rename(tab_id, group.title)
-                done.append(f"{live[tab_id].get('label')} → {group.title}")
+            if tab_id in live and live[tab_id].get("label") != group_label(ctx, group):
+                ctx.h.tab_rename(tab_id, group_label(ctx, group))
+                done.append(f"{live[tab_id].get('label')} → {group_label(ctx, group)}")
             if tab_id in live and group.label == t.name:
                 record_titles(ctx.project, {t.name: group.title})
     return done
@@ -768,6 +769,58 @@ def record_titles(project: Project, titles: dict[str, str]) -> None:
         pass
 
 
+# ---- unattended-mode tag on the orchestrator tab's title: "dev-team3 [무인 approve]" / "[무인 answer]".
+# The tag is display only: the config title and tab_titles.json never contain it (strip_tag before every
+# comparison/pull), and it sits on the ONE herdr tab that holds the orchestrator (not on `-build`, `-2` ...).
+MODE_TAGS = {"approve": " [무인 approve]", "questions": " [무인 answer]"}
+TAG_RE = re.compile(r"(?:\s*\[무인 (?:approve|answer)\])+\s*$")  # also several stacked ones
+
+
+def strip_tag(label: str) -> str:
+    return TAG_RE.sub("", label).strip()
+
+
+def mode_tag(ctx: Ctx, tab: TabCfg) -> str:
+    from .unattended import effective_mode  # reads the runtime mode file; may close a finished interval
+    try:
+        return MODE_TAGS.get(effective_mode(ctx, tab), "")
+    except OSError:
+        return ""
+
+
+def group_label(ctx: Ctx, group: TabGroup) -> str:
+    """The herdr label a group should carry: its title, plus the unattended tag on the orchestrator's tab."""
+    t = group.cfg
+    if t.orchestrator is not None and group.label == t.name and t.orchestrator in group.members:
+        return group.title + mode_tag(ctx, t)
+    return group.title
+
+
+def sync_mode_titles(ctx: Ctx) -> list[str]:
+    """Make the orchestrator tabs' live labels carry the unattended tag iff the mode is on. Only the tag is touched:
+    a title the user typed in herdr stays (pull_titles takes it into the config separately). Quiet when herdr
+    is unusable or the tab is closed."""
+    done = []
+    try:
+        for t in ctx.cfg.open_tabs:
+            if t.orchestrator is None:
+                continue
+            rec = ctx.state["tabs"].get(t.name) or {}
+            tab_id, wid = rec.get("tab_id"), rec.get("workspace_id")
+            if not tab_id or not wid:
+                continue
+            label = next((x.get("label") for x in ctx.h.tab_list(wid) if x.get("tab_id") == tab_id), None)
+            if not isinstance(label, str) or not label.strip():
+                continue
+            want = strip_tag(label) + mode_tag(ctx, t)
+            if label.strip() != want:
+                ctx.h.tab_rename(tab_id, want)
+                done.append(f"{label} → {want}")
+    except (HerdrError, OSError, KeyError):
+        pass
+    return done
+
+
 def pull_titles(ctx: Ctx, rename_rest: bool = False) -> list[str]:
     """Tabs renamed in herdr: write the new label to config.yaml `title` (dropped when it is the tab
     id). rename_rest: also rename the tab's other herdr tabs (`<title>-build`, `-2`) to follow.
@@ -790,7 +843,7 @@ def pull_titles(ctx: Ctx, rename_rest: bool = False) -> list[str]:
         live = (lives[wid].get(tab_id) or {}).get("label")
         if not isinstance(live, str) or not live.strip():
             continue
-        live, title = live.strip(), t.display
+        live, title = strip_tag(live.strip()), t.display  # the unattended tag is not part of a title
         last = applied.get(t.name, title)
         if live == title:
             if last != title:
@@ -908,7 +961,9 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
             lines.append(f"[{t.name}] 종료됨 (다시 시작: hctrl tab reopen {t.name})")
             continue
         for group in group_tab(t):
-            lines.append(f"[{group.label}]")
+            from .unattended import mode_summary
+            mode_note = mode_summary(ctx, t) if group_label(ctx, group) != group.title else ""
+            lines.append(f"[{group.label}]" + (f" {mode_note}" if mode_note else ""))
             for m in group.members:
                 rec = st.member(m.name)
                 if m.type == "shell":

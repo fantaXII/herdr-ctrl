@@ -296,6 +296,6 @@ def test_rules_and_command_text_for_an_auto_orchestrator(tmp_path):
     set_orch_permission(ctx, "auto")
     c2 = make_ctx(ctx.project, ctx.h)
     text = render_orchestrator_rules(c2.project, c2.cfg, c2.cfg.tab("X")).read_text()
-    assert "권한은 auto라 `hctrl auto on`이 거부됩니다" in text and "UI의 탭 화면" in text and "`/hctrl:auto`를 안내하세요" not in text
+    assert "`hctrl auto on`이 거부됩니다 (권한이 auto라" in text and "UI의 탭 화면" in text and "`/hctrl:auto`를 안내하세요" not in text
     assert "wait`가 timeout이면 먼저 `hctrl status`를 보고 판단" in text and "재전송은 금지" in text
     assert "UI의 탭 화면 [무인 모드 켜기]나 터미널" in ua.AUTO_COMMAND

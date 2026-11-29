@@ -150,7 +150,7 @@ hctrl
 | ② 탭 구성 | 왼쪽 메뉴에서 탭을 고르거나 **[+ 탭 추가]**로 만듭니다(orchestrator + agent 2 + 쉘로 시작, `hctrl init`과 같은 기본값). 메뉴의 탭 이름 옆 색 점이 그 탭의 창 구성입니다. |
 | └ 빠른 구성 | 탭 화면 맨 위 띠에서 agent 수 **[1] [2] [3] [4]**, orchestrator, 쉘 창을 켜고 끕니다. 늘리면 coder → tester → reviewer → helper 순으로 추가되고, 줄이면 뒤에서부터 지웁니다(고친 내용이 있을 때만 확인). 한 화면은 orchestrator 포함 4칸입니다. |
 | └ 기본 정보 | 탭 ID(명령용, 기본 `work1`, `work2`…, 영문 또는 숫자로 시작하므로 `1`, `2`도 됨), 표시 이름(herdr 탭에 보이는 이름, 예: `로그인 작업`), 작업 위치(프로젝트 폴더의 현재 브랜치 또는 별도 worktree). |
-| └ 🟣 orchestrator | 탭을 지휘할 LLM입니다. "사용"을 체크하면 켜지고(기본 claude/opus), 끄면 `hctrl run` / `send`로만 지시합니다. 권한·역할 정책·무인 모드는 **고급 설정**에 접혀 있고, 기본값이 아니면 접힌 줄에 요약이 보입니다. |
+| └ 🟣 orchestrator | 탭을 지휘할 LLM입니다. "사용"을 체크하면 켜지고(기본 claude/opus), 끄면 `hctrl run` / `send`로만 지시합니다. 권한·역할 정책·무인 모드 시작값과 정책은 **고급 설정**에 접혀 있고, 기본값이 아니면 접힌 줄에 요약이 보입니다. 실행 중 무인 모드를 켜고 끄는 것은 탭 화면의 **"무인 모드" 카드**에서 합니다([6장](#6-무인-모드-unattended)). |
 | └ 🔵 작업 agent | agent마다 카드 하나입니다. 기본 이름은 `coder`, `tester`, `reviewer`, `helper`이고(다른 탭과 겹치면 `coder2`…), 카드의 이름 칸에서 자유롭게 바꿀 수 있습니다(flow에도 자동 반영). 역할, 종류 → (opencode면 제공자 →) 모델, (opencode면) 주 agent, 권한을 고르고, 긴 지시는 **[상세]**에서 씁니다([상세]는 한 번 저장한 뒤 사용). |
 | └ 🟢 쉘 창 | 빌드나 테스트 명령을 돌릴 bash 창입니다(선택). flow의 쉘 단계가 여기서 실행됩니다. |
 | ③ flow | 여러 단계를 정해진 순서로 실행하는 작업 흐름입니다(선택, `hctrl run <이름>`). **예제로 시작하기** 카드에는 고른 탭의 agent 수에 맞춘 예제가 보입니다(예: agent 2개 → 구현→테스트, 구현→테스트→빌드). 각 agent는 한 번씩만 쓰이고, 쉘 창이 있으면 빌드 단계가 들어간 예제도 나옵니다. 추가된 flow는 단계 편집, 순서 변경(↑↓), 단계 삭제(✕), [flow 삭제]가 되고, 순서도의 단계를 누르면 편집 줄로 이동합니다. |
@@ -399,11 +399,11 @@ agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청�
 | `edit` (작업 agent 기본) | 파일 수정과 흔한 파일 명령(`echo > 파일` 등)은 자동, 그 밖의 명령 실행은 승인 요청 |
 | `auto` | 대부분 자동 |
 | `readonly` (orchestrator 기본) | 읽기와 `hctrl` 명령만 자동, 그 밖은 사용자 승인 |
-| `bypass` | 모든 권한 확인을 건너뜀 (claude `--permission-mode bypassPermissions`). 무인 모드(`unattended`)가 켜진 탭에서는 오류입니다. `hctrl check`가 항상 경고합니다. orchestrator에 쓰면 승인 없이 코드를 고치고, 프로젝트 밖 상태 폴더도 고칠 수 있어 작업 상한(`limits`)이 우회될 수 있습니다 |
+| `bypass` | 모든 권한 확인을 건너뜀 (claude `--permission-mode bypassPermissions`). 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서는 오류입니다. orchestrator가 있는 탭에서 실행 중에 무인 모드를 켜면 이 agent의 승인은 처리되지 않습니다(경고). `hctrl check`가 항상 경고하고, orchestrator가 bypass이면 `hctrl auto on`이 거부됩니다. orchestrator에 쓰면 승인 없이 코드를 고치고, 프로젝트 밖 상태 폴더도 고칠 수 있어 작업 상한(`limits`)이 우회될 수 있습니다 |
 
 `bypass`는 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행하므로, 격리된 환경(컨테이너, 전용 worktree 등)에서만 쓰세요. `args`에 우회 옵션(`--dangerously-skip-permissions`, `bypassPermissions` 등)을 직접 넣는 것은 여전히 `hctrl check`에서 오류입니다. `permission: bypass`로 명시하세요.
 
-opencode는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다. 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`는 설정 파일에 맡긴다는 뜻이라 경고하지 않고, `edit`/`readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 무인 모드(`unattended`)가 켜진 탭에서 opencode `auto`는 오류입니다. `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
+opencode는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다. 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`는 설정 파일에 맡긴다는 뜻이라 경고하지 않고, `edit`/`readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서 opencode `auto`는 오류입니다(무인 모드 자체도 opencode는 [아직 지원하지 않습니다](#6-무인-모드-unattended)). `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
 
 claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이 떠 있으면 hctrl이 보내는 첫 지시가 막히므로, 처음 쓰는 PC에서는 터미널에서 `claude --permission-mode bypassPermissions`를 한 번 실행해 수락해 두세요. 수락하면 이후로는 묻지 않습니다. `args`에 `--permission-mode`, `--allowedTools`, `--settings`를 직접 넣으면 hctrl이 넣는 값과 충돌하므로 `hctrl check`가 경고합니다.
 
@@ -671,13 +671,15 @@ orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번
 | 시간 초과 | 실행이 멈춤. 프롬프트를 자동으로 재전송하지 **않음** | `hctrl status`로 상태 확인 |
 | 중단하고 싶을 때 | `hctrl stop <run-id>` (agent에게 중단 신호, 잠금 해제) | 필요하면 `hctrl resume <run-id>` |
 | orchestrator 상한 도달 | 추가 지시를 거부하고 알림 | 확인 후 orchestrator 창에 새 지시를 입력하거나 `hctrl ask`로 다시 지시 |
-| agent가 질문함 (`question`) | 실행은 살아서 답을 기다림, 알림 | `hctrl pending`으로 보고 `hctrl answer <qid> ...` ([6장](#6-무인-모드-unattended)) |
+| agent가 질문함 (`question`) | 실행은 살아서 답을 기다림, 알림. 무인 모드가 켜져 있으면 orchestrator가 먼저 처리하고, 시간 안에 못 하면 사용자에게 넘어감 | `hctrl pending`으로 보고 `hctrl answer <qid> ...` ([6장](#6-무인-모드-unattended)) |
 
 실행 기록은 `.herdr-flow/runs/<run-id>/`에 단계별 결과 파일과 `run.json`으로 남습니다.
 
 ## 6. 무인 모드 (`unattended`)
 
 orchestrator가 있는 탭에서 작업 agent의 **질문과 승인 요청에 orchestrator가 대신 답하게** 합니다. **기본은 off**입니다. 켜지 않으면 지금까지처럼 모두 사용자가 처리합니다. 무인 모드는 **실행 중에 켜고 끕니다**(재시작 없이). 설정 파일의 `unattended`는 "시작 기본 모드"일 뿐입니다.
+
+> **opencode는 아직 지원하지 않습니다.** 무인 모드는 claude 작업 agent와 claude orchestrator를 기준으로 동작합니다. opencode 작업 agent의 선택 질문과 권한 승인은 무인 모드에서도 사용자에게 넘어갑니다(결과 파일의 텍스트 질문 `## QUESTION`만 orchestrator가 답할 수 있음). opencode orchestrator는 `/hctrl:auto`와 확인창이 없어, orchestrator 창에서는 `hctrl auto on`이 거부됩니다. 켜려면 UI의 탭 화면이나 터미널의 `hctrl auto on`을 쓰세요(`hctrl auto off`와 상태 보기는 orchestrator도 할 수 있습니다).
 
 ```yaml
 tabs:
@@ -717,7 +719,117 @@ hctrl auto off                               # 끄고 무인 구간 요약을 �
 - **누가 켤 수 있나**: 사용자(터미널, UI)는 언제든 켜고 끕니다. orchestrator는 자기 탭에서 켜고 끌 수 있고, 작업 agent는 쓸 수 없습니다. 단, orchestrator의 권한이 **bypass**이면 누구도 켤 수 없고, **auto**이면 orchestrator 창에서는 켤 수 없습니다(UI나 터미널에서 켜세요).
 - **orchestrator 창에서**: `/hctrl:auto`를 입력합니다. 모드(answer/approve)와 끝나는 기준(1시간 추천/3시간/6시간/직접 입력)을 한 번에 묻고, 인자를 주면 묻지 않습니다(예: `/hctrl:auto approve 6h`, `/hctrl:auto answer 답변 50회 지시 40회`). `hctrl auto on`을 실행하면 **화면에 확인창**이 뜨고, 사용자가 허용해야 켜집니다(`permissions.ask` 규칙, 모든 권한 모드에서 동작). 이 명령은 모델이 스스로 호출할 수 없습니다. orchestrator에게 "무인 모드로 해줘"라고 하면 직접 켜지 않고 `/hctrl:auto`를 안내합니다. "꺼줘"는 `hctrl auto off`를 실행하고 요약을 보고합니다.
 - **UI**: 탭 화면의 "무인 모드" 카드에서 현재 상태(모드, 남은 시간·횟수, 폭주 감지, 대기 질문, 진행 신호)를 보고 [켜기…]/[끄기]를 누릅니다. 켜기 폼은 모드와 끝나는 기준(시간 또는 횟수)을 고릅니다. 설정 화면의 "시작 기본 모드"를 저장하면 런타임 모드에 바로 반영됩니다(`hctrl auto`로 정한 구간이나 `auto off` 뒤에는 덮어쓰지 않습니다).
+- **켜져 있는지 보는 곳**:
+  - **herdr 탭 제목**: orchestrator가 있는 탭(`-build` 등 다른 탭 제외) 제목 뒤에 ` [무인 approve]` 또는 ` [무인 answer]`가 붙고, 꺼지면 사라집니다. 남은 시간은 넣지 않습니다(제목이 자주 바뀌지 않게). `hctrl auto on/off`와 UI는 즉시 바꾸고, 시간·횟수·폭주로 자동 종료될 때는 `_hc`의 watch가 30초 안에 맞춥니다. 이 꼬리표는 설정의 탭 제목(`title`)에 들어가지 않으며, herdr에서 제목을 직접 바꿔도 중복되지 않습니다. herdr를 쓸 수 없거나 탭이 닫혀 있으면 조용히 넘어갑니다.
+  - **`hctrl status`**: 탭 줄에 `[dev-team3] 무인 approve · 남은 42분`(횟수 기준이면 `남은 답변 12 · 지시 8`)이 붙습니다. off이면 아무것도 붙지 않습니다.
+  - **herdr 알림**: 켤 때 `hctrl: dev-team3 무인 모드 켜짐 (approve, 1시간)`, 꺼질 때 `hctrl: dev-team3 무인 모드 꺼짐 (사유)` + "요약: hctrl auto off"가 옵니다(자동 종료 포함).
 - 끌 때 나오는 **구간 요약**: orchestrator가 답한 질문(허용/거절 목록), 사용자에게 넘긴 요청과 사유, 시간 초과로 넘어간 질문, 아직 대기 중인 질문, LLM 오류 자동 재개, 멈춤 의심 알림, 진행 중인 run.
+
+### 사용 예
+
+**① 업그레이드 직후 한 번** (이 기능이 들어간 버전으로 올린 뒤)
+
+```bash
+hctrl up           # 설정의 시작 모드·정책을 런타임에 복사합니다. 시작 모드가 올라가면 ⚠⚠ 줄로 알려 줍니다
+hctrl changes      # claude 작업 agent와 claude orchestrator가 "재시작 필요"로 뜹니다
+#  x1: hook None → 2 (재시작 필요)
+#  x-orch: auto None → 1 (재시작 필요)
+#    [r] 재시작 [f] 인수인계 없이 재시작 [s] 건너뛰기 >      ← r (또는 hctrl changes --yes)
+```
+
+상시 훅이 들어가려면 agent를 한 번 재시작해야 합니다. 그 뒤로는 모드를 바꿔도 재시작이 필요 없습니다. `permission: bypass`인 작업 agent는 승인 대화상자가 뜨지 않아 무인 모드가 승인을 대신 처리하지 못합니다(`hctrl check`가 경고). 무인 모드를 쓸 agent는 `edit`나 `ask`를 권장합니다.
+
+**② 회의로 1시간 비울 때** (orchestrator 창에서)
+
+```
+/hctrl:auto
+```
+
+질문 2개가 한 번에 나옵니다: 모드(`answer` 질문만 / `approve` 질문+승인)와 끝나는 기준(1시간 추천 / 3시간 / 6시간 / 직접 입력). 고르면 `hctrl auto on approve --for 1h`를 실행하려 하고, **화면에 확인창**이 뜹니다. 사용자가 허용해야 켜집니다. 켜졌는지는 세 곳에서 보입니다.
+
+- herdr 탭 제목: `dev-team3 [무인 approve]`
+- herdr 알림: `hctrl: dev-team3 무인 모드 켜짐 (approve, 1시간)`
+- `hctrl auto`의 "무인 모드 approve"
+
+인자를 주면 질문 없이 확인창만 뜹니다: `/hctrl:auto approve 1h`, `/hctrl:auto answer 3h`, `/hctrl:auto approve 답변 50회 지시 40회`.
+
+**③ 돌아와서**
+
+orchestrator에게 "무인 모드 꺼줘"라고 하거나 터미널에서 직접 끕니다.
+
+```bash
+hctrl auto off
+# 탭 dev-team3: 무인 모드를 껐습니다
+# 무인 구간 요약 (탭 dev-team3)
+# - orchestrator가 답한 질문: 14개 (허용/선택 12, 거절 2, 텍스트 0)
+#     · q0001 allow: Bash: npm test
+#     · q0007 deny: Bash: make deploy
+# - 사용자에게 넘긴 요청: 1개
+#     · coder3 Bash: 정책 deny 목록 'git push'
+# - 시간 초과로 넘어간 질문: 0개
+# - 아직 대기 중인 질문: 1개
+#     · q0015 [choice] coder3: 색을 고르세요: 1. 빨강 / 2. 파랑
+# - LLM 오류 자동 재개: 2회
+# - 멈춤 의심 알림: 0회   (해당할 때만 줄이 나옵니다)
+```
+
+"사용자에게 넘긴 요청"과 "아직 대기 중인 질문"은 해당 agent의 화면에 대화상자가 그대로 남아 있으니, 그 창에서 직접 처리하세요(끄면 대기 중이던 권한·선택 질문은 사용자에게 넘어갑니다). 텍스트 질문은 `hctrl answer <qid> "…"` 뒤 `hctrl resume <run-id>`입니다.
+
+**④ 밤새 맡길 때**
+
+```bash
+hctrl auto on approve --for 8h                          # 시간 기준 (최대 24h)
+hctrl auto on answer --answers 100 --steps 60           # 횟수 기준: 먼저 소진되는 쪽에서 끝, 시간 제한은 안전 상한 24h뿐
+hctrl auto on approve --for 8h --no-flood-guard         # 폭주 감지(10분에 20회)를 이번 구간만 끔
+```
+
+- **단계 timeout은 따로 늘려야 합니다.** 무인 구간이 8시간이어도 작업 agent 한 단계의 총 상한은 기본 1시간입니다. flow 단계에 `timeout: 4h`를 쓰거나, `hctrl send coder "…" --timeout 4h`로 지시하세요(orchestrator에게도 긴 작업에는 `--timeout`을 주도록 지시하세요). LLM 오류 재개를 기다린 시간도 이 상한에 포함됩니다.
+- orchestrator 권한이 `auto`이면 orchestrator 창의 `/hctrl:auto`는 거부됩니다. 터미널이나 UI의 탭 화면에서 켜세요.
+- 구간이 끝나면(시간, 횟수, 폭주) 모드는 off로 돌아가고 대기 중인 질문은 사용자에게 넘어갑니다. 진행 중인 작업 agent의 단계는 끊지 않습니다.
+
+**⑤ 상태 확인**
+
+```
+$ hctrl status
+세션 herdr-ctrl  (프로젝트 /home/me/projA)
+[dev-team3] 무인 approve · 남은 1시간
+  dev-team3-orch orchestrator idle
+  coder3         claude       working  마지막 변화 3분 전
+  tester3        claude       idle
+[dev-team3-build]
+  build3         shell        shell
+
+$ hctrl auto
+탭 dev-team3: 무인 모드 approve
+  구간: 시간 기준, 남은 시간 41분 12초 (사용: 답변 1회, 지시 0회)
+  폭주 감지: 10분 20회
+  답변 대기 600초 / 답변 작성 1800초 (켤 때의 정책)
+  켠 쪽: user
+  진행 신호: coder3 working · 마지막 변화 3분 전
+  대기 중인 질문: 1개
+    q0002 [choice] coder3
+```
+
+횟수 기준이면 탭 줄이 `[dev-team3] 무인 answer · 남은 답변 12 · 지시 8`로 보입니다. 꺼져 있으면 탭 줄에 아무것도 붙지 않습니다. `working`인데 "마지막 변화"가 10분(`stall_notice`) 넘게 이어지면 멈춤 의심 알림이 한 번 옵니다.
+
+**⑥ UI에서**
+
+- 탭 화면의 **"무인 모드" 카드**: 현재 모드, 남은 시간·횟수, 폭주 감지, 대기 질문 수, 진행 신호가 보이고 [켜기…](모드와 끝나는 기준: 시간 또는 횟수, 폭주 감지 체크)와 [끄기]가 있습니다. 끄면 구간 요약이 뜹니다.
+- orchestrator 카드의 **고급 설정**: "무인 모드"는 시작 기본 모드이고, 아래 정책 칸에서 **답변 대기 시간**(확인 대기, 기본 10분), **답변 작성 시간**(기본 30분), **deny 목록**, **폭주 감지**(끄기 / 시간 창 / 횟수), **LLM 오류 재개 횟수**, **LLM 오류 문구 추가**, **멈춤 의심 알림** 시간을 고칩니다. 비우면 기본값입니다. 오류는 칸 옆에 표시되고, 기본값이 아니면 접힌 줄에 요약됩니다.
+
+**⑦ 회사 LLM이 바쁠 때** ([LLM 오류 자동 재개](#llm-오류-자동-재개-무인-모드와-관계없이-항상))
+
+작업 agent가 오류를 남기고 결과 파일 없이 멈추면 hctrl이 1 → 2 → 5 → 10분 간격으로 "이어서 작업하라"고 다시 지시합니다(최대 6회). 회사 LLM이 기본 목록(`API Error`, overloaded, rate limit, 429/5xx, 연결 오류)에 없는 문구를 쓰면 추가하세요.
+
+```yaml
+tabs:
+  X:
+    unattended_policy:
+      llm_error_patterns: ["접속자가 너무 많습니다", "잠시 후 다시 시도"]
+      llm_retry_max: 8        # 0이면 자동 재개 안 함
+```
+
+인증 오류(401, 403, authentication, invalid api key)는 재개하지 않고 바로 실패 처리하며 "LLM 인증 오류 — 사용자 확인 필요"로 알립니다.
 
 ### 질문의 종류
 
@@ -725,7 +837,7 @@ hctrl auto off                               # 끄고 무인 구간 요약을 �
 - **선택 질문**: claude의 선택지 질문(AskUserQuestion)입니다.
 - **권한 승인**: claude의 "이 명령을 실행할까요?" 대화상자입니다. `approve`일 때만 orchestrator가 답합니다.
 
-선택 질문과 권한 승인은 claude 작업 agent에 **항상** 넣어 두는 훅(`orchestrator`가 있는 탭의 모든 claude 작업 agent)을 통해 hctrl이 받습니다. 훅은 요청마다 현재 모드를 읽어, off이거나 `answer` 모드의 권한 요청이면 아무것도 하지 않고 평소 확인창을 그대로 띄웁니다. opencode agent는 지원하지 않으며, 그 질문은 사용자에게 넘어갑니다.
+선택 질문과 권한 승인은 claude 작업 agent에 **항상** 넣어 두는 훅(`orchestrator`가 있는 탭의 모든 claude 작업 agent)을 통해 hctrl이 받습니다. 훅은 요청마다 현재 모드를 읽어, off이거나 `answer` 모드의 권한 요청이면 아무것도 하지 않고 평소 확인창을 그대로 띄웁니다. opencode agent에는 훅이 없어(지원하지 않음) 그 질문은 사용자에게 넘어갑니다.
 
 ### 명령
 
@@ -792,7 +904,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - 훅 프로세스의 timeout은 agent를 시작한 시점의 정책으로 정해집니다. `answer_timeout`/`answer_work_timeout`을 크게 늘렸다면 agent를 재시작하세요.
 - 구간이 끝난 뒤 모드는 off이며 설정 파일의 시작 기본 모드로 돌아가지 않습니다(다시 켜려면 `hctrl auto on`).
 - 설정 파일의 시작 기본 모드를 직접 고친 경우에는 다음 **`hctrl up`** 때 반영됩니다(agent 재시작으로는 반영되지 않습니다). UI에서 저장하면 바로 반영됩니다. 이 기능이 들어간 버전으로 올린 직후에도 시작 모드를 쓰려면 `hctrl up`을 한 번 실행하세요.
-- opencode agent와 opencode orchestrator는 무인 모드 대상이 아닙니다.
+- opencode는 지원하지 않습니다(6장 첫머리 안내). opencode 작업 agent의 선택 질문·권한 승인은 사용자에게 넘어갑니다(텍스트 질문 `## QUESTION`만 orchestrator가 답함). opencode orchestrator는 `hctrl auto on`을 직접 실행할 수 없고(확인창을 띄울 수 없어 hctrl이 거부), 규칙 문서도 "UI나 터미널에서 켜도록 안내"로 바뀝니다. 사용자가 터미널·UI에서 켜면 그 탭의 claude 작업 agent 질문은 처리됩니다.
 
 ## 하루 사용 흐름
 

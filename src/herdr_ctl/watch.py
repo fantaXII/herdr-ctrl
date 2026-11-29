@@ -18,7 +18,7 @@ from .config import check_file, format_issues
 from . import progress as progress_mod
 from .herdr import READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
-from .up import Ctx, flows_fingerprint, fingerprint, hc_command, start_agent, up
+from .up import Ctx, flows_fingerprint, fingerprint, hc_command, start_agent, sync_mode_titles, up
 
 HANDOFF_PROMPT = ("[hctrl] 곧 새 설정으로 다시 시작됩니다. 지금까지의 작업 상태(완료한 것, 진행 중인 것, "
                   "다음에 할 일, 주의점)를 이 파일에 요약해 쓰세요. 전에 쓴 적이 있어도 지금 상태로 "
@@ -1016,7 +1016,9 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
             try:
                 cfg_, _ = check_file(project.config_path)
                 if cfg_ is not None:
-                    progress_mod.sample(project, cfg_, h, State(project))
+                    st_ = State(project)
+                    progress_mod.sample(project, cfg_, h, st_)
+                    sync_mode_titles(Ctx(project, cfg_, h, st_))  # also notices an interval that ended by itself
             except (HerdrError, OSError):
                 pass
         sig2, changes, err = watch_once(project, h, sig)

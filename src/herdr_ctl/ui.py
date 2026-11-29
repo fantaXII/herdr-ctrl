@@ -681,6 +681,7 @@ class UIServer:
         else:
             write_config(project, data)
         self.discard_draft(project)  # the draft is now the saved config
+        self.sync_start_modes(project)  # before the titles: a changed start mode changes the "[무인 …]" tag
         renamed = moved + self.sync_live_titles(project)
         followed: list[str] = []
         if member_renames:  # before the role texts: a renamed member keeps its own file
@@ -691,7 +692,6 @@ class UIServer:
                 followed = [f"역할 상세를 옮기지 못했습니다: {e}"]
         kept: list[str] = []
         copied = self.copy_roles(project, old_cfg, copies, kept) + self.write_role_texts(project, role_texts, kept)
-        self.sync_start_modes(project)
         return {"version": digest(project.config_path.read_text()), "issues": issues, "renamed": renamed,
                 "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project)}
 

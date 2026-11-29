@@ -592,3 +592,56 @@ def test_up_refreshes_the_policy_snapshot_and_warns_when_a_deny_entry_disappears
     rep = up(fresh(ctx), start_watch=False)
     assert ua.read_mode(ctx.project, "X")["policy"]["deny"] == ["rm -rf"] and ua.read_mode(ctx.project, "X")["mode"] == "off"
     assert any("deny 목록에서 빠진 항목: git push" in l for l in rep.lines())
+
+
+# ------------------------------------------------------------- a non-claude (opencode) orchestrator cannot turn it on itself
+OC_CFG = """
+session: projOC
+tabs:
+  X:
+    orchestrator: { kind: opencode, model: zai/glm-5.3 }
+    agents:
+      c1: { kind: claude, model: haiku, role: "구현" }
+"""
+
+
+def oc_ctx(tmp_path):
+    from conftest import make_project
+    from herdr_ctl.up import up
+    ctx = make_ctx(make_project(tmp_path, OC_CFG, name="projOC"))
+    up(ctx, start_watch=False)
+    return ctx
+
+
+def test_opencode_orchestrator_cannot_turn_it_on_but_can_turn_it_off_and_look(tmp_path, monkeypatch, capsys):
+    ctx = oc_ctx(tmp_path)
+    monkeypatch.setattr(cli, "make_herdr", lambda s: ctx.h)
+    t = ctx.cfg.tab("X")
+    orch = Actor("orch", "x-orch", "X")
+    with pytest.raises(ScopeError, match="opencode orchestrator는 확인창을 띄울 수 없어 무인 모드를 직접 켤 수 없습니다. UI의 탭 화면이나 터미널의 hctrl auto on으로 켜세요"):
+        ua.auto_on(ctx, t, "x-orch", "approve", actor_kind="orch")
+    assert ua.effective_mode(ctx, t) == "off"
+    ua.auto_on(ctx, t, "user", "approve", for_text="1h", actor_kind="user")  # the user (terminal / UI): as before
+    assert ua.effective_mode(ctx, t) == "approve"
+    # through the command, as the orchestrator's window
+    monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member("x-orch")["pane_id"])
+    monkeypatch.setenv("HERDR_SESSION", "projOC")
+    argv = ["--project", str(ctx.project.root), "auto"]
+    assert cli.main(argv) == 0 and "무인 모드 approve" in capsys.readouterr().out  # status
+    assert cli.main(argv + ["on", "answer", "--for", "1h"]) == 1 and "확인창을 띄울 수 없어" in capsys.readouterr().err
+    assert ua.read_mode(ctx.project, "X")["mode"] == "approve"  # untouched by the refused call
+    assert cli.main(argv + ["off"]) == 0 and "껐습니다" in capsys.readouterr().out  # off is fine
+    assert ua.effective_mode(ctx, t) == "off"
+
+
+def test_opencode_orchestrator_rules_send_the_user_to_the_ui_or_terminal(tmp_path):
+    from herdr_ctl.roles import render_orchestrator_rules
+    ctx = oc_ctx(tmp_path)
+    text = render_orchestrator_rules(ctx.project, ctx.cfg, ctx.cfg.tab("X")).read_text()
+    assert "`hctrl auto on`이 거부됩니다 (claude가 아니라 확인창을 띄울 수 없음)" in text
+    assert "UI의 탭 화면 [무인 모드 켜기]나 터미널" in text and "`/hctrl:auto`가 아니라" in text
+    assert "`hctrl auto off`를 실행" in text
+    # a claude orchestrator keeps pointing at /hctrl:auto
+    c = make(tmp_path / "cl", "off")
+    t2 = render_orchestrator_rules(c.project, c.cfg, c.cfg.tab("X")).read_text()
+    assert "`/hctrl:auto`를 안내하세요" in t2 and "확인창을 띄울 수 없음" not in t2

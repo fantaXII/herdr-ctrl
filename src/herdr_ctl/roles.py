@@ -348,10 +348,12 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "", "## 무인 모드 (켜져 있을 때)",
         f"무인 모드는 실행 중에 켜고 끕니다 (이 탭의 시작 기본 모드: {tab.unattended}). 지금 상태는 `hctrl auto`로 확인합니다. "
         "아래 답변 규칙은 무인 모드가 켜져 있을 때만 적용됩니다. 꺼져 있으면 질문과 승인은 모두 사용자가 처리합니다.",
-        *(["- 이 orchestrator의 권한은 auto라 `hctrl auto on`이 거부됩니다 (auto 모드는 확인창 없이 실행되는 우회 형태를 허용할 수 있음). "
+        *(["- 이 orchestrator는 `hctrl auto on`이 거부됩니다 "
+           + ("(claude가 아니라 확인창을 띄울 수 없음)" if (orch.kind or "claude") != "claude" else
+              "(권한이 auto라 확인창 없이 실행되는 우회 형태가 허용될 수 있음)") + ". "
            "사용자가 \"무인 모드로 해줘\"라고 하면 `/hctrl:auto`가 아니라 \"UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on approve --for 6h`로 "
            "켜세요\"라고 안내하세요. 직접 켜려고 시도하거나 다른 형태의 명령으로 우회하지 않습니다."]
-          if orch.permission == "auto" else
+          if orch.permission == "auto" or (orch.kind or "claude") != "claude" else
           ["- 사용자가 \"무인 모드로 해줘\"라고 하면 직접 `hctrl auto on`을 실행하지 말고 `/hctrl:auto`를 안내하세요 "
            "(예: `/hctrl:auto approve 6h`). 사용자가 직접 입력하면 확인창이 뜨고 사용자가 허용해야 켜집니다."]),
         "- 사용자가 \"꺼줘\"라고 하면 `hctrl auto off`를 실행하고 출력된 요약을 보고하세요.",
