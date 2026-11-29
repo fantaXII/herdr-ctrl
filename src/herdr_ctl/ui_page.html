@@ -557,7 +557,7 @@ async function openProject(name) {
   try {
     const [cfg, models] = await Promise.all([api("GET", "/api/project/" + encodeURIComponent(name)),
                                             S.models ? Promise.resolve(S.models) : api("GET", "/api/models")]);
-    S.models = models;
+    setModels(models);
     if (modelsLoading(models)) pollModels();
     S.project = name; S.version = cfg.version; S.running = cfg.running; S.roles = cfg.roles || {}; S.exists = cfg.exists; S.root = cfg.root;
     S.git = !!cfg.git; S.branch = cfg.branch || null; setPending(null); S.draftPending = pendingKey();
@@ -1221,12 +1221,76 @@ async function saveTpl(o, overwrite) {
 }
 // ---- template editor ([편집] in the template detail): basic / members / role details / flows, then a content diff, then save
 const TPL_MEMBER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+let EDIT = null;  // the template being edited while its window is open (model list refreshes redraw it)
 function openEditTpl(t) {
   const o = { scope: t.scope, orig: t.name, name: t.name, description: t.description || "", tab: clone(t.tab || {}), flows: clone(t.flows || {}),
     roles: clone(t.roles || {}), old: t, section: "basic", step: "edit", err: "" };
   o.tab.agents = o.tab.agents || {}; o.tab.shells = o.tab.shells || {};
-  editTplBody(o);
+  EDIT = o; editTplBody(o);
+  $("tplEditDialog").addEventListener("close", () => { if (EDIT === o) EDIT = null; }, { once: true });
   $("tplEditDialog").showModal();
+}
+// redraw only the editor window (scroll kept); a field being typed in is left alone until it is left
+function editTplRedraw(o) {
+  const el = document.activeElement, box = $("tplEditBody");
+  if (el && box.contains(el) && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && el.type !== "checkbox"))) {
+    el.addEventListener("blur", () => setTimeout(() => { if (EDIT === o) editTplBody(o); }, 0), { once: true });
+    return;
+  }
+  const label = el && el.getAttribute && el.getAttribute("aria-label");
+  const idx = label ? [...box.querySelectorAll('[aria-label="' + label + '"]')].indexOf(el) : -1;
+  editTplBody(o);
+  if (idx >= 0) { const again = box.querySelectorAll('[aria-label="' + label + '"]')[idx]; if (again) again.focus(); }
+}
+const editTplLines = (o, key) => detailLines(splitRole(o.roles[key] || "").detail);
+function editTplCx(o) {
+  return { changed: () => editTplRedraw(o), mark: () => null, base: "", taken: (nv) => editTplMembers(o).includes(nv),
+    rename: (from, to, isShell) => { if (!editTplRename(o, from, to, isShell)) toast(o.err); editTplBody(o); },
+    remove: (name, isShell) => editTplRemove(o, name, isShell),
+    roleBtn: (name) => editTplRoleBtn(o, name) };
+}
+function editTplRoleBtn(o, key) {
+  const n = editTplLines(o, key);
+  return h("button", { class: "rolebtn", title: "이 멤버에게 그대로 전달되는 지시문", onclick: () => { o.roleKey = key; editTplBody(o); } },
+    h("span", {}, "✎ 역할 상세 (prompt)"), h("span", { class: "rstat" }, n ? n + "줄" : "없음"));
+}
+function editTplRoleView(o, head) {
+  const key = o.roleKey, who = key === "@orch" ? "orchestrator" : key;
+  $("tplEditBody").replaceChildren(h("div", {}, head,
+    h("button", { class: "link", onclick: () => { o.roleKey = null; editTplBody(o); } }, "← 멤버로 돌아가기"),
+    h("label", { class: "field", style: "margin-top:8px" }, "역할 상세 (prompt): " + who + " — 이 멤버에게 그대로 전달되는 지시문",
+      h("textarea", { rows: 18, "aria-label": who + " 역할 상세", oninput: (e) => { if (e.target.value.trim()) o.roles[key] = e.target.value; else delete o.roles[key]; } }, o.roles[key] || "")),
+    h("p", { class: "muted small" }, "이 창을 닫지 않고 [← 멤버로 돌아가기]로 돌아갑니다. 저장은 [저장 (변화 확인)]에서 한 번에 합니다.")));
+}
+// members section: same cards as the tab screen (agentCard / shellRow / the member controls), fed by the template copy
+function editTplMembersView(o, cx) {
+  const on = hasOrch(o.tab), orch = o.tab.orchestrator;
+  const row = (label, ctl) => h("div", { class: "arow" }, h("span", {}, label), ctl);
+  const orchBlock = h("div", { class: "card k orch" }, h("h3", {}, h("span", { class: "dot orch" }), h("span", { class: "kname" }, "orchestrator"), h("span", { class: "grow" }),
+      h("label", { class: "row small" }, h("input", { type: "checkbox", checked: on, "aria-label": "orchestrator 사용", onchange: (e) => {
+        if (e.target.checked) o.tab.orchestrator = { kind: "claude", model: "opus", goal: "" };
+        else { delete o.tab.orchestrator; delete o.roles["@orch"]; }
+        editTplBody(o); } }), "사용")),
+    on ? h("div", { class: "acard" },
+      row("역할", h("input", { value: orch.goal || "", "aria-label": "역할", placeholder: "한 줄 역할 (goal)", onchange: (e) => {
+        const v = e.target.value.trim(); if (v) orch.goal = v; else delete orch.goal; cx.changed(); } })),
+      row("종류", kindSelect(orch, cx)),
+      row("모델", modelControl(orch, (v) => { if (v === undefined) delete orch.model; else orch.model = v; cx.changed(); }, cx)),
+      (orch.kind || "claude") === "claude" ? row("effort", effortControl(orch, cx)) : null,
+      orch.kind === "opencode" ? row("주 agent", agentControl(orch, cx)) : null,
+      row("권한", permSelect(orch, "readonly", PERMS, cx)),
+      cx.roleBtn("@orch")) : h("p", { class: "muted small", style: "margin:0" }, "사용 안 함"));
+  const cards = Object.keys(o.tab.agents).map((n) => agentCard(n, o.tab.agents[n] = o.tab.agents[n] || {}, cx));
+  const shells = Object.keys(o.tab.shells).map((n) => shellRow(n, cx));
+  return [orchBlock,
+    h("div", { class: "card k agent" }, h("h3", {}, h("span", { class: "dot agent" }), h("span", { class: "kname" }, "작업 agent"),
+        h("span", { class: "muted small" }, cards.length + "개"), h("span", { class: "grow" }),
+        h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = { kind: "claude", model: "sonnet", role: "" }; editTplBody(o); } }, "+ agent")),
+      cards.length ? h("div", { class: "agrid" }, cards) : h("p", { class: "muted small" }, "agent가 없습니다.")),
+    h("div", { class: "card k shell" }, h("h3", {}, h("span", { class: "dot shell" }), h("span", { class: "kname" }, "쉘 창"), h("span", { class: "muted small" }, "(선택)"),
+        h("span", { class: "grow" }), h("button", { onclick: () => { o.tab.shells[editTplFreeName(o, "shell")] = {}; editTplBody(o); } }, "+ 쉘")),
+      shells.length ? shells : h("p", { class: "muted small", style: "margin:0 0 4px" }, "없음")),
+    h("p", { class: "muted small" }, "ⓘ 이름을 바꾸면 flow 단계·prompt·역할 상세 속 이름도 같이 바뀝니다.")];
 }
 function editTplMembers(o) { return [...Object.keys(o.tab.agents), ...Object.keys(o.tab.shells)]; }
 function editTplRename(o, from, to, isShell) {  // member rename: flow steps, prompts, role details and one-liners follow
@@ -1259,24 +1323,18 @@ function editTplFreeName(o, base) {
   const used = new Set(editTplMembers(o));
   for (let k = 1; ; k++) if (!used.has(base + k)) return base + k;
 }
+const editRedraw = (o) => editTplRedraw(o);
 function editTplBody(o) {
-  const box = $("tplEditBody"), top = box.scrollTop;
+  const box = $("tplEditBody"), top = box.scrollTop, redraw = () => editTplBody(o);
   const bad = (m) => { o.err = m; };
   const close = h("button", { onclick: () => $("tplEditDialog").close() }, "취소");
   const head = h("h3", { style: "margin-top:0" }, "템플릿 편집: " + TPL_SCOPE_LABEL[o.scope] + " · " + o.orig);
   if (o.step === "confirm") { editTplConfirm(o, head); box.scrollTop = 0; return; }
-  const tabs = [["basic", "기본"], ["members", "멤버"], ["roles", "역할 상세"], ["flows", "flow"]];
+  if (o.roleKey) { editTplRoleView(o, head); box.scrollTop = 0; return; }
+  const tabs = [["basic", "기본"], ["members", "멤버"], ["flows", "flow"]];
   const bar = h("div", { class: "row tpltabs", style: "gap:4px;margin-bottom:8px" }, tabs.map(([k, label]) =>
     h("button", { class: o.section === k ? "on" : "", onclick: () => { o.section = k; o.err = ""; editTplBody(o); } }, label)));
-  const redraw = () => editTplBody(o);
-  const modelList = (spec) => { const k = spec.kind || "claude"; return k === "claude" ? (S.models && S.models.claude) || [] : k === "opencode" ? Object.values((S.models && S.models.opencode) || {}).flat() : []; };
-  const kinds = (S.models && S.models.kinds) || ["claude", "opencode"];
-  const kindSel = (spec) => h("select", { "aria-label": "종류", onchange: (e) => { spec.kind = e.target.value; delete spec.model; redraw(); } },
-    kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
-  const modelIn = (spec) => { const id = "tplml" + Math.random().toString(36).slice(2, 7);
-    return [h("input", { "aria-label": "모델", value: spec.model || "", placeholder: "(기본)", size: 22, list: id,
-      onchange: (e) => { const v = e.target.value.trim(); if (v) spec.model = v; else delete spec.model; } }),
-      h("datalist", { id }, modelList(spec).map((m) => h("option", { value: m })))]; };
+  const cx = editTplCx(o);
   let body;
   if (o.section === "basic") {
     const nameErr = TPL_RE.test(o.name) ? "" : "템플릿 이름: 영문 소문자로 시작, 소문자/숫자/_- 40자 이하";
@@ -1286,31 +1344,7 @@ function editTplBody(o) {
       h("label", { class: "field", style: "margin-top:8px" }, "설명", h("input", { "aria-label": "설명", value: o.description, maxlength: 200,
         oninput: (e) => { o.description = e.target.value; } }))];
   } else if (o.section === "members") {
-    const orch = hasOrch(o.tab);
-    const orchRow = h("div", { class: "tpledrow" }, h("label", { class: "row small" }, h("input", { type: "checkbox", checked: orch, onchange: (e) => {
-        if (e.target.checked) o.tab.orchestrator = { kind: "claude", model: "opus", goal: "" };
-        else { delete o.tab.orchestrator; delete o.roles["@orch"]; }
-        redraw(); } }), h("b", {}, "◆ orchestrator")),
-      orch ? h("div", { class: "row small" }, kindSel(o.tab.orchestrator), modelIn(o.tab.orchestrator),
-        h("input", { "aria-label": "orchestrator 역할 한 줄", placeholder: "역할 한 줄 (goal)", value: o.tab.orchestrator.goal || "", size: 26,
-          oninput: (e) => { o.tab.orchestrator.goal = e.target.value; } })) : null);
-    const agentRows = Object.entries(o.tab.agents).map(([n, m]) => { m = o.tab.agents[n] = m || {};
-      return h("div", { class: "tpledrow row small" }, "●", h("input", { "aria-label": "agent 이름", value: n, size: 12, onchange: (e) => {
-          if (!editTplRename(o, n, e.target.value.trim(), false)) e.target.value = n; redraw(); } }),
-        kindSel(m), modelIn(m), h("input", { "aria-label": n + " 역할 한 줄", placeholder: "역할 한 줄", value: m.role || "", size: 20, oninput: (e) => { m.role = e.target.value; } }),
-        h("button", { class: "danger", "aria-label": n + " 삭제", onclick: () => editTplRemove(o, n, false) }, "삭제")); });
-    const shellRows = Object.keys(o.tab.shells).map((n) => h("div", { class: "tpledrow row small" }, "■", h("input", { "aria-label": "쉘 이름", value: n, size: 12,
-      onchange: (e) => { if (!editTplRename(o, n, e.target.value.trim(), true)) e.target.value = n; redraw(); } }), h("span", { class: "muted" }, "쉘"),
-      h("button", { class: "danger", "aria-label": n + " 삭제", onclick: () => editTplRemove(o, n, true) }, "삭제")));
-    body = [orchRow, agentRows, shellRows,
-      h("p", { class: "row small" }, h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = { kind: "claude", model: "sonnet", role: "" }; redraw(); } }, "+ agent 추가"),
-        h("button", { onclick: () => { o.tab.shells[editTplFreeName(o, "shell")] = {}; redraw(); } }, "+ 쉘 추가"))];
-  } else if (o.section === "roles") {
-    const keys = [hasOrch(o.tab) ? "@orch" : null, ...Object.keys(o.tab.agents)].filter(Boolean);
-    body = keys.length ? keys.map((k) => h("label", { class: "field", style: "margin-bottom:8px" }, (k === "@orch" ? "◆ orchestrator" : "● " + k) + " 역할 상세 (prompt)",
-      h("textarea", { rows: 8, "aria-label": k + " 역할 상세", oninput: (e) => { if (e.target.value.trim()) o.roles[k] = e.target.value; else delete o.roles[k]; } }, o.roles[k] || ""))
-    ) : [h("p", { class: "muted small" }, "역할 상세를 쓸 멤버가 없습니다.")];
-    for (const k of Object.keys(o.roles)) if (!keys.includes(k)) delete o.roles[k];
+    body = editTplMembersView(o, cx);
   } else {
     const members = Object.keys(o.tab.agents), shells = Object.keys(o.tab.shells);
     const flowBox = (fn, f) => {
@@ -1714,7 +1748,19 @@ function renameMember(oldName, newName, prose) {
 // --------------------------------------------------------------- model UI
 // kind → (provider →) model. Unknown values and "직접 입력" show a text box instead of the lists.
 const typing = new WeakSet();
-function modelControl(spec, onChange) {
+// what a member control does when its value changes: the tab screen redraws the whole page; the template editor
+// passes its own { changed } that redraws only the editor window
+const TAB_CX = { changed: () => changed() };
+// opencode model shown for a configured value: a value missing from the list is not a text box right away. While the
+// list is loading, or until one forced refresh has been tried on this page, it stays a select ("pending"); only a list
+// that is fresh (or a refresh already tried) and still lacks it is a text box with a warning.
+function ocModelPlan(a) {  // a: {value, listed, typing, status, fresh, autoStarted, autoDone}
+  const bad = !!a.value && !a.listed && !a.typing;
+  if (!bad) return { pending: false, auto: false, warn: false };
+  const pending = a.status === "loading" || (!a.fresh && !a.autoDone);
+  return { pending, auto: pending && a.status !== "loading" && !a.autoStarted, warn: !pending };
+}
+function modelControl(spec, onChange, cx = TAB_CX) {
   const kind = spec.kind || "claude";
   const value = spec.model || "";
   const providers = S.models.opencode || {};
@@ -1725,7 +1771,7 @@ function modelControl(spec, onChange) {
     return h("div", { class: "row", style: "flex-wrap:nowrap" }, input,
       withList ? h("button", { class: "link", onclick: toList }, "목록") : null);
   };
-  const pick = (v) => { if (v === "__custom") { typing.add(spec); changed(); } else onChange(v || undefined); };
+  const pick = (v) => { if (v === "__custom") { typing.add(spec); cx.changed(); } else onChange(v || undefined); };
   if (kind === "claude") {
     const known = S.models.claude;
     if (typing.has(spec) || (value && !known.includes(value))) return textBox("opus / 전체 모델 ID", true);
@@ -1743,9 +1789,25 @@ function modelControl(spec, onChange) {
     const note = st === "loading" ? h("span", { class: "muted small" }, "모델 목록 불러오는 중…")
       : st === "failed" && !any ? h("button", { class: "link", onclick: refreshModels,
           title: "opencode models가 실패했거나 너무 오래 걸렸습니다" }, "목록을 불러오지 못했습니다 · 다시 시도") : null;
+    const plan = ocModelPlan({ value, listed, typing: typing.has(spec), status: st, fresh: !!S.modelsFresh, autoStarted: !!S.modelsAutoStarted, autoDone: !!S.modelsAutoDone });
+    if (plan.auto) { S.modelsAutoStarted = true; setTimeout(refreshModels, 0); }  // once per page
+    if (plan.pending && prov) {  // keep showing the configured model while the list is (re)loading
+      const names = Object.keys(providers).includes(prov) ? Object.keys(providers) : [...Object.keys(providers), prov];
+      const ms = providers[prov] || [];
+      return h("div", { class: "row" },
+        h("select", { "aria-label": "제공자", onchange: (e) => {
+          const p = e.target.value; pick(p === "__custom" ? p : p === "" ? "" : providers[p] ? providers[p][0] : value); } },
+          h("option", { value: "" }, "(기본)"),
+          names.sort().map((x) => h("option", { value: x, selected: x === prov }, x)),
+          h("option", { value: "__custom" }, "직접 입력…")),
+        h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
+          (ms.includes(value) ? ms : [...ms, value]).map((m) => h("option", { value: m, selected: m === value }, m.slice(prov.length + 1)))),
+        h("span", { class: "muted small" }, "⟳ 모델 목록 불러오는 중…"));
+    }
     if (!any || typing.has(spec) || (value && !listed)) {
       const box = textBox("제공자/모델", any);
-      return note ? h("div", {}, box, note) : box;
+      const warn = plan.warn ? h("span", { class: "small", style: "color:var(--err)" }, "⚠ 목록에 없는 모델") : null;
+      return note || warn ? h("div", {}, box, note, warn) : box;
     }
     const provSel = h("select", { "aria-label": "제공자", onchange: (e) => {
       const p = e.target.value; pick(p === "__custom" ? p : p ? providers[p][0] : ""); } },
@@ -1761,22 +1823,22 @@ function modelControl(spec, onChange) {
 // claude --effort: unset follows claude's own setting
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const EFFORT_HELP = "claude의 추론 노력 수준(--effort)입니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 비우면 claude 설정을 따릅니다.";
-function effortControl(spec) {
+function effortControl(spec, cx = TAB_CX) {
   return h("select", { "aria-label": "effort", title: EFFORT_HELP, onchange: (e) => {
-      if (e.target.value) spec.effort = e.target.value; else delete spec.effort; changed(); } },
+      if (e.target.value) spec.effort = e.target.value; else delete spec.effort; cx.changed(); } },
     h("option", { value: "" }, "(기본: claude 설정)"),
     EFFORTS.map((v) => h("option", { value: v, selected: v === spec.effort }, v)),
     spec.effort && !EFFORTS.includes(spec.effort) ? h("option", { value: spec.effort, selected: true }, spec.effort + " (지원 안 함)") : null);
 }
 // opencode primary agent: select from the cached list; a value missing from it stays visible
-function agentControl(spec) {
+function agentControl(spec, cx = TAB_CX) {
   const value = spec.primary_agent || "";
   const list = S.models.opencode_agents || [];
   const st = S.models.opencode_agents_status;
   const tip = "OMO가 있으면 Sisyphus 등, 없으면 build/plan. subagent나 없는 이름은 opencode가 기본 agent로 대체합니다.";
   const note = st === "loading" && !list.length ? h("span", { class: "muted small" }, "(불러오는 중…)") : null;
   const sel = h("select", { "aria-label": "주 agent", title: tip, onchange: (e) => {
-      if (e.target.value) spec.primary_agent = e.target.value; else delete spec.primary_agent; changed(); } },
+      if (e.target.value) spec.primary_agent = e.target.value; else delete spec.primary_agent; cx.changed(); } },
     h("option", { value: "" }, "(기본: opencode 설정)"),
     list.map((a) => h("option", { value: a, selected: a === value }, a)),
     value && !list.includes(value) ? h("option", { value, selected: true }, value + (list.length ? " (목록에 없음)" : "")) : null);
@@ -1792,31 +1854,43 @@ function pollModels() {
     try {
       const m = await api("GET", "/api/models");
       const was = JSON.stringify(S.models);
-      S.models = m;
-      if (S.data && JSON.stringify(m) !== was) rerenderKeepFocus();
+      setModels(m);
+      if ((S.data || EDIT) && JSON.stringify(m) !== was) rerenderModels();
       if (modelsLoading(m)) pollModels();
     } catch (e) { pollModels(); }
   }, 2000);
 }
+function setModels(m) {  // a list that finished loading while this page watched is a fresh one
+  if (S.models && S.models.opencode_status === "loading" && m.opencode_status !== "loading") S.modelsFresh = true;
+  S.models = m;
+}
+async function loadModels() {  // page start, whatever screen comes first
+  if (S.models) return;
+  try { setModels(await api("GET", "/api/models")); if (modelsLoading(S.models)) pollModels(); rerenderModels(); } catch (e) { /* the project screen asks again */ }
+}
+function rerenderModels() {
+  if (EDIT && $("tplEditDialog").open) editRedraw(EDIT); else if (S.data) rerenderKeepFocus();
+}
 async function refreshModels() {
   try {
     S.models = await api("POST", "/api/models/refresh", {});
-    rerenderKeepFocus();
+    if (S.models.opencode_status !== "loading") S.modelsFresh = true;  // forced and already done
+    rerenderModels();
     if (modelsLoading(S.models)) pollModels();
-  } catch (e) { toast("모델 목록 요청 실패: " + e.message); }
+  } catch (e) { S.modelsAutoDone = true; toast("모델 목록 요청 실패: " + e.message); }  // no list to wait for: show the warning
 }
 function setModel(spec, v) {
   if (v === undefined) delete spec.model; else spec.model = v;
   changed();
 }
-function kindSelect(spec) {
+function kindSelect(spec, cx = TAB_CX) {
   return h("select", { "aria-label": "종류", onchange: (e) => {
       spec.kind = e.target.value; delete spec.model; typing.delete(spec);
       if (spec.kind !== "opencode") delete spec.primary_agent;  // opencode-only
       if (spec.kind !== "claude") delete spec.effort;  // claude-only
       const ok = permModes(spec);
       if (spec.permission && !ok.includes(spec.permission)) delete spec.permission;  // modes of the old kind do not apply
-      changed(); } },
+      cx.changed(); } },
     S.models.kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
 }
 const PERMS = ["ask", "edit", "auto", "readonly", "bypass"];
@@ -1847,7 +1921,7 @@ function permHelp(spec, dflt) {
   return permKind(spec) ? PERM_HELP[spec.permission || dflt]
     : spec.kind + "는 시작 옵션으로 권한을 지정할 수 없어, " + spec.kind + " 설정 파일의 권한을 따릅니다.";
 }
-function permSelect(spec, dflt, perms = PERMS) {
+function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
   const modes = permModes(spec);
   if (!modes.length || modes.length === 1 && spec.kind === "opencode") {
     // nothing (or only auto) to choose; a leftover unsupported value stays visible so it can be cleared
@@ -1859,7 +1933,7 @@ function permSelect(spec, dflt, perms = PERMS) {
           if (v === "auto" && !confirm("--auto는 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인합니다. 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행할 수 있습니다. 설정할까요?")) {
             e.target.value = spec.permission || ""; return;
           }
-          if (v) spec.permission = v; else delete spec.permission; changed(); } },
+          if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
       h("option", { value: "" }, "(" + (spec.kind || "claude") + " 설정 파일)"),
       oc ? h("option", { value: "auto", selected: spec.permission === "auto" }, "auto") : null,
       left ? h("option", { value: spec.permission, selected: true }, spec.permission + " (적용 안 됨)") : null);
@@ -1869,7 +1943,7 @@ function permSelect(spec, dflt, perms = PERMS) {
       if (v === "bypass" && !confirm("bypass는 모든 권한 확인을 건너뜁니다. 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행합니다. 설정할까요?")) {
         e.target.value = spec.permission || ""; return;
       }
-      if (v) spec.permission = v; else delete spec.permission; changed(); } },
+      if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
     h("option", { value: "" }, "(기본 " + dflt + ")"),
     // keep an unsupported current value visible so the check error can point at it
     [...new Set([...perms, ...(spec.permission ? [spec.permission] : [])])].map((p) => h("option", { value: p, selected: p === spec.permission }, p)));
@@ -2230,30 +2304,55 @@ function renderOrch(tname, t) {
   return card;
 }
 
+// member parts shared by the tab screen and the template editor. cx: { changed, mark(path), base, taken(name),
+// rename(from, to, isShell), remove(name, isShell), roleBtn(name) } — the tab screen's cx is tabCx() below.
+function tabCx(tname, t) {
+  return { changed: () => changed(), mark: markFor, base: "tabs." + tname + ".agents.",
+    taken: (nv) => allMembers(S.data).some((m) => m.name === nv),
+    rename: (from, to, isShell) => {
+      if (isShell) { t.shells = renameKey(t.shells, from, to); renameMember(from, to); }
+      else { t.agents = renameKey(t.agents, from, to); renameMember(from, to, true); }
+      changed(); },
+    remove: (name, isShell) => { if (dropSteps([name])) { delete (isShell ? t.shells : t.agents)[name]; changed(); } },
+    roleBtn: roleButton };
+}
+function agentCard(name, spec, cx) {
+  const base = cx.base + name;
+  const row = (label, ctl, field) => h("div", { class: "arow" }, h("span", {}, label, cx.mark(base + "." + field)), ctl);
+  return h("div", { class: "acard" },
+    h("div", { class: "ahead" }, h("span", { class: "dot agent" }), cx.mark(base),
+      h("input", { value: name, "aria-label": "이름", title: "창 이름. flow 단계와 hctrl send <이름>에서 씁니다", onchange: (e) => {
+        const nv = e.target.value.trim();
+        if (!NAME_RE.test(nv)) { e.target.value = name; toast("이름: 소문자로 시작, 소문자/숫자/_- 32자 이하"); return; }
+        if (nv !== name && cx.taken(nv)) { e.target.value = name; toast("이미 있는 이름입니다"); return; }
+        cx.rename(name, nv, false); } }),
+      h("button", { class: "danger", title: "삭제", onclick: () => cx.remove(name, false) }, "✕")),
+    row("역할", h("input", { value: spec.role || "", placeholder: "한 줄 역할 (예: 코드 작성, 테스트 코드, 문서)", "aria-label": "역할",
+      title: "orchestrator가 일을 나눌 때 보는 한 줄입니다. 보고·질문 방식은 hctrl이 자동으로 넣습니다", onchange: (e) => {
+      const v = e.target.value.trim(); if (v) spec.role = v; else delete spec.role; cx.changed(); } }), "role"),
+    row("종류", kindSelect(spec, cx), "kind"),
+    row("모델", modelControl(spec, (v) => { if (v === undefined) delete spec.model; else spec.model = v; cx.changed(); }, cx), "model"),
+    (spec.kind || "claude") === "claude" ? row("effort", effortControl(spec, cx), "effort") : null,
+    spec.kind === "opencode" ? row("주 agent", agentControl(spec, cx), "primary_agent") : null,
+    row("권한", permSelect(spec, "edit", PERMS, cx), "permission"),
+    cx.roleBtn(name));
+}
+function shellRow(name, cx) {
+  return h("div", { class: "shell-row" }, h("span", { class: "dot shell" }),
+    h("input", { value: name, style: "width:160px", "aria-label": "쉘 이름", onchange: (e) => {
+      const nv = e.target.value.trim();
+      if (!NAME_RE.test(nv)) { e.target.value = name; toast("이름: 소문자로 시작, 소문자/숫자/_- 32자 이하"); return; }
+      if (nv !== name && cx.taken(nv)) { e.target.value = name; toast("이미 있는 이름입니다"); return; }
+      cx.rename(name, nv, true); } }),
+    h("span", { class: "muted small" }, "bash 창"),
+    h("button", { class: "danger", title: "삭제", onclick: () => cx.remove(name, true) }, "✕"));
+}
 function renderAgents(tname, t) {
   t.agents = t.agents && typeof t.agents === "object" ? t.agents : {};
+  const cx = tabCx(tname, t);
   const cards = Object.keys(t.agents).map((name) => {
     if (!t.agents[name] || typeof t.agents[name] !== "object") t.agents[name] = {};
-    const spec = t.agents[name];
-    const base = "tabs." + tname + ".agents." + name;
-    const row = (label, ctl, field) => h("div", { class: "arow" }, h("span", {}, label, markFor(base + "." + field)), ctl);
-    return h("div", { class: "acard" },
-      h("div", { class: "ahead" }, h("span", { class: "dot agent" }), markFor(base),
-        h("input", { value: name, "aria-label": "이름", title: "창 이름. flow 단계와 hctrl send <이름>에서 씁니다", onchange: (e) => {
-          const nv = e.target.value.trim();
-          if (!NAME_RE.test(nv)) { e.target.value = name; toast("이름: 소문자로 시작, 소문자/숫자/_- 32자 이하"); return; }
-          if (nv !== name && allMembers(S.data).some((m) => m.name === nv)) { e.target.value = name; toast("이미 있는 이름입니다"); return; }
-          t.agents = renameKey(t.agents, name, nv); renameMember(name, nv, true); changed(); } }),
-        h("button", { class: "danger", title: "삭제", onclick: () => { if (dropSteps([name])) { delete t.agents[name]; changed(); } } }, "✕")),
-      row("역할", h("input", { value: spec.role || "", placeholder: "한 줄 역할 (예: 코드 작성, 테스트 코드, 문서)", "aria-label": "역할",
-        title: "orchestrator가 일을 나눌 때 보는 한 줄입니다. 보고·질문 방식은 hctrl이 자동으로 넣습니다", onchange: (e) => {
-        const v = e.target.value.trim(); if (v) spec.role = v; else delete spec.role; changed(); } }), "role"),
-      row("종류", kindSelect(spec), "kind"),
-      row("모델", modelControl(spec, (v) => setModel(spec, v)), "model"),
-      (spec.kind || "claude") === "claude" ? row("effort", effortControl(spec), "effort") : null,
-      spec.kind === "opencode" ? row("주 agent", agentControl(spec), "primary_agent") : null,
-      row("권한", permSelect(spec, "edit"), "permission"),
-      roleButton(name));
+    return agentCard(name, t.agents[name], cx);
   });
   return h("div", { class: "card k agent" }, h("h3", {}, h("span", { class: "dot agent" }), h("span", { class: "kname" }, "작업 agent"),
       h("span", { class: "muted small" }, cards.length + "개"), h("span", { class: "grow" }),
@@ -2267,14 +2366,8 @@ function renderAgents(tname, t) {
 
 function renderShells(tname, t) {
   t.shells = t.shells && typeof t.shells === "object" ? t.shells : {};
-  const rows = Object.keys(t.shells).map((name) => h("div", { class: "shell-row" }, h("span", { class: "dot shell" }),
-    h("input", { value: name, style: "width:160px", "aria-label": "쉘 이름", onchange: (e) => {
-      const nv = e.target.value.trim();
-      if (!NAME_RE.test(nv)) { e.target.value = name; toast("이름: 소문자로 시작, 소문자/숫자/_- 32자 이하"); return; }
-      if (nv !== name && allMembers(S.data).some((m) => m.name === nv)) { e.target.value = name; toast("이미 있는 이름입니다"); return; }
-      t.shells = renameKey(t.shells, name, nv); renameMember(name, nv); changed(); } }),
-    h("span", { class: "muted small" }, "bash 창"),
-    h("button", { class: "danger", title: "삭제", onclick: () => { if (dropSteps([name])) { delete t.shells[name]; changed(); } } }, "✕")));
+  const cx = tabCx(tname, t);
+  const rows = Object.keys(t.shells).map((name) => shellRow(name, cx));
   return h("div", { class: "card k shell" }, h("h3", {}, h("span", { class: "dot shell" }), h("span", { class: "kname" }, "쉘 창"),
       h("span", { class: "muted small" }, "(선택)"), h("span", { class: "grow" }),
       h("button", { onclick: () => { newShell(t); changed(); } }, "+ 쉘")),
@@ -2790,6 +2883,7 @@ async function editRole(name) {
 }
 
 boot();
+loadModels();
 </script>
 </body>
 </html>
