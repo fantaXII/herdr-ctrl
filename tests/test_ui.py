@@ -679,11 +679,52 @@ def test_failed_model_list_is_not_kept_and_can_be_retried(tmp_path):
     s = _model_server(tmp_path, lambda: results.pop(0))
     try:
         m = s.models(wait=5)
-        assert m["opencode_status"] == "failed" and m["opencode"] == {}
+        assert m["opencode_status"] == "failed" and m["opencode"] == {} and m["opencode_failed"] is True
         assert not s.models_cache_path().exists()
         s.refresh_models(force=True)
         m = s.models(wait=5)
-        assert m["opencode_status"] == "ready" and "anthropic" in m["opencode"]
+        assert m["opencode_status"] == "ready" and "anthropic" in m["opencode"] and m["opencode_failed"] is False
+    finally:
+        s.httpd.server_close()
+
+
+def test_failed_reload_keeps_the_old_list_but_says_it_failed(tmp_path):
+    """A reload that yields nothing leaves the older list "ready" (usable) yet flagged, so the page does not present
+    it as a freshly received list that lacks the configured model."""
+    results = [{"zai": ["zai/glm-5.3"]}, {}, {"zai": ["zai/glm-5.3", "zai/new"]}]
+    s = _model_server(tmp_path, lambda: results.pop(0))
+    try:
+        assert s.models(wait=5)["opencode_failed"] is False
+        s.refresh_models(force=True)
+        m = s.models(wait=5)
+        assert m["opencode_status"] == "ready" and m["opencode"] == {"zai": ["zai/glm-5.3"]} and m["opencode_failed"] is True
+        s.refresh_models(force=True)
+        m = s.models(wait=5)
+        assert "zai/new" in m["opencode"]["zai"] and m["opencode_failed"] is False
+    finally:
+        s.httpd.server_close()
+
+
+def test_partial_provider_list_does_not_replace_a_fuller_one(tmp_path, monkeypatch):
+    """opencode without its auth file lists only opencode + github-copilot: a non-forced load that lost providers is
+    retried once, then ignored (old list kept, flagged, not cached); ↻ (force) takes the new list."""
+    monkeypatch.setattr(ui_mod, "MODELS_RETRY_S", 0)
+    full = {"zai": ["zai/a"], "opencode": ["opencode/x"], "github-copilot": ["github-copilot/g"]}
+    partial = {"opencode": ["opencode/x"], "github-copilot": ["github-copilot/g"]}
+    results = [full, partial, partial, partial, full]
+    s = _model_server(tmp_path, lambda: results.pop(0))
+    try:
+        assert set(s.models(wait=5)["opencode"]) == set(full)
+        s.refresh_models(force=False)  # ready: no-op; reload via the loader directly, as a TTL expiry would
+        s._oc_status = "loading"; s._load_models(False)  # partial, partial (retry) -> kept
+        m = s.models(wait=0)
+        assert set(m["opencode"]) == set(full) and m["opencode_failed"] is True and m["opencode_status"] == "ready"
+        assert set(json.loads(s.models_cache_path().read_text())["providers"]) == set(full)  # not cached over
+        s._oc_status = "loading"; s._load_models(True)  # the user's ↻: accepted as is
+        m = s.models(wait=0)
+        assert set(m["opencode"]) == set(partial) and m["opencode_failed"] is False
+        s._oc_status = "loading"; s._load_models(False)  # a fuller list is always accepted
+        assert set(s.models(wait=0)["opencode"]) == set(full)
     finally:
         s.httpd.server_close()
 

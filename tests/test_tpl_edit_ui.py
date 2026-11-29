@@ -46,25 +46,39 @@ def test_rename_follows_flow_prompt_role_detail_and_one_liners():
 
 
 def plan(**kw):
-    a = {"value": "p/new", "listed": False, "typing": False, "status": "ready", "fresh": False, "autoStarted": False, "autoDone": False, **kw}
+    a = {"hasProvider": True, "value": "p/new", "listed": False, "typing": False, "status": "ready", "fresh": False, "autoStarted": False, "autoDone": False, **kw}
     return node(piece("ocModelPlan") + f"console.log(JSON.stringify(ocModelPlan({json.dumps(a)})));")
+
+
+def P(pending=False, auto=False, warn=False, failed=False):
+    return {"pending": pending, "auto": auto, "warn": warn, "failed": failed}
 
 
 @needs_node
 def test_model_plan_missing_value_refreshes_once_then_warns():
-    assert plan(listed=True) == {"pending": False, "auto": False, "warn": False}
-    assert plan(value="") == {"pending": False, "auto": False, "warn": False}
+    assert plan(listed=True) == P()
+    assert plan(value="") == P()
     assert plan(typing=True)["warn"] is False  # "직접 입력" is the user's choice
-    assert plan() == {"pending": True, "auto": True, "warn": False}  # stale list: one forced refresh
-    assert plan(autoStarted=True) == {"pending": True, "auto": False, "warn": False}  # asked already, answer pending: no second ask
-    assert plan(status="loading") == {"pending": True, "auto": False, "warn": False}  # loading: just wait
-    assert plan(fresh=True) == {"pending": False, "auto": False, "warn": True}  # a fresh list still lacks it
-    assert plan(autoStarted=True, autoDone=True) == {"pending": False, "auto": False, "warn": True}  # the refresh failed
+    assert plan() == P(pending=True, auto=True)  # stale list: one forced refresh
+    assert plan(autoStarted=True) == P(pending=True)  # asked already, answer pending: no second ask
+    assert plan(status="loading") == P(pending=True)  # loading: just wait
+    assert plan(fresh=True) == P(warn=True)  # a fresh list still lacks it
+    assert plan(autoStarted=True, autoDone=True) == P(warn=True)  # the refresh request failed
+
+
+@needs_node
+def test_model_plan_does_not_wait_for_what_cannot_arrive():
+    # a value without "provider/" is never in the list: warn at once, no pointless refresh
+    assert plan(value="qwen3.8-max", hasProvider=False) == P(warn=True)
+    # the last (re)load produced nothing (opencode missing/failing): the old list is no proof; say so, offer a retry
+    assert plan(failed=True) == P(warn=True, failed=True)
+    assert plan(failed=True, listed=True) == P()
+    assert plan(failed=True, status="loading") == P(pending=True)  # a retry in flight is just waited for
 
 
 def test_page_has_the_editor_and_model_texts():
     for text in ("⟳ 모델 목록 불러오는 중…", "⚠ 목록에 없는 모델", "ⓘ 이름을 바꾸면 flow 단계·prompt·역할 상세 속 이름도 같이 바뀝니다.",
-                 "← 멤버로 돌아가기", '["basic", "기본"], ["members", "멤버"], ["flows", "flow"]', "loadModels();"):
+                 "← 멤버로 돌아가기", '["basic", "기본"], ["members", "멤버"], ["flows", "flow"]', "loadModels();", "모델 목록을 새로 받지 못해 확인할 수 없습니다 (opencode models 실패 또는 일부만 출력)"):
         assert text in SRC, text
     assert '["roles", "역할 상세"]' not in SRC  # the role details open from each member now
     for fn in ("agentCard", "shellRow", "tabCx"):  # the tab screen and the editor share these

@@ -1223,6 +1223,7 @@ async function saveTpl(o, overwrite) {
 const TPL_MEMBER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 let EDIT = null;  // the template being edited while its window is open (model list refreshes redraw it)
 function openEditTpl(t) {
+  if (!S.models) { loadModels(); toast("모델 목록을 불러오는 중입니다. 잠시 뒤 다시 눌러 주세요."); return; }  // the member cards need it
   const o = { scope: t.scope, orig: t.name, name: t.name, description: t.description || "", tab: clone(t.tab || {}), flows: clone(t.flows || {}),
     roles: clone(t.roles || {}), old: t, section: "basic", step: "edit", err: "" };
   o.tab.agents = o.tab.agents || {}; o.tab.shells = o.tab.shells || {};
@@ -1754,11 +1755,16 @@ const TAB_CX = { changed: () => changed() };
 // opencode model shown for a configured value: a value missing from the list is not a text box right away. While the
 // list is loading, or until one forced refresh has been tried on this page, it stays a select ("pending"); only a list
 // that is fresh (or a refresh already tried) and still lacks it is a text box with a warning.
-function ocModelPlan(a) {  // a: {value, listed, typing, status, fresh, autoStarted, autoDone}
+function ocModelPlan(a) {  // a: {value, listed, typing, status, fresh, autoStarted, autoDone, failed, hasProvider}
   const bad = !!a.value && !a.listed && !a.typing;
-  if (!bad) return { pending: false, auto: false, warn: false };
+  const none = { pending: false, auto: false, warn: false, failed: false };
+  if (!bad) return none;
+  // a value without "provider/" can never be in the list; a reload that produced nothing (opencode missing or
+  // failing) leaves an old list that nothing new could confirm: say so instead of waiting for a refresh
+  if (a.hasProvider === false) return { ...none, warn: true };
+  if (a.status !== "loading" && a.failed) return { ...none, warn: true, failed: true };
   const pending = a.status === "loading" || (!a.fresh && !a.autoDone);
-  return { pending, auto: pending && a.status !== "loading" && !a.autoStarted, warn: !pending };
+  return { pending, auto: pending && a.status !== "loading" && !a.autoStarted, warn: !pending, failed: false };
 }
 function modelControl(spec, onChange, cx = TAB_CX) {
   const kind = spec.kind || "claude";
@@ -1789,7 +1795,8 @@ function modelControl(spec, onChange, cx = TAB_CX) {
     const note = st === "loading" ? h("span", { class: "muted small" }, "모델 목록 불러오는 중…")
       : st === "failed" && !any ? h("button", { class: "link", onclick: refreshModels,
           title: "opencode models가 실패했거나 너무 오래 걸렸습니다" }, "목록을 불러오지 못했습니다 · 다시 시도") : null;
-    const plan = ocModelPlan({ value, listed, typing: typing.has(spec), status: st, fresh: !!S.modelsFresh, autoStarted: !!S.modelsAutoStarted, autoDone: !!S.modelsAutoDone });
+    const plan = ocModelPlan({ value, listed, typing: typing.has(spec), status: st, fresh: !!S.modelsFresh, autoStarted: !!S.modelsAutoStarted, autoDone: !!S.modelsAutoDone,
+      failed: !!S.models.opencode_failed, hasProvider: !!prov });
     if (plan.auto) { S.modelsAutoStarted = true; setTimeout(refreshModels, 0); }  // once per page
     if (plan.pending && prov) {  // keep showing the configured model while the list is (re)loading
       const names = Object.keys(providers).includes(prov) ? Object.keys(providers) : [...Object.keys(providers), prov];
@@ -1806,7 +1813,9 @@ function modelControl(spec, onChange, cx = TAB_CX) {
     }
     if (!any || typing.has(spec) || (value && !listed)) {
       const box = textBox("제공자/모델", any);
-      const warn = plan.warn ? h("span", { class: "small", style: "color:var(--err)" }, "⚠ 목록에 없는 모델") : null;
+      const warn = plan.warn ? h("span", { class: "small", style: "color:var(--err)" },
+        plan.failed ? "⚠ 모델 목록을 새로 받지 못해 확인할 수 없습니다 (opencode models 실패 또는 일부만 출력) · " : "⚠ 목록에 없는 모델",
+        plan.failed ? h("button", { class: "link", onclick: refreshModels }, "다시 시도") : null) : null;
       return note || warn ? h("div", {}, box, note, warn) : box;
     }
     const provSel = h("select", { "aria-label": "제공자", onchange: (e) => {
@@ -1851,22 +1860,28 @@ function pollModels() {
   if (modelPoll) return;
   modelPoll = setTimeout(async () => {
     modelPoll = null;
-    try {
-      const m = await api("GET", "/api/models");
-      const was = JSON.stringify(S.models);
-      setModels(m);
-      if ((S.data || EDIT) && JSON.stringify(m) !== was) rerenderModels();
-      if (modelsLoading(m)) pollModels();
-    } catch (e) { pollModels(); }
+    let m;
+    try { m = await api("GET", "/api/models"); } catch (e) { pollModels(); return; }  // only a failed request is retried
+    const was = JSON.stringify(S.models);
+    setModels(m);
+    try { if ((S.data || EDIT) && JSON.stringify(m) !== was) rerenderModels(); }
+    catch (e) { console.error("모델 목록 화면 갱신 실패", e); }  // a drawing error must not look like "still loading"
+    if (modelsLoading(m)) pollModels();
   }, 2000);
 }
 function setModels(m) {  // a list that finished loading while this page watched is a fresh one
   if (S.models && S.models.opencode_status === "loading" && m.opencode_status !== "loading") S.modelsFresh = true;
   S.models = m;
 }
-async function loadModels() {  // page start, whatever screen comes first
+async function loadModels(tries = 0) {  // page start, whatever screen comes first
   if (S.models) return;
-  try { setModels(await api("GET", "/api/models")); if (modelsLoading(S.models)) pollModels(); rerenderModels(); } catch (e) { /* the project screen asks again */ }
+  let m;
+  try { m = await api("GET", "/api/models"); }
+  catch (e) { if (tries < 3) setTimeout(() => loadModels(tries + 1), 3000); return; }  // the project screen asks again too
+  if (S.models) return;  // the project screen got there first
+  setModels(m);
+  if (modelsLoading(S.models)) pollModels();
+  try { rerenderModels(); } catch (e) { console.error("모델 목록 화면 갱신 실패", e); }
 }
 function rerenderModels() {
   if (EDIT && $("tplEditDialog").open) editRedraw(EDIT); else if (S.data) rerenderKeepFocus();

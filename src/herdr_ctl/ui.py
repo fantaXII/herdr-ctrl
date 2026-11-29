@@ -46,6 +46,7 @@ INTEGRATIONS_TTL_S = 15.0
 OPENCODE_TIMEOUT_S = 60
 AGENTS_TIMEOUT_S = 90      # `opencode agent list` prints thousands of lines and takes 12-20 s
 MODELS_TTL_S = 24 * 3600   # the opencode model list cached on disk (refresh button in the page)
+MODELS_RETRY_S = 3         # a non-forced load that lost providers is repeated once after this long
 MODELS_WAIT_S = 0.5        # a request waits this long for a list still loading (the page polls after)
 CLAUDE_MODELS = ["opus", "sonnet", "haiku"]
 # importlib.resources: works from a package dir and from inside hctrl.pyz alike
@@ -158,6 +159,7 @@ class UIServer:
         # opencode model list: loaded in the background (idle → loading → ready | failed)
         self._oc: dict[str, list[str]] = {}
         self._oc_status = "idle"
+        self._oc_failed = False  # the last (re)load produced nothing: a kept older list is then not a fresh one
         self._oc_done = threading.Event()
         # an injected model loader (tests) without an agent loader must not spawn the real opencode
         self._agents_fn = agents or (opencode_agents if models is None else (lambda: []))
@@ -283,16 +285,28 @@ class UIServer:
                     pass
             self._oc_status = "loading"
             self._oc_done.clear()
-        threading.Thread(target=self._load_models, daemon=True).start()
+        threading.Thread(target=self._load_models, args=(force,), daemon=True).start()
 
-    def _load_models(self) -> None:
-        try:
-            got = self._models()
-        except Exception:
-            got = {}
+    def _load_models(self, force: bool = False) -> None:
+        def run() -> dict:
+            try:
+                return self._models()
+            except Exception:
+                return {}
+        got = run()
+        old = self._oc
+        # `opencode models` prints only the providers it can see: started without its auth file (another
+        # HOME / XDG_DATA_HOME, a locked file) it lists just opencode + github-copilot. A load that LOST providers
+        # is repeated once; if it still lost them, the older list stays (and is not cached over) unless the user
+        # asked for this refresh (↻), which takes opencode's word.
+        if got and old and not force and not set(old) <= set(got):
+            time.sleep(MODELS_RETRY_S)
+            got = run()
+            if got and not set(old) <= set(got):
+                got = {}
         with self._lock:
             if got:
-                self._oc, self._oc_status = got, "ready"
+                self._oc, self._oc_status, self._oc_failed = got, "ready", False
                 try:
                     p = self.models_cache_path()
                     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -303,6 +317,7 @@ class UIServer:
                     pass
             else:  # failed: keep an older list if there is one; never cache an empty result
                 self._oc_status = "ready" if self._oc else "failed"
+                self._oc_failed = True
             self._oc_done.set()
 
     # ---- opencode primary agent list (same pattern as the model list, own cache file)
@@ -356,7 +371,7 @@ class UIServer:
         if self._oc_agents_status == "idle":
             self.refresh_agents()
         return {"kinds": list(AGENT_KINDS), "claude": CLAUDE_MODELS, "opencode": self._oc,
-                "opencode_status": self._oc_status, "opencode_agents": list(self._oc_agents),
+                "opencode_status": self._oc_status, "opencode_failed": self._oc_failed, "opencode_agents": list(self._oc_agents),
                 "opencode_agents_status": self._oc_agents_status}
 
     def templates_api(self, method: str, rest: list[str], body: Any) -> Any:
