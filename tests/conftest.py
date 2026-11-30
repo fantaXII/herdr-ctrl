@@ -1,5 +1,7 @@
+import os
 import re
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -54,8 +56,30 @@ def always_found(_):
     return "/usr/bin/x"
 
 
+def _real_opencode_service_url() -> str | None:
+    """The URL of the opencode service the USER is running (read before any test changes the environment). Tests must
+    never reach it: 22 sessions of a test run once ended up in the user's real opencode (titles 'hctrl o1', ...)."""
+    import json
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    try:
+        url = json.loads((Path(base) / "opencode" / "service.json").read_text()).get("url")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return url.rstrip("/") if isinstance(url, str) and url else None
+
+
+REAL_OPENCODE_SERVICE = _real_opencode_service_url()
+
+
+def _same_service(url: str, real: str) -> bool:
+    from urllib.parse import urlsplit
+    a, b = urlsplit(url), urlsplit(real)
+    return a.hostname in ("127.0.0.1", "localhost", "::1") and b.hostname in ("127.0.0.1", "localhost", "::1") \
+        and (a.port or 80) == (b.port or 80)
+
+
 @pytest.fixture(autouse=True)
-def isolate(tmp_path, monkeypatch):
+def isolate(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HC_CONFIG_HOME", str(tmp_path / "cfghome"))
     monkeypatch.setattr(project_mod, "STATE_HOME_OVERRIDE", tmp_path / "statehome")
     monkeypatch.setenv("HC_HOOK_GRACE_S", "0")
@@ -63,7 +87,14 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_SETTLE_S", "0")
     monkeypatch.setenv("HC_LATE_RESULT_S", "0")  # runner: no extra watch for a result that is late (tests opt in)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))  # never read real transcripts
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))  # never read the real opencode db
+    for var, sub in (("XDG_DATA_HOME", "xdg-data"), ("XDG_STATE_HOME", "xdg-state"), ("XDG_CACHE_HOME", "xdg-cache")):
+        monkeypatch.setenv(var, str(tmp_path / sub))  # never read the real opencode db/service.json/cache
+    # The live tests start a real herdr (its sockets live under XDG_CONFIG_HOME, which must stay short: sun_path holds ~107
+    # bytes) and stop it from a module-scoped fixture after the test's environment is undone, so they keep the real
+    # config home (their own session names, no opencode involved). Every other test gets an empty one.
+    if request.node.get_closest_marker("live") is None and "test_live" not in request.node.nodeid:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    _block_the_real_opencode_service(monkeypatch)
     # actor = own env only: pytest itself may run inside a herdr pane
     monkeypatch.setattr(orchestrator_mod, "_ancestor_envs", lambda max_depth=30: iter(()))
     from herdr_ctl import oc2bridge
@@ -75,6 +106,29 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_STALL_WATCH_S", "0")
     for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_SESSION", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HC_ACTOR_PANE", "HC_PROJECT"):
         monkeypatch.delenv(k, raising=False)
+
+
+def _block_the_real_opencode_service(monkeypatch) -> None:
+    """No test may start an opencode service or talk to the user's real one. A test of the 2.x paths brings its own fake
+    service (own XDG_STATE_HOME + service.json) and, to test the start itself, passes its own `run`."""
+    import urllib.request
+    from herdr_ctl import oc2
+    real_ensure = oc2.ensure_service
+
+    def no_real_start(*a, **k):
+        raise oc2.OcError("테스트에서는 실제 opencode service start를 실행하지 않습니다 (fake 서비스를 쓰거나 run을 넘기세요)")
+
+    def guarded_ensure(binary=None, run=None, sleep=time.sleep):
+        return real_ensure(binary, run or no_real_start, sleep)
+    monkeypatch.setattr(oc2, "ensure_service", guarded_ensure)
+    real_urlopen = urllib.request.urlopen
+
+    def guarded_urlopen(req, *a, **k):
+        url = getattr(req, "full_url", req)
+        if REAL_OPENCODE_SERVICE and isinstance(url, str) and _same_service(url, REAL_OPENCODE_SERVICE):
+            raise AssertionError(f"a test reached the user's real opencode service: {url}")
+        return real_urlopen(req, *a, **k)
+    monkeypatch.setattr(urllib.request, "urlopen", guarded_urlopen)
 
 
 def make_project(tmp_path: Path, text: str = SAMPLE, name: str = "projA") -> Project:

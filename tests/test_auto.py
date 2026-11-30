@@ -232,7 +232,17 @@ def test_late_answers_still_count_against_the_budget_and_scope(actx):
         ua.answer(actx, AGENT_X1, q["id"], "allow")  # a work agent still cannot answer
     ua.answer(actx, ORCH_X, q["id"], "allow")
     t.join(5)
-    assert decision(box["out"])["behavior"] == "allow" and ua.read_mode(actx.project, "X")["used"]["answers"] == 1
+    assert decision(box["out"])["behavior"] == "allow"
+    # The one answer used up the budget (answers=1). The interval ends at the next effective_mode() call, and the hook's wait
+    # loop may make that call before or after the test reads the state: the count is in the live state or in the record of
+    # the interval that just ended. Either way it is exactly one answer, and nothing else spent it.
+    st = ua.read_mode(actx.project, "X")
+    if st.get("interval"):
+        used = st["used"]
+    else:
+        assert st["mode"] == "off" and "답변 횟수 1회 소진" in st["ended"]["reason"]
+        used = st["ended"]["prev"]["used"]
+    assert used["answers"] == 1 and used.get("steps", 0) == 0
 
 
 def test_late_wait_ends_when_a_person_handles_the_dialog(actx):
