@@ -283,3 +283,49 @@ hctrl이 1.x에 주는 것(`config.agent_args`, `up.py`): `-m <제공자/모델>
 - 프로젝트 `permission.bash: ask`(= `shell ask`)인데 세션이 `shell * allow`이면 `echo`가 **대화상자 없이 실행**됐다(`p0a.txt`, `ctl1~4.txt`).
 - 반대로 프로젝트가 allow이고 세션이 `ask`인 경우는 E4(세션 ask가 대화상자)에서 확인(프로젝트 설정은 ask였으므로 엄밀한 반대 조합은 아님, **확인 못 함**).
 - agent 정의(`agent.probe2.model`=GLM-4.7)와 세션 `model`(GLM-4.5-Air)이 다르면 세션 값이 이겼다.
+
+## F. 구현 결과와 P3 live 확인
+
+P1(`oc2.py`, v2.20.0)과 P2(`oc2bridge.py`)로 구현했고, P3에서 실제 환경으로 종합 확인했다(2026-11-30, opencode 2.4.3, herdr 0.9.5).
+
+### F1. 구현 방식 요약
+| 영역 | 구현 |
+|---|---|
+| 버전 분기 | `ocadapter.detect()`의 major==2면 2.x 경로. 1.x 경로는 그대로 |
+| 시작(P1) | 서비스 확인/기동(`opencode service start`, `service.json`을 읽어 직접 HTTP, Basic `opencode:<password>`) → `POST /api/session`(location, title, agent, model, permissions) → `PUT …/instructions/entries/hctrl-brief` → `opencode -s <세션 ID>`. 세션 ID는 sessions.json에 저장(agent 식별자이자 재시작 키) |
+| 권한(P1) | 세션 permissions: ask/edit/readonly/auto·bypass 매핑. auto·bypass는 `* allow` 뒤에 2.x 기본 보호 규칙(`.env` ask 등)을 다시 붙임(E의 실측: 세션 `* allow`가 기본 규칙을 덮어씀). orchestrator는 끝에 `hctrl auto on*` 계열 ask 4개 |
+| 이어가기(P1) | 같은 세션 ID로 재접속하며 권한(PATCH)·brief·agent·모델을 새 설정으로 갱신(실패는 경고) |
+| 무인 모드(P2) | 프로젝트별 bridge(`hctrl _oc2-bridge`): 서비스 SSE 구독 → 이 프로젝트 작업 agent 세션의 요청만 → `hctrl _oc-hook`(공통 판단) → REST `once`/`reject`(+message), form `answer`/`DELETE`. `always` 미사용, 404/409는 사람이 먼저 처리한 것으로 기록 |
+| bridge 수명 | agent 시작·`hctrl auto on`·watch 60초 점검에서 멱등하게 띄움. flock + pid/proc_start로 프로젝트당 1개, 설치 버전이 바뀌면 교체, 일이 없으면 종료 |
+| 보조 | agent 목록(`/api/agent` 또는 `debug agents`), LLM 오류 기록(`<agent>-llm.json`), 진행 감지 화면 마스크(2.x), check/status 문구, UI 권한 선택칸 |
+
+### F2. P3 live 확인 결과
+환경: XDG 분리 + PATH 앞 2.4.3 링크 + 버리는 herdr 세션(`hctrl-oc2p3`), orchestrator(claude haiku, `hctrl`은 이 저장소의 개발 소스를 실행하는 shim) + 2.x 작업 agent, 별도 탭에 opencode 2.x orchestrator.
+
+| 항목 | 결과 | 근거 |
+|---|---|---|
+| orchestrator(claude)가 직접 답하는 경로: bash 승인 | **성공** | agent 요청 → `q0001`(권한) → x-orch가 `hctrl answer q0001 allow`(`answered_by: x-orch`) → bridge `응답 once` → 명령 실행 |
+| 같은 경로: 질문 | **성공** | `q0002`(선택) → x-orch가 첫 선택지 `red`로 답 → bridge `응답 답변` → agent 진행 |
+| `answer` 모드 | **성공** | 권한 요청은 질문이 만들어지지 않고 화면 승인 창이 남음(사람이 Enter로 Allow once → 실행), 질문은 `hctrl pending`에 올라옴 |
+| 무인 모드 off | **성공** | 요청이 화면에 남고 `hctrl pending` 없음, bridge 로그 줄 수 변화 없음 |
+| flow(`hctrl run`) | **성공** | 2.x 작업 agent 한 단계, 6초, 결과 파일 `flow ok` |
+| 서비스 재시작(`service stop/start`) 뒤 재접속 | **성공** | 로그 `스트림 끊김 … 503`(서비스 기동 중) 한 번 뒤 재접속, 이후 승인 요청이 `q0004`로 처리됨. TUI도 서비스 재시작 뒤 계속 동작 |
+| bridge 교체 | **성공** | 기록된 버전을 바꾼 뒤 `ensure_bridge` → 이전 프로세스 종료(`bridge 끝`) 뒤 새 프로세스 시작, 이전 pid는 사라짐 |
+| 2.x orchestrator의 `hctrl auto on` 확인창 | **성공** | opencode orchestrator가 `hctrl auto on approve --for 1h`를 실행하자 `△ Permission required`가 뜸(권한 `edit`/`readonly` 계열 세션의 ask 규칙). Esc로 거부, 무인 모드는 켜지지 않음 |
+| LLM 오류 이벤트의 실제 payload | **성공(인증 오류)** | 격리 DB에 잘못된 키를 활성화하고 요청 → `session.step.failed`·`session.execution.failed`의 `error`가 `{"type":"provider.auth","message":"token expired or incorrect","status":401,"response":{"body":…}}`. bridge가 `{"type":"error","name":"provider.auth","statusCode":401}`로 기록하고 `OpenCodeV2.llm_status`가 `("auth", "provider.auth 401 token expired or incorrect")`로 해석. 사용자 Esc 중단은 `{"type":"aborted","message":"Step interrupted"}`로 기록되고 `llm_status`는 None |
+
+### F3. live에서 알게 된 것
+- **LLM 오류가 난 2.x agent는 herdr에서 `blocked`로 보인다**(오류 후 `agent get`이 blocked, `herdr agent prompt`가 `agent_blocked`로 거부). herdr의 TUI plugin이 세션 오류를 blocked로 취급하기 때문으로 보이며(plugin 소스: `session.error` → blocked), 1.x용 plugin과 같은 로직이다. hctrl은 이를 승인 대기와 구분하지 못한다. 다음 턴이 시작되면(화면에서 입력) 풀리는지는 확인하지 못했다.
+- 존재하지 않는 모델로 전환하면 서버 이벤트 없이 TUI가 `(unavailable)`로 표시만 한다(오류 이벤트로 잡히지 않음).
+- 서비스 재시작 직후 이벤트 스트림 접속은 `503`을 한 번 받는다(백오프 1초로 해결).
+- `session.execution.failed`와 `session.step.failed`가 거의 동시에 둘 다 와서 기록이 두 줄 생긴다(해석에는 영향 없음).
+- 인증 파일(`auth.json`)을 바꿔도 이미 가져온 자격 증명(DB의 `credential`)은 바뀌지 않는다. 오류를 일으키려면 `POST /api/credential`(`value: {"type":"key","key":…}`, `activate`)로 새 자격 증명을 활성화해야 한다.
+- 새 hctrl 소스를 쓰는 orchestrator 창을 만들려면 PATH 앞에 `hctrl` shim이 있는 환경에서 herdr 서버를 띄우면 된다(pane이 서버의 환경을 물려받음).
+
+### F4. 확인 못 한 것
+- LLM 오류가 아닌 429/5xx(재시도 가능) 이벤트 실물, `session.retry.scheduled`의 실제 발생(스키마 기준으로만 기록).
+- opencode orchestrator가 `auto`/`bypass` 권한일 때 ask 규칙이 살아 있는지 live(P0의 `* allow` + 뒤의 ask 규칙 실측과 단위 테스트로만 확인; 이 경우 hctrl은 `hctrl auto on`을 거부).
+- `hctrl auto on` 확인창을 사용자가 허용했을 때의 전체 흐름(허용하면 무인 모드가 켜짐은 1.x와 같은 코드).
+- 다중 선택 질문과 질문 거절(`DELETE form`)의 bridge 경유 live(REST는 E5에서, bridge 로직은 단위 테스트로 확인).
+- 서비스가 비정상 종료되어 `service.json`이 남은 경우(재시작으로 복구하는 코드는 단위 테스트만).
+- 2.4.3 이외 버전.

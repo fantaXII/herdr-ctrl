@@ -571,3 +571,18 @@ def test_sigterm_ends_a_bridge_that_is_blocked_reading_the_stream(env, monkeypat
         signal.signal(signal.SIGTERM, old)
     assert e.value.code == 0 and env.connections == 1
     assert oc2bridge.bridge_info(env.project) is None and "bridge 끝" in oc2bridge.log_path(env.project).read_text()
+
+
+def test_llm_payloads_as_seen_live_on_2_4_3(env):
+    """The real events (P3 live): an auth failure arrives twice (step and execution), a user's Esc is `aborted`."""
+    auth = {"type": "provider.auth", "message": "token expired or incorrect", "status": 401,
+            "response": {"body": "{\"error\":{\"code\":\"401\",\"message\":\"token expired or incorrect\"}}"}}
+    ad = oa.OpenCodeV2()
+    drive(env, [{"type": "session.step.failed", "data": {"sessionID": "ses_w1", "assistantMessageID": "msg_1", "error": auth,
+                                                         "snapshot": "9e0f", "files": []}},
+                {"type": "session.execution.failed", "data": {"sessionID": "ses_w1", "error": auth}}])
+    assert ad.llm_status(env.project, "w1", 0) == ("auth", "provider.auth 401 token expired or incorrect")
+    assert len(json.loads(ad.llm_path(env.project, "w1").read_text())["events"]) == 2  # both are kept; the reading is the same
+    drive(env, [{"type": "session.step.failed", "data": {"sessionID": "ses_w2", "assistantMessageID": "msg_2",
+                                                         "error": {"type": "aborted", "message": "Step interrupted"}}}])
+    assert ad.llm_status(env.project, "w2", 0) is None  # the user pressed Esc: nothing for the auto-resume to do
