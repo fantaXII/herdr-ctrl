@@ -558,6 +558,7 @@ def say(project, text: str) -> None:
     log_line(project, text)
 
 
+BRIDGE_CHECK_S = 60.0  # how often watch makes sure the opencode 2.x bridge runs (and is the installed version)
 MENU_COMMANDS = {"c": ["changes"], "t": ["status"], "p": ["pending"]}
 HELP = """\
 [hctrl] _hc 메뉴 도움말 — 맨 위 '대상'이 지금 고른 탭입니다. 키는 그 탭에만 적용됩니다.
@@ -1057,6 +1058,7 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
     update_seen, update_at = None, -UPDATE_POLL_S  # interactive _hc only: new-version notice (cache read, no network)
     upgrade_told: str | None = None
     prog_at = -1e9  # progress signal (PLAN 2-7): sample every HC_PROGRESS_S
+    bridge_at = -1e9  # opencode 2.x unattended mode: the project's bridge process is looked after every BRIDGE_CHECK_S
     while iterations is None or n < iterations:
         n += 1
         if keys is not None:
@@ -1080,6 +1082,15 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                     sync_mode_titles(Ctx(project, cfg_, h, st_))  # also notices an interval that ended by itself
             except (HerdrError, OSError):
                 pass
+        if time.monotonic() - bridge_at >= BRIDGE_CHECK_S:
+            bridge_at = time.monotonic()
+            try:
+                cfg_, _ = check_file(project.config_path)
+                if cfg_ is not None:
+                    from .oc2bridge import ensure_bridge
+                    ensure_bridge(Ctx(project, cfg_, h, State(project)))
+            except Exception as e:  # noqa: BLE001 - never stop watching for it
+                log_line(project, f"[hctrl watch] opencode 2.x bridge 점검 실패: {e}")
         sig2, changes, err = watch_once(project, h, sig)
         if menu is not None:
             menu.draw()  # header: target tab state and its pending changes

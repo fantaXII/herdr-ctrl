@@ -320,7 +320,8 @@ def test_up_starts_a_2x_agent_with_a_pre_made_session(v2, svc):
     # nothing of the 1.x arming: no OPENCODE_CONFIG line in the pane, no first prompt, no plugin files
     assert not any("OPENCODE_CONFIG" in str(c) for c in v2.h.calls)
     assert v2.h.agents["x2"].prompts == []
-    assert not (v2.project.secure_dir / "opencode").exists()
+    d = v2.project.secure_dir / "opencode"
+    assert not list(d.glob("*.json")) and not list(d.glob("*-plugin.js"))  # only the bridge's own lock file lives here
 
 
 def test_a_big_brief_becomes_a_pointer_to_a_file(v2, svc, monkeypatch, capsys):
@@ -419,8 +420,8 @@ def test_support_line_for_2x(tmp_path, monkeypatch):
     from herdr_ctl.project import Project
     monkeypatch.setattr(ocadapter, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "2.4.3", "major": 2})
     ok, text = ocadapter.support_line(Project("p", tmp_path))
-    assert ok is False and "기본 모드 지원, 무인 모드 미지원(예정)" in text and "2.4.3" in text
-    assert ocadapter.adapter_for(Project("p", tmp_path)) is None  # unattended mode stays refused
+    assert ok is True and text == "opencode 2.4.3: 무인 모드 지원 (2.x)"
+    assert isinstance(ocadapter.adapter_for(Project("p", tmp_path)), ocadapter.OpenCodeV2)  # P2: the bridge handles it
     cfg, _ = check_data({"session": "s", "tabs": {"T": {"orchestrator": "none", "agents": {"a": {"kind": "opencode"}}}}},
                         which=lambda k: "/bin/x")
     assert ocadapter.support_notes(cfg, Project("p", tmp_path)) == [text]  # shown without an orchestrator tab too

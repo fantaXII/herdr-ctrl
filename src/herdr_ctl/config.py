@@ -470,12 +470,12 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                       "무인 모드 탭의 orchestrator에는 bypass를 쓸 수 없습니다 (답변 저장소와 상한을 고칠 수 있음)")
             for m in agents:
                 if m.kind == "opencode" and m.permission == "auto":
-                    # --auto approves silently: no approval prompt ever reaches the hook/orchestrator
+                    # 1.x --auto / 2.x `*` allow approve silently: no approval prompt ever reaches the hook/bridge/orchestrator
                     c.err(f"{tpath}.agents.{m.name}.permission",
-                          "무인 모드 탭에서는 opencode auto(--auto)를 쓸 수 없습니다 (승인 창이 뜨지 않아 승인을 처리할 수 없음)")
+                          "무인 모드 탭에서는 opencode auto(1.x는 --auto, 2.x는 모두 허용 규칙)를 쓸 수 없습니다 (승인 창이 뜨지 않아 승인을 처리할 수 없음)")
             if orch is not None and orch.kind == "opencode" and orch.permission == "auto":
                 c.err(f"{tpath}.orchestrator.permission",
-                      "무인 모드 탭의 orchestrator에는 opencode auto(--auto)를 쓸 수 없습니다 (승인 창이 뜨지 않음)")
+                      "무인 모드 탭의 orchestrator에는 opencode auto(1.x는 --auto, 2.x는 모두 허용 규칙)를 쓸 수 없습니다 (승인 창이 뜨지 않음)")
             for m in agents:
                 if m.kind and m.kind not in ("claude", "opencode"):  # opencode: depends on its version (hctrl check)
                     c.warn(f"{tpath}.agents.{m.name}",

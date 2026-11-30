@@ -407,7 +407,7 @@ opencode 1.x는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되�
 
 #### opencode 2.x (기본 모드)
 
-opencode 2.x(2.4.3에서 확인)는 `hctrl up`/`send`/`ask`/`run`/`restart`/`down`이 1.x처럼 동작합니다. **무인 모드는 아직 지원하지 않습니다**(예정): 2.x agent의 질문과 승인은 사용자에게 넘어가고, `hctrl check`/`hctrl status`에 `opencode 2.4.3: 기본 모드 지원, 무인 모드 미지원(예정)`이 보입니다.
+opencode 2.x(2.4.3에서 확인)는 `hctrl up`/`send`/`ask`/`run`/`restart`/`down`이 1.x처럼 동작합니다. **무인 모드도 지원합니다**(아래 [opencode 2.x에서의 차이](#opencode-2x에서의-차이)): `hctrl check`/`hctrl status`에 `opencode 2.4.3: 무인 모드 지원 (2.x)`가 보입니다.
 
 - **실행 파일**: PATH의 `opencode` 하나만 씁니다. hctrl과 herdr가 모두 PATH의 `opencode`를 실행하므로, 2.x를 쓰려면 PATH에서 `opencode`가 2.x를 가리키게 하세요(버전은 `opencode --version`으로 자동 감지하고, 1.x는 그대로 지원합니다). 1.x와 2.x를 한 PC에서 번갈아 쓰는 것은 지원 대상이 아닙니다(둘이 같은 `opencode.db`를 씁니다). 개발·테스트에는 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`를 분리한 환경을 권합니다.
 - **서비스**: 2.x는 모든 창이 백그라운드 서비스 하나(`opencode serve --service`, 고정 포트)를 함께 씁니다. hctrl은 agent를 띄우기 전에 서비스를 확인하고 없으면 `opencode service start`로 띄웁니다(2~4초). **hctrl은 서비스를 끄지 않습니다**(다른 opencode와 공유). 끄려면 직접 `opencode service stop`을 실행하세요. 서비스가 이미 다른 환경에서 같은 포트를 쓰고 있으면 시작 실패 사유가 `hctrl up`/`status`에 나옵니다.
@@ -422,7 +422,7 @@ opencode 2.x(2.4.3에서 확인)는 `hctrl up`/`send`/`ask`/`run`/`restart`/`dow
 | `readonly` (orchestrator 기본) | 파일 수정 ask, 명령 실행 ask, `hctrl *` 명령 allow |
 | `auto`, `bypass` | 모두 allow. 단 opencode 기본 보호 규칙(`.env` 읽기 ask, browser deny, 서명 없는 skill ask)은 유지 |
 
-  orchestrator에는 마지막에 `hctrl auto on*`(`hctrl * auto on*`, `herdr_ctl` 형태 포함) ask 규칙이 붙습니다. 무인 모드가 아직 없으므로 지금은 확인창만 뜹니다.
+  orchestrator에는 마지막에 `hctrl auto on*`(`hctrl * auto on*`, `herdr_ctl` 형태 포함) ask 규칙이 붙습니다. orchestrator가 `hctrl auto on`을 실행하면 이 규칙 때문에 확인창이 뜨고 사용자가 허용해야 켜집니다.
 - **agent 목록·모델 목록**: 설정 화면의 주 agent 목록은 서비스가 떠 있으면 `/api/agent`로, 아니면 `opencode debug agents`(10~20초)로 받아 `primary`이고 숨김이 아닌 것만 보여 줍니다. 모델 목록은 1.x와 같은 `opencode models`입니다.
 - 2.x에서는 `permission`이 모두 지원되어 1.x의 "auto만 지원" 경고가 나오지 않습니다. `args`에 `-m`·`--agent`·`--auto`를 직접 넣지 마세요(2.x TUI가 거부하거나 위 방식과 충돌합니다).
 
@@ -700,7 +700,7 @@ orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번
 
 orchestrator가 있는 탭에서 작업 agent의 **질문과 승인 요청에 orchestrator가 대신 답하게** 합니다. **기본은 off**입니다. 켜지 않으면 지금까지처럼 모두 사용자가 처리합니다. 무인 모드는 **실행 중에 켜고 끕니다**(재시작 없이). 설정 파일의 `unattended`는 "시작 기본 모드"일 뿐입니다.
 
-> **opencode 무인 모드는 1.x를 지원합니다(1.19.4에서 확인).** 2.x는 기본 모드만 지원하고 무인 모드는 아직 지원하지 않으며, `opencode --version`으로 버전을 확인해 2.x이거나 확인할 수 없으면 무인 모드를 적용하지 않고 질문과 승인이 사용자에게 넘어갑니다(`hctrl check`·`hctrl status`가 경고). opencode는 claude와 처리 방식이 조금 다릅니다: [opencode에서는](#opencode-1x에서의-차이) 참고.
+> **opencode 무인 모드는 1.x(1.19.4에서 확인)와 2.x(2.4.3에서 확인)를 지원합니다.** `opencode --version`으로 버전을 확인해 지원하지 않는 버전이거나 확인할 수 없으면 무인 모드를 적용하지 않고 질문과 승인이 사용자에게 넘어갑니다(`hctrl check`·`hctrl status`가 경고). opencode는 claude와 처리 방식이 조금 다릅니다: [1.x는 plugin](#opencode-1x에서의-차이), [2.x는 프로젝트별 bridge 프로세스](#opencode-2x에서의-차이).
 
 ```yaml
 tabs:
@@ -759,7 +759,7 @@ hctrl changes      # claude 작업 agent·orchestrator, opencode 1.x agent·orch
 #    [r] 재시작 [f] 인수인계 없이 재시작 [s] 건너뛰기 >      ← r (또는 hctrl changes --yes)
 ```
 
-상시 훅(claude)과 plugin(opencode)이 들어가려면 agent를 한 번 재시작해야 합니다. opencode는 `hctrl check`/`hctrl status`에 `opencode 1.19.4: 무인 모드 지원 (1.x)`가 보이는지 확인하세요(2.x면 `⚠ … 미지원`). 그 뒤로는 모드를 바꿔도 재시작이 필요 없습니다. `permission: bypass`인 작업 agent는 승인 대화상자가 뜨지 않아 무인 모드가 승인을 대신 처리하지 못합니다(`hctrl check`가 경고). 무인 모드를 쓸 agent는 `edit`나 `ask`를 권장합니다.
+상시 훅(claude)과 plugin(opencode)이 들어가려면 agent를 한 번 재시작해야 합니다. opencode는 `hctrl check`/`hctrl status`에 `opencode 1.19.4: 무인 모드 지원 (1.x)`가 보이는지 확인하세요(2.x는 `opencode 2.4.3: 무인 모드 지원 (2.x)`이고 재시작 없이 바로 됩니다. 미지원 버전이면 `⚠ … 미지원`). 그 뒤로는 모드를 바꿔도 재시작이 필요 없습니다. `permission: bypass`인 작업 agent는 승인 대화상자가 뜨지 않아 무인 모드가 승인을 대신 처리하지 못합니다(`hctrl check`가 경고). 무인 모드를 쓸 agent는 `edit`나 `ask`를 권장합니다.
 
 **② 회의로 1시간 비울 때** (orchestrator 창에서)
 
@@ -859,7 +859,7 @@ tabs:
 - **선택 질문**: claude의 선택지 질문(AskUserQuestion)입니다.
 - **권한 승인**: claude의 "이 명령을 실행할까요?" 대화상자입니다. `approve`일 때만 orchestrator가 답합니다.
 
-선택 질문과 권한 승인은 claude 작업 agent에 **항상** 넣어 두는 훅(`orchestrator`가 있는 탭의 모든 claude 작업 agent)을 통해 hctrl이 받습니다. 훅은 요청마다 현재 모드를 읽어, off이거나 `answer` 모드의 권한 요청이면 아무것도 하지 않고 평소 확인창을 그대로 띄웁니다. opencode 작업 agent는 훅 대신 plugin으로 받습니다([opencode 1.x에서의 차이](#opencode-1x에서의-차이)). 2.x나 버전을 확인할 수 없는 opencode의 질문은 사용자에게 넘어갑니다.
+선택 질문과 권한 승인은 claude 작업 agent에 **항상** 넣어 두는 훅(`orchestrator`가 있는 탭의 모든 claude 작업 agent)을 통해 hctrl이 받습니다. 훅은 요청마다 현재 모드를 읽어, off이거나 `answer` 모드의 권한 요청이면 아무것도 하지 않고 평소 확인창을 그대로 띄웁니다. opencode 작업 agent는 훅 대신 1.x는 plugin([opencode 1.x에서의 차이](#opencode-1x에서의-차이)), 2.x는 bridge 프로세스([opencode 2.x에서의 차이](#opencode-2x에서의-차이))로 받습니다. 지원하지 않는 버전이거나 확인할 수 없는 opencode의 질문은 사용자에게 넘어갑니다.
 
 ### 명령
 
@@ -900,6 +900,20 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - 재개 횟수와 사유는 run 기록(`hctrl wait` 요약에 "LLM 오류 자동 재개 N회")과 `answers.jsonl`, 구간 요약에 남습니다.
 - orchestrator에게는 "`hctrl wait`가 timeout이면 `hctrl status`로 판단하고, working이 오래 지속되면 사용자에게 보고하며, 재전송은 하지 않는다"고 안내되어 있습니다.
 
+### opencode 2.x에서의 차이
+
+2.x는 모든 창이 서비스 하나를 함께 쓰고 agent별 plugin을 넣을 수 없어서, 1.x의 plugin 대신 **프로젝트마다 하나씩 도는 bridge 프로세스**(`hctrl _oc2-bridge`)가 승인·질문을 받습니다. 판단은 1.x·claude와 같은 공통 경로(`hctrl _oc-hook`, 정책·deny·상한·orchestrator 답)를 씁니다.
+
+- **동작**: bridge가 서비스의 이벤트 스트림(`/api/event`)을 구독하다가 **이 프로젝트의 opencode 작업 agent**(orchestrator가 있는 탭)의 권한 요청(`permission.asked`)과 질문(`form.created`)을 받으면 agent마다 `hctrl _oc-hook <agent>`에 물어, 답을 REST로 보냅니다. 권한은 `once`/`reject`(+거절 이유가 모델에 전달됨)만 보내고 `always`는 보내지 않습니다. 질문은 단일·다중 선택 답을 보내고, 거절은 질문을 취소합니다. 사람이 화면에서 먼저 처리하면(응답이 404/409) bridge는 기록만 하고 끝냅니다. 요청마다 따로 처리하므로 한 요청이 orchestrator의 답을 몇 분 기다려도 다른 요청은 막히지 않습니다.
+- **사용자에게 남기는 것**: 다른 프로젝트나 사용자 본인의 세션, orchestrator의 세션, `shell`/`edit` 밖의 요청(`read`, `external_directory`, `browser` …), 질문이 아닌 form, 무인 모드가 off인 탭(`answer` 모드는 질문만), 판단이 "사용자가 결정"인 요청에는 아무 응답도 보내지 않습니다. 화면의 승인 창이 그대로 남습니다.
+- **bridge 수명**: 2.x 작업 agent를 시작할 때, `hctrl auto on` 때, `hctrl watch`가 60초마다 점검할 때 없으면 띄웁니다(프로젝트마다 하나, 잠금 파일). 서비스가 끊기거나 다시 뜨면 `service.json`을 다시 읽어 재접속(1~30초 대기)하고, 처리할 2.x 작업 agent가 없으면 스스로 끝납니다. hctrl을 업데이트하면 bridge가 스스로 끝나고 다음 점검에서 새 버전으로 뜹니다. 로그는 `<state home>/<프로젝트>/opencode/oc2-bridge.log`입니다. 서비스는 끄지 않습니다.
+- **재시작이 필요 없음**: plugin이 없으므로 무인 모드를 쓰려고 agent를 다시 시작할 필요가 없습니다(`hctrl changes`에 `oc` 표식이 뜨지 않음).
+- **orchestrator의 확인창 규칙**: 세션 권한의 `hctrl auto on*`(`hctrl * auto on*`, `herdr_ctl` 형태 포함) ask 규칙이 `hctrl auto on`에 확인창을 띄웁니다. 1.x의 `/hctrl:auto` 명령과 guard plugin은 2.x에 없습니다. 대신 orchestrator 지침이 `hctrl auto on approve --for 6h`를 **한 번만** 직접 실행하라고 안내하고, 실행하면 확인창이 떠서 사용자가 허용해야 켜집니다. `permission`이 `readonly`/`edit`/`ask`이면 `hctrl …` 형태가 아닌 우회 명령(`/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 등)도 일반 명령 승인 대상(ask)이라 확인창이 뜹니다. orchestrator 권한이 `auto`/`bypass`이면 `hctrl auto on`이 거부됩니다(1.x와 같음).
+- **작업 agent 권한**: 무인 모드 탭에서 `auto`와 `bypass`(= 모든 요청 허용 규칙)는 승인 창이 뜨지 않아 오류입니다. `ask`/`edit`가 맞습니다.
+- **LLM 오류**: bridge가 `session.execution.failed`/`session.step.failed`/`session.retry.scheduled`를 `<state home>/<프로젝트>/opencode/<agent>-llm.json`에 기록하고, 자동 재개(2-8)는 이 기록(상태 코드, 재시도 가능 여부)을 먼저 봅니다.
+- **진행 신호**: 진행 없음 감지는 2.x 화면의 애니메이션(점자 스피너 `⠙ Thinking…`, 맨 아래 `⬝⬝⬝⬝ esc interrupt …` 줄의 토큰·비용 표시)을 뺀 화면 변화를 봅니다.
+- **한계**: 응답은 서비스의 REST API(2.4.3 기준)에 맞춘 것입니다. 다른 2.x에서 바뀌면 bridge 로그에 오류만 남고 요청은 사용자에게 넘어갑니다. 서비스가 꺼져 있는 동안의 요청은 서비스가 다시 뜬 뒤 재접속 때 처리합니다. 무인 모드를 켠 직후라도 bridge가 뜨기 전(수 초)의 요청은 재접속 때 처리됩니다.
+
 ### opencode 1.x에서의 차이
 
 사용법(`hctrl auto`, `/hctrl:auto`, UI, 구간, 늦은 답, 요약, 진행 신호)은 claude와 같습니다. 달라지는 점만 정리합니다.
@@ -939,7 +953,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - 훅 프로세스의 timeout은 agent를 시작한 시점의 정책으로 정해집니다. 훅 timeout은 항상 구간 최대(24시간) + 여유라 `answer_timeout`/`answer_work_timeout`을 바꿔도 재시작이 필요 없습니다.
 - 구간이 끝난 뒤 모드는 off이며 설정 파일의 시작 기본 모드로 돌아가지 않습니다(다시 켜려면 `hctrl auto on`).
 - 설정 파일의 시작 기본 모드를 직접 고친 경우에는 다음 **`hctrl up`** 때 반영됩니다(agent 재시작으로는 반영되지 않습니다). UI에서 저장하면 바로 반영됩니다. 이 기능이 들어간 버전으로 올린 직후에도 시작 모드를 쓰려면 `hctrl up`을 한 번 실행하세요.
-- opencode는 **1.x만** 지원합니다. 2.x, 버전을 읽지 못하는 경우, 지원하지 않는 kind(gemini 등)의 질문·승인은 사용자에게 넘어가고 orchestrator의 `hctrl auto on`은 거부됩니다. opencode 1.x의 plugin이 쓰는 응답 API는 1.19.4의 SDK 모양에 맞춘 것이라 다른 1.x에서 바뀌면 plugin 로그(`<state home>/<프로젝트>/opencode/<agent>-plugin.log`)에 오류만 남고 사용자에게 넘어갑니다. 무인 모드를 켠 직후라도 opencode가 plugin을 불러오기 전(시작 20~25초 이내)의 요청은 사용자에게 갑니다.
+- opencode는 **1.x와 2.x**만 지원합니다. 다른 버전, 버전을 읽지 못하는 경우, 지원하지 않는 kind(gemini 등)의 질문·승인은 사용자에게 넘어가고 orchestrator의 `hctrl auto on`은 거부됩니다. opencode 1.x의 plugin이 쓰는 응답 API는 1.19.4의 SDK 모양에 맞춘 것이라 다른 1.x에서 바뀌면 plugin 로그(`<state home>/<프로젝트>/opencode/<agent>-plugin.log`)에 오류만 남고 사용자에게 넘어갑니다. 무인 모드를 켠 직후라도 opencode가 plugin을 불러오기 전(시작 20~25초 이내)의 요청은 사용자에게 갑니다.
 
 ## 하루 사용 흐름
 

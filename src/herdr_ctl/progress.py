@@ -33,8 +33,9 @@ def screen_digest(text: str, kind: str = "claude") -> str:
     """Digest of what a screen shows apart from the parts that change on their own."""
     lines = text.splitlines()
     if kind == "opencode":
-        from .ocadapter import OpenCodeV1
-        keep = [ln.rstrip() for ln in lines if ln.strip() and not OpenCodeV1.MASK_RE.search(ln)]
+        from .ocadapter import OpenCodeV1, OpenCodeV2, is_v2
+        mask = (OpenCodeV2 if is_v2() else OpenCodeV1).MASK_RE  # the animation differs by major version
+        keep = [ln.rstrip() for ln in lines if ln.strip() and not mask.search(ln)]
         return digest("\n".join(keep[-80:]))
     last = max((i for i, ln in enumerate(lines) if BORDER_RE.match(ln)), default=None)
     if last is not None:

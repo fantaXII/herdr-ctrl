@@ -424,11 +424,11 @@ def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
     if actor_kind == "orch":
         kind = o.kind or "claude"
         if kind == "opencode":
-            # opencode 1.x with its adapter gets the permission.bash ask rules (and the guard plugin); an unsupported or unknown
-            # version, or an orchestrator started before they existed, cannot confirm
+            # opencode with an adapter gets the ask rules for `hctrl auto on` (1.x: permission.bash + guard plugin; 2.x: the
+            # session's permissions); an unsupported or unknown version, or an orchestrator started before they existed, cannot confirm
             from .ocadapter import adapter_for
             ad = adapter_for(ctx.project)
-            if ad is None or not ad.orch_plugin_path(ctx.project, o).exists():
+            if ad is None or not ad.orch_can_confirm(ctx, o):
                 return "opencode orchestrator는 확인창을 띄울 수 없습니다 (지원하지 않는 버전이거나 재시작 전)"
         elif kind != "claude":
             # only claude and opencode 1.x get a rule that puts a confirmation dialog in front of `hctrl auto on`
@@ -490,6 +490,11 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
     except Exception:  # noqa: BLE001
         pass
     refresh_title(ctx)
+    try:  # opencode 2.x answers through the project's bridge process: make sure it runs now
+        from .oc2bridge import ensure_bridge
+        ensure_bridge(ctx)
+    except Exception:  # noqa: BLE001 - the mode is on either way; the watch round starts it again
+        pass
     return st
 
 

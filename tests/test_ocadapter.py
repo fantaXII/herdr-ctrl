@@ -71,10 +71,13 @@ def test_adapter_by_major_version_and_unsupported_versions(tmp_path, fake_openco
     project = make_project(tmp_path, CFG.replace("@MODE@", "off"), name="projOC")
     assert isinstance(oa.adapter_for(project), oa.OpenCodeV1)
     assert oa.support_line(project) == (True, "opencode 1.19.4: 무인 모드 지원 (1.x)")
-    fake_opencode("2.0.3")  # replaced executable: a new mtime re-checks
+    fake_opencode("2.4.3")  # replaced executable: a new mtime re-checks; 2.x has its own adapter (the bridge)
+    assert isinstance(oa.adapter_for(project), oa.OpenCodeV2)
+    assert oa.support_line(project) == (True, "opencode 2.4.3: 무인 모드 지원 (2.x)")
+    fake_opencode("3.0.3")
     assert oa.adapter_for(project) is None
     ok, text = oa.support_line(project)
-    assert not ok and "2.0.3" in text and "미지원" in text and "사용자에게 넘어갑니다" in text
+    assert not ok and "3.0.3" in text and "미지원" in text and "사용자에게 넘어갑니다" in text
     fake_opencode("garbage")  # unreadable: also unsupported
     assert oa.adapter_for(project) is None and "확인하지 못했습니다" in oa.support_line(project)[1]
 
@@ -106,8 +109,7 @@ def test_check_and_status_show_version_and_support(tmp_path, fake_opencode, caps
     assert oa.support_notes(ctx.cfg, ctx.project) == ["opencode 1.19.4: 무인 모드 지원 (1.x)"]
     fake_opencode("2.1.0")
     notes = oa.support_notes(ctx.cfg, ctx.project)
-    # 2.x: basic mode works (oc2.py), unattended mode is not there yet
-    assert notes and notes[0].startswith("opencode 2.1.0: 기본 모드 지원, 무인 모드 미지원(예정)")
+    assert notes == ["opencode 2.1.0: 무인 모드 지원 (2.x)"]  # basic mode and the bridge (oc2.py, oc2bridge.py)
     from herdr_ctl.up import status
     assert any("opencode 2.1.0" in l for l in status(ctx))
     fake_opencode("3.0.0")  # a major nobody has looked at: still unsupported, with the warning
@@ -313,7 +315,7 @@ def test_hook_never_raises_on_garbage_or_unsupported_version(tmp_path, fake_open
     ctx = live(tmp_path)
     for text in ("", "not json", "{}", json.dumps({"kind": "other"}), json.dumps({"kind": "permission", "properties": "x"})):
         assert json.loads(oa.handle_hook(ctx, "o1", text)) == {}
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")
     assert json.loads(oa.handle_hook(ctx, "o1", payload("permission", perm("bash", ["ls"], {"command": "ls"})))) == {}
 
 
@@ -352,7 +354,7 @@ def test_runner_treats_a_blocked_opencode_agent_as_a_question_wait(tmp_path, fak
 
 
 def test_runner_without_a_plugin_keeps_blocked_final(tmp_path, fake_opencode):
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")
     ctx = live(tmp_path)
     ctx.h.on_prompt["o1"] = lambda a, t: "blocked"
     rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
@@ -549,7 +551,7 @@ def test_hctrl_side_orchestrator_may_turn_it_on_only_where_a_dialog_is_guarantee
     with pytest.raises(ScopeError, match="확인창을 띄울 수 없어"):
         ua.auto_on(ctx, t, "x-orch", "approve", actor_kind="orch")
     ctx2 = oo_ctx(tmp_path / "v2")
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")
     assert "확인창을 띄울 수 없습니다" in ua.orch_permission_refusal(ctx2, ctx2.cfg.tab("X"), "orch")
     fake_opencode("1.19.4")
     ctx3 = oo_ctx(tmp_path / "perm", perm="auto")  # permission: auto in config
@@ -566,7 +568,7 @@ def test_rules_follow_kind_version_and_permission(tmp_path, fake_opencode):
     assert "`/hctrl:auto`를 안내하세요" in ok and "거부됩니다" not in ok.split("## 무인 모드")[1].split("꺼줘")[0]
     auto = rules(oo_ctx(tmp_path / "b", perm="auto"))  # auto: terminal / UI
     assert "권한이 auto라" in auto and "`/hctrl:auto`가 아니라" in auto
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")
     v2 = rules(oo_ctx(tmp_path / "c"))
     assert "opencode 버전이 지원되지 않아" in v2 and "UI의 탭 화면 [무인 모드 켜기]나 터미널" in v2
     fake_opencode("1.19.4")

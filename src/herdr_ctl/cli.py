@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_oc-hook", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
+               "_worker", "_perm-hook", "_oc-hook", "_oc2-bridge", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
 
 class Fail(Exception):
@@ -853,6 +853,12 @@ def cmd_oc_hook(args) -> int:
     return 0
 
 
+def cmd_oc2_bridge(args) -> int:
+    """The project's opencode 2.x bridge (answers permission requests and questions in unattended mode)."""
+    from .oc2bridge import run_bridge
+    return run_bridge(resolve_project(getattr(args, "project", None)))
+
+
 def cmd_perm_hook(args) -> int:
     """claude PermissionRequest hook entry. Never fails loudly: on any doubt print nothing so the
     normal approval dialog (the user) takes over. No actor guard: HERDR_PANE_ID is the worker's."""
@@ -1280,6 +1286,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("agent")
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
+    sub.add_parser("_oc2-bridge")
     s = sub.add_parser("_worker")
     s.add_argument("id")
     s.add_argument("--resume", action="store_true")
@@ -1291,12 +1298,12 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)
-LONG_RUNNING = {"watch", "_worker", "ui", "run", "resume", "wait", "ask", "send", "up", "down", "changes",
+LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "resume", "wait", "ask", "send", "up", "down", "changes",
                 "restart", "init", "role"}
 
 

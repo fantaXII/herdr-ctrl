@@ -3,8 +3,8 @@
 Version first: `opencode --version` of the executable that will actually run (cached by its path, mtime and
 size), then the adapter for that major version. No adapter (2.x: basic mode only, see oc2.py; version unknown)
 means "unattended mode not supported": nothing is installed, the agent's questions and approvals stay with the
-user, and `hctrl check`/`hctrl status` say so. ADAPTERS holds the *unattended-mode* adapters only; whether the
-basic mode takes the 2.x path is `is_v2()`.
+user, and `hctrl check`/`hctrl status` say so. ADAPTERS holds the *unattended-mode* adapters (1.x: a plugin;
+2.x: the bridge, oc2bridge.py); whether the basic mode takes the 2.x path is `is_v2()`.
 
 An adapter owns (B-0 1~5): the plugin code it generates and how it answers (1), the config keys that load
 the plugin (2), the confirmation-dialog rules (3, orchestrator side, later), the translation of an opencode
@@ -101,9 +101,6 @@ def is_v2(project: Project | None = None, run=subprocess.run) -> bool:
 def support_line(project: Project, binary: str | None = None) -> tuple[bool, str]:
     """(unattended mode supported, text) for `hctrl check` / `hctrl status`."""
     d = detect(project, binary)
-    if d.get("major") == 2:
-        return False, (f"opencode {d['version']}: 기본 모드 지원, 무인 모드 미지원(예정). "
-                       "opencode agent의 질문/승인은 사용자에게 넘어갑니다")
     if d.get("version") is None:
         return False, ("opencode 버전을 확인하지 못했습니다: 무인 모드를 적용하지 않습니다 "
                        "(opencode agent의 질문/승인은 사용자에게 넘어갑니다)")
@@ -117,7 +114,7 @@ def support_notes(cfg, project: Project) -> list[str]:
     """Version and support line for `hctrl check` / `hctrl status`: only when an opencode work agent sits in a tab
     with an orchestrator (where unattended mode would matter)."""
     ok, text = support_line(project)
-    if opencode_major(project) == 2:  # basic mode matters for every opencode member, not only unattended tabs
+    if opencode_major(project) == 2:  # 2.x: shown for every opencode member (basic mode and the bridge), not only unattended tabs
         if any(m.kind == "opencode" for t in cfg.open_tabs for m in t.members):
             return [text]
         return []
@@ -126,22 +123,53 @@ def support_notes(cfg, project: Project) -> list[str]:
     return [("" if ok else "⚠ ") + text]
 
 
+class _AdapterBase:
+    """What 1.x and 2.x share: where hctrl keeps its per-agent files, and how an LLM failure record is read."""
+    uses_plugin = True
+
+    @staticmethod
+    def dir(project: Project) -> Path:
+        return project.secure_dir / "opencode"
+
+    def llm_path(self, project: Project, name: str) -> Path:
+        return self.dir(project) / f"{name}-llm.json"
+
+    def llm_status(self, project: Project, name: str, since: float) -> tuple[str, str] | None:
+        """('auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
+        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume."""
+        rec = read_json(self.llm_path(project, name))
+        events = rec.get("events") if isinstance(rec, dict) else None
+        if not isinstance(events, list):
+            return None
+        last = [e for e in events if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
+        if not last:
+            return None
+        e = last[-1]
+        code, msg = e.get("statusCode"), str(e.get("message") or e.get("name") or "")
+        reason = f"{e.get('name') or 'error'} {code or ''} {msg}".strip()
+        if code in (401, 403):
+            return "auth", reason
+        if e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):
+            return "retry", reason
+        return None
+
+
 # ---------------------------------------------------------------- 1.x adapter
-class OpenCodeV1:
+class OpenCodeV1(_AdapterBase):
     major = 1
     # screen (B-0 5): the bottom row animates (`⬝⬝■■ esc interrupt`) and counts down `[retrying in 9s attempt #3]`
     MASK_RE = re.compile(r"esc interrupt|retrying (in \d+s )?attempt|^\s*[⬝■]+\s")
 
     # -- 1. plugin
-    @staticmethod
-    def dir(project: Project) -> Path:
-        return project.secure_dir / "opencode"
-
     def plugin_path(self, project: Project, m) -> Path:
         return self.dir(project) / f"{m.name}-plugin.js"
 
-    def llm_path(self, project: Project, name: str) -> Path:
-        return self.dir(project) / f"{name}-llm.json"
+    def handles(self, ctx, m) -> bool:
+        """Is this work agent's plugin installed (written at its start)?"""
+        return self.plugin_path(ctx.project, m).exists()
+
+    def orch_can_confirm(self, ctx, o) -> bool:
+        return self.orch_plugin_path(ctx.project, o).exists()
 
     def ready_path(self, project: Project, name: str) -> Path:
         return self.dir(project) / f"{name}-ready"
@@ -236,7 +264,7 @@ class OpenCodeV1:
                 "tool_input": {"file_path": path} if path else {}, "cwd": directory}
 
     @staticmethod
-    def from_decision(kind: str, out: str) -> dict:
+    def from_decision(kind: str, out: str, props: dict | None = None) -> dict:
         """hctrl's decision (the claude-shaped JSON run_hook prints, "" = the user decides) -> what the plugin sends."""
         if not out:
             return {}
@@ -256,28 +284,95 @@ class OpenCodeV1:
         except (KeyError, TypeError):
             return {}
 
-    # -- 5. LLM errors from the plugin's record
-    def llm_status(self, project: Project, name: str, since: float) -> tuple[str, str] | None:
-        """('auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
-        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume."""
-        rec = read_json(self.llm_path(project, name))
-        events = rec.get("events") if isinstance(rec, dict) else None
-        if not isinstance(events, list):
+
+# ---------------------------------------------------------------- 2.x adapter
+class OpenCodeV2(_AdapterBase):
+    """opencode 2.x (measured on 2.4.3, docs/opencode2-probe.md). No plugin: the project's bridge (oc2bridge.py) reads the
+    service's event stream, asks `hctrl _oc-hook <agent>` for a decision (the same common path as 1.x: this adapter
+    translates) and answers over the service's REST API. Requests of a session that is not a work agent's are left
+    to the user."""
+    major = 2
+    uses_plugin = False
+    # the TUI's own animation (measured live on 2.4.3): a braille spinner at the line start (`⠙ Thinking…`, `⠏ <tool command>`),
+    # the bottom row `⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt   11.2K (5%) · $0.01` (token count and cost keep changing while it works)
+    MASK_RE = re.compile(r"esc interrupt|^\s*[┃│]?\s*[⠁-⣿]\s|^\s*[⬝■]+\s|retrying|ctrl\+b to move")
+    TOOLS = {"shell": ("Bash", "command"), "edit": ("Edit", "file_path")}  # 2.x action -> claude tool, input key
+
+    def handles(self, ctx, m) -> bool:
+        """The bridge takes this agent's requests once the agent has a session of its own."""
+        from .up import load_sessions
+        return m.name in load_sessions(ctx.project)
+
+    def orch_can_confirm(self, ctx, o) -> bool:
+        """The orchestrator's session carries the `hctrl auto on` ask rules (P1 writes them when it starts or continues)."""
+        from .up import load_sessions
+        return o.name in load_sessions(ctx.project)
+
+    def to_common(self, kind: str, props: dict, directory: str | None) -> dict | None:
+        """The PermissionRequest-shaped payload `unattended.run_hook` judges, or None when this request must stay with
+        the user (an action the orchestrator does not decide, a form that is not a question, free-text fields)."""
+        if kind == "question":
+            if (props.get("metadata") or {}).get("kind") != "question":
+                return None
+            items = []
+            for f in props.get("fields") or []:
+                if not isinstance(f, dict) or not isinstance(f.get("options"), list):
+                    return None
+                items.append({"question": f.get("description") or f.get("title"), "header": f.get("title"),
+                              "multiSelect": f.get("type") == "multiselect",
+                              "options": [{"label": o.get("label") or o.get("value"), "description": o.get("description")}
+                                          for o in f["options"] if isinstance(o, dict)]})
+            if not items:
+                return None
+            return {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
+                    "tool_input": {"questions": items}, "cwd": directory}
+        tool = self.TOOLS.get(props.get("action"))
+        res = props.get("resources")
+        if tool is None or not isinstance(res, list) or len(res) != 1 or not isinstance(res[0], str) or not res[0]:
             return None
-        last = [e for e in events if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
-        if not last:
-            return None
-        e = last[-1]
-        code, msg = e.get("statusCode"), str(e.get("message") or e.get("name") or "")
-        reason = f"{e.get('name') or 'error'} {code or ''} {msg}".strip()
-        if code in (401, 403):
-            return "auth", reason
-        if e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):
-            return "retry", reason
-        return None
+        return {"hook_event_name": "PermissionRequest", "tool_name": tool[0], "tool_input": {tool[1]: res[0]},
+                "cwd": directory}
+
+    @staticmethod
+    def from_decision(kind: str, out: str, props: dict | None = None) -> dict:
+        """hctrl's decision (the claude-shaped JSON run_hook prints, "" = the user decides) -> what the bridge sends:
+        {"decision": "once"|"reject"[, "message"]} for a permission, {"answer": {key: value|[values]}} or
+        {"cancel": True} for a question form. "always" is never produced."""
+        if not out:
+            return {}
+        try:
+            dec = json.loads(out)["hookSpecificOutput"]["decision"]
+        except (ValueError, KeyError, TypeError):
+            return {}
+        allow = dec.get("behavior") == "allow"
+        if kind == "permission":
+            res = {"decision": "once" if allow else "reject"}
+            if not allow and dec.get("message"):
+                res["message"] = str(dec["message"])[:500]  # the model reads it as the tool's error
+            return res
+        if not allow:
+            return {"cancel": True}
+        ans = (dec.get("updatedInput") or {}).get("answers") or {}
+        qs = (dec.get("updatedInput") or {}).get("questions") or []
+        fields = (props or {}).get("fields") or []
+        if len(qs) != len(fields):
+            return {}
+        answer = {}
+        try:
+            for q, f in zip(qs, fields):
+                labels = {o.get("label"): o.get("value") for o in f.get("options") or [] if isinstance(o, dict)}
+                val = str(ans[q["question"]])
+                if f.get("type") == "multiselect":
+                    answer[f["key"]] = [labels.get(p, p) for p in val.split(", ") if p]
+                else:
+                    answer[f["key"]] = labels.get(val, val)
+        except (KeyError, TypeError):
+            return {}
+        return {"answer": answer}
 
 
-ADAPTERS = {1: OpenCodeV1}
+ADAPTERS = {1: OpenCodeV1, 2: OpenCodeV2}
+
 
 def unattended_capable(ctx, m) -> bool:
     """Can this work agent's questions/approvals be handled by hctrl? claude (hook), or opencode whose version has an
@@ -288,7 +383,7 @@ def unattended_capable(ctx, m) -> bool:
         return True
     if m.kind == "opencode":
         ad = adapter_for(ctx.project)
-        return ad is not None and ad.plugin_path(ctx.project, m).exists()
+        return ad is not None and ad.handles(ctx, m)
     return False
 
 
@@ -315,7 +410,7 @@ def handle_hook(ctx, agent: str, text: str) -> str:
                          reason=f"opencode 권한 종류 '{perm}'은 사용자가 처리합니다")
             return "{}"
         out = ua.run_hook(ctx, agent, json.dumps(common), kinds=("opencode",))
-        return json.dumps(ad.from_decision(kind, out), ensure_ascii=False)
+        return json.dumps(ad.from_decision(kind, out, data.get("properties") or {}), ensure_ascii=False)
     except Exception:  # noqa: BLE001 - any doubt: the user's dialog stays
         return "{}"
 

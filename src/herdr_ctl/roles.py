@@ -389,5 +389,11 @@ def _auto_on_lines(project, orch) -> list[str]:
         return ["- 이 orchestrator는 `hctrl auto on`이 거부됩니다 " + why + ". "
                 "사용자가 \"무인 모드로 해줘\"라고 하면 `/hctrl:auto`가 아니라 \"UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on approve --for 6h`로 "
                 "켜세요\"라고 안내하세요. 직접 켜려고 시도하거나 다른 형태의 명령으로 우회하지 않습니다."]
+    if kind == "opencode":
+        from .ocadapter import is_v2
+        if is_v2(project):  # 2.x has no /hctrl:auto: the session's ask rule is the confirmation dialog
+            return ["- 사용자가 \"무인 모드로 해줘\"라고 하면 모드(answer/approve)와 끝나는 기준(예: 6시간)을 확인한 뒤 "
+                    "`hctrl auto on approve --for 6h` 형태로 **한 번만** 실행하세요. 실행하면 확인창이 뜨고 사용자가 허용해야 켜집니다. "
+                    "거절되거나 오류가 나면 다시 시도하지 말고 그대로 보고하며, 다른 형태의 명령(`/usr/bin/hctrl`, `python3 -m herdr_ctl.cli` 등)으로 우회하지 않습니다."]
     return ["- 사용자가 \"무인 모드로 해줘\"라고 하면 직접 `hctrl auto on`을 실행하지 말고 `/hctrl:auto`를 안내하세요 "
             "(예: `/hctrl:auto approve 6h`). 사용자가 직접 입력하면 확인창이 뜨고 사용자가 허용해야 켜집니다."]

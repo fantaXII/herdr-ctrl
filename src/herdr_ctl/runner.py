@@ -46,7 +46,7 @@ def wait_plugin_ready(ctx, m, started: float) -> bool:
     then a few seconds more for the prompt to be read. False when this agent has no such plugin."""
     from .ocadapter import adapter_for
     ad = adapter_for(ctx.project)
-    if ad is None or not ad.plugin_path(ctx.project, m).exists():
+    if ad is None or not ad.uses_plugin or not ad.plugin_path(ctx.project, m).exists():
         return False
     marker = ad.ready_path(ctx.project, m.name)
     end = started + PLUGIN_READY_MAX_S

@@ -65,7 +65,8 @@ def fingerprint(project: Project, m: Member) -> dict:
           "tab": m.tab, "cwd": m.cwd, "v": 2}
     if m.kind == "opencode" and (m.type == "orch" or (m.type == "agent" and m.hooked)):
         from .ocadapter import ADAPTER_VERSION, adapter_for
-        if adapter_for(project) is not None:
+        ad = adapter_for(project)
+        if ad is not None and ad.uses_plugin:  # 2.x has no plugin: the bridge needs no restart of the agent
             fp["oc"] = ADAPTER_VERSION  # the unattended-mode plugin (opencode with an adapter); absent otherwise
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
@@ -418,7 +419,7 @@ def opencode_plugin_entries(ctx: Ctx, m: Member) -> dict:
     if m.kind != "opencode" or tab is None or tab.orchestrator is None:
         return {}
     ad = adapter_for(ctx.project)
-    if ad is None:
+    if ad is None or not ad.uses_plugin:  # 2.x: no plugin, the session carries the rules (oc2.py)
         return {}
     if m.type == "orch":  # the orchestrator: ask rules for `hctrl auto on`, /hctrl:auto, and a plugin guarding it
         return ad.orch_entries(ctx, m, tab)
@@ -484,6 +485,11 @@ def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) ->
         directory = rec.get("cwd") or member_cwd(ctx, ctx.cfg.tab(m.tab), m)
         sid = oc2.create_session(svc, m, directory, f"hctrl {m.name}", text, warn)
     update_sessions(ctx.project, lambda r: r.update({m.name: {"agent": "opencode", "id": sid, "at": time.time()}}))
+    try:  # unattended mode: the bridge answers this agent's requests (idempotent; none when there is nothing to look after)
+        from .oc2bridge import ensure_bridge
+        ensure_bridge(ctx)
+    except Exception as e:  # noqa: BLE001 - the agent starts either way; the watch round tries again
+        warn(f"무인 모드 bridge를 시작하지 못했습니다: {e}")
     return sid
 
 
