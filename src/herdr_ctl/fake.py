@@ -28,6 +28,7 @@ class FPane:
     busy: bool = False  # a non-agent foreground command is running
     stray: str | None = None  # an agent CLI running here that herdr has not registered (e.g. "claude")
     stray_ctrl_c: int = 0
+    typed: str = ""  # text typed with pane_send_text, not yet submitted
 
 
 @dataclass
@@ -189,10 +190,29 @@ class FakeHerdr:
     def pane_send_keys(self, pane_id, *keys):
         self.calls.append(("pane_send_keys", pane_id, keys))
         p = self._pane(pane_id)
+        if keys and keys[-1].lower() == "enter":
+            self._enter(pane_id)
         if p.stray and "ctrl+c" in keys:  # ctrl+c presses in a row quit an agent CLI
             p.stray_ctrl_c += 1
             if p.stray_ctrl_c >= 2:
                 p.stray, p.stray_ctrl_c = None, 0
+
+    def pane_send_text(self, pane_id, text):
+        self.calls.append(("pane_send_text", pane_id, text))
+        self._pane(pane_id).typed += text
+
+    def _enter(self, pane_id):
+        """Enter after typed text: the agent on this pane gets it as a prompt (blocked or not), like a person typing."""
+        p = self._pane(pane_id)
+        text, p.typed = p.typed, ""
+        a = next((a for a in self.agents.values() if a.pane_id == pane_id), None)
+        if not text or a is None:
+            return
+        a.prompts.append(text)
+        p.output += text + "\n"
+        self.calls.append(("typed_prompt", a.name, text))
+        cb = self.on_prompt.get(a.name) or self.default_on_prompt
+        a.status = (cb(a, text) if cb else None) or "done"
 
     def pane_shell_idle(self, pane_id):
         p = self._pane(pane_id)

@@ -1062,6 +1062,10 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                     extra.append(f"잠금: {holder.get('owner')} 사용 중")
                 if m.name in st["attention"]:
                     extra.append("확인 필요: " + st["attention"][m.name])
+                if state == "blocked" and m.kind == "opencode":
+                    from .ocadapter import llm_blocked_now
+                    if llm_blocked_now(ctx, m.name, 0.0) is not None:  # herdr says blocked; nothing is asked of anyone
+                        state = "blocked (LLM 오류)"
                 prog = progress.line(table, m.name, state)
                 if prog:
                     extra.append(prog)

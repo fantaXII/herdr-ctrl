@@ -255,6 +255,10 @@ class Herdr:
     def pane_send_keys(self, pane_id: str, *keys: str) -> None:
         self.call("pane", "send-keys", pane_id, *keys)
 
+    def pane_send_text(self, pane_id: str, text: str) -> None:
+        """Type literal text into the pane (no Enter): the way to talk to a TUI that herdr reports as `blocked`."""
+        self.call("pane", "send-text", pane_id, text)
+
     def pane_shell_idle(self, pane_id: str) -> bool:
         """True when the pane's shell itself is in the foreground (no command/agent running)."""
         info = self.call("pane", "process-info", "--pane", pane_id).get("process_info", {})

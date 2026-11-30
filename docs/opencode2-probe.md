@@ -329,3 +329,30 @@ P1(`oc2.py`, v2.20.0)과 P2(`oc2bridge.py`)로 구현했고, P3에서 실제 환
 - 다중 선택 질문과 질문 거절(`DELETE form`)의 bridge 경유 live(REST는 E5에서, bridge 로직은 단위 테스트로 확인).
 - 서비스가 비정상 종료되어 `service.json`이 남은 경우(재시작으로 복구하는 코드는 단위 테스트만).
 - 2.4.3 이외 버전.
+
+## G. LLM 오류와 herdr `blocked` (실측과 구현)
+
+분리 환경(XDG 분리, 버리는 herdr 세션, 임시 프로젝트)에서 가짜 LLM 서버(`openai-compatible` provider, 요청마다 401/429/500/503을 고르게 함)를 붙여 1.19.4와 2.4.3을 각각 측정했다. herdr의 opencode TUI plugin(`herdr-tui-session.js`)은 분리 환경의 `XDG_CONFIG_HOME`에 복사해 썼다(plugin이 없으면 화면 감지라 `blocked`가 나오지 않는다).
+
+### G1. 실측 결과
+| 항목 | 1.x (1.19.4) | 2.x (2.4.3) |
+|---|---|---|
+| 401 직후 herdr 상태 | `working`(~1초) → `done`. **오류 순간에만 `blocked`**: `herdr agent prompt --wait`가 `blocked`를 돌려주는 경우가 8번 중 2번(빠른 폴링 20ms에도 `blocked`는 보이지 않음) | `working` → **`blocked`가 계속 유지**(3분 넘게 확인, 시간 제한 없음). 다음 입력이 들어올 때까지 그대로 |
+| 5xx(500/503) | opencode 자체 재시도 5번(약 75초, `retry` 기록 5건) 뒤 `session.error` → `done` | 자체 재시도 약 10회(약 85초) 동안 `working`, 포기하면 `blocked`. 최종 오류는 `isRetryable: false`, `statusCode: 500`(hctrl은 5xx를 재개 대상으로 봄) |
+| 열린 권한/질문 | 없음(plugin에는 기록 없음, 화면에 대화상자 없음) | 없음: `GET /api/session/<id>/permission`, `/form` 모두 `{"data":[]}`. 세션 `GET`의 `outcome`이 **`failed`**(정상 턴 뒤에는 `succeeded`) |
+| `herdr agent prompt` | `done`이면 정상 전달. `--wait`가 `blocked`를 돌려준 직후에도 곧 `done`이라 다음 prompt는 받음 | **`agent_blocked`로 거부** |
+| 재개 방법 | 일반 `agent prompt` | ① `herdr pane send-text <pane> "<글자>"` + `pane send-keys <pane> Enter` → 1~2초 안에 `working` → 턴 종료(`blocked` 해제, 성공). ② 서비스 `POST /api/session/<id>/prompt {"text":…}`도 동작(`blocked` → `working` → `done`, `outcome: succeeded`) |
+| 오류 기록(`<agent>-llm.json`) | plugin이 `retry`/`error` 기록, ts는 오류 시각(지시 시각 이후) | bridge가 `error`(`provider.internal 500` 등)를 같은 파일에 기록. `session.execution.failed`와 `session.step.failed`로 두 줄 |
+| 화면 | `┃ fake 401` 오류 줄 + `Build · m` | `Error: fake 401` + `Build · m · 457ms` |
+
+### G2. 구현 (코드)
+- 판정(`ocadapter.llm_blocked`, 1.x·2.x 공통): agent가 `blocked`이고, 이번 지시 이후(`sent_at`) LLM 오류 기록이 있고, 열린 요청이 없으면 "LLM 오류로 멈춤". 열린 요청의 판단은 1.x는 훅 질문 + 화면(`Allow once`, `Permission required`, `esc dismiss`), 2.x는 서비스의 권한·질문 목록(+ 세션 `outcome == "failed"`). 서비스에 닿지 않는 등 확실하지 않으면 판정하지 않고 기존 동작(승인 대기)을 유지한다.
+- runner: `blocked`를 만나는 경로(`_finish_turn`의 첫 `blocked`, `_await_hook` 대기 중 3초마다 재판정, 무인 모드 off, `hctrl resume`의 `_settle_after_interrupt`)에서 위 판정이면 기존 `_llm_recover`(간격 1/2/5/10분, `llm_retry_max`, 인증 오류 즉시 실패, 총 상한)로 처리한다. 대기하는 동안 `blocked`는 "누가 다시 시작함"으로 보지 않는다(3초마다 재판정해서 다른 요청이 생겼을 때만 중단).
+- 재개 지시: `herdr agent prompt`가 `agent_blocked`로 거부하면 `pane send-text` + `Enter`로 입력하고, `blocked`를 벗어나거나 더 새로운 오류 기록이 생길 때까지(`HC_TYPE_WAIT_S`, 기본 20초) 기다린 뒤 일반 prompt처럼 턴 종료를 기다린다. 반응이 없으면 `failed`.
+- `hctrl status`: 이 경우 `blocked (LLM 오류)`로 표시, 단계가 시작될 때 이미 이 상태면 "LLM 오류로 멈춰 있습니다 (승인 대기가 아닙니다)"로 보고한다. 아직 UI는 그대로 `blocked`다.
+
+### G3. live 확인 (개발 소스로 `hctrl run`)
+- 2.x: 오류로 `blocked`인 agent에 `hctrl status`가 `blocked (LLM 오류)`, `hctrl run`은 시작 때 "LLM 오류로 멈춰 있습니다" 보고. 503 오류로 막힌 단계는 `llm_retry` 2건을 남기고 입력으로 재개됨(화면에 `[hctrl] LLM 오류로 중단됐습니다…` 입력, 가짜 LLM은 파일을 쓰지 못해 결과는 `failed`). 401은 2초 만에 "LLM 인증 오류" `failed`. 같은 상태에서 `POST …/permission`으로 열린 권한을 만들자 `hctrl status`가 그냥 `blocked`, `hctrl run`은 "승인 대기 중입니다".
+- 1.x(무인 모드 off): 401 단계를 10번씩 돌려 이전 소스는 4번 "승인 대기 중입니다"(거짓 `blocked`), 새 소스는 8번 모두 "LLM 인증 오류".
+- 확인 못 함: 재개 입력이 모델의 응답을 만들어 결과 파일까지 쓰는 완전한 성공(가짜 LLM은 도구를 호출하지 못함, 단위 테스트로 확인), 429 실물(5xx와 같은 재시도 경로로 가정), 1.x에서 `blocked`가 계속 유지되는 경우(관찰되지 않음).
+

@@ -153,6 +153,25 @@ class _AdapterBase:
             return "retry", reason
         return None
 
+    # What an open permission/question dialog looks like on the TUI (1.x and 2.x show the same words).
+    REQUEST_RE = re.compile(r"Allow once|Allow always|Permission required|esc dismiss", re.I)
+
+    def open_request(self, ctx, name: str, screen: str) -> bool | None:
+        """Is a permission/question waiting for an answer? True/False, None when that cannot be told."""
+        from . import unattended as ua
+        if ua.open_hook_question(ctx.project, name):
+            return True
+        return bool(self.REQUEST_RE.search(screen or ""))
+
+    def llm_blocked(self, ctx, name: str, since: float, screen: str) -> tuple[str, str] | None:
+        """herdr reports an LLM failure as `blocked` (the TUI plugin treats `session.error` as blocked; 2.x keeps it until
+        the next input). ('auth'|'retry', reason) when this blocked agent has an LLM-error record newer than `since` and
+        nothing is waiting for an answer; None otherwise (a real approval wait, or not certain: keep the old behaviour)."""
+        hit = self.llm_status(ctx.project, name, since)
+        if hit is None or self.open_request(ctx, name, screen) is not False:
+            return None
+        return hit
+
 
 # ---------------------------------------------------------------- 1.x adapter
 class OpenCodeV1(_AdapterBase):
@@ -308,6 +327,46 @@ class OpenCodeV2(_AdapterBase):
         from .up import load_sessions
         return o.name in load_sessions(ctx.project)
 
+    def open_request(self, ctx, name: str, screen: str) -> bool | None:
+        """The service knows exactly: the session's open permission and form lists (measured: both empty after an LLM
+        failure). None when the service or the session is not reachable."""
+        from . import oc2
+        from . import unattended as ua
+        from .up import load_sessions
+        if ua.open_hook_question(ctx.project, name):
+            return True
+        rec = load_sessions(ctx.project).get(name)
+        svc = oc2.current_service() if rec else None
+        if svc is None:
+            return None
+        try:
+            for path in ("permission", "form"):
+                res = svc.request("GET", f"/api/session/{rec['id']}/{path}")
+                items = res.get("data") if isinstance(res, dict) else None
+                if not isinstance(items, list):
+                    return None
+                if items:
+                    return True
+        except oc2.OcError:
+            return None
+        return False
+
+    def llm_blocked(self, ctx, name: str, since: float, screen: str) -> tuple[str, str] | None:
+        """Besides the common rule: the session's own `outcome` says its last run failed (measured: `failed` after an LLM
+        error, `succeeded` after a normal turn)."""
+        hit = super().llm_blocked(ctx, name, since, screen)
+        if hit is None:
+            return None
+        from . import oc2
+        from .up import load_sessions
+        rec = load_sessions(ctx.project).get(name)
+        svc = oc2.current_service() if rec else None
+        try:
+            data = svc.request("GET", f"/api/session/{rec['id']}").get("data") if svc else None
+        except oc2.OcError:
+            return None
+        return hit if isinstance(data, dict) and data.get("outcome") == "failed" else None
+
     def to_common(self, kind: str, props: dict, directory: str | None) -> dict | None:
         """The PermissionRequest-shaped payload `unattended.run_hook` judges, or None when this request must stay with
         the user (an action the orchestrator does not decide, a form that is not a question, free-text fields)."""
@@ -372,6 +431,22 @@ class OpenCodeV2(_AdapterBase):
 
 
 ADAPTERS = {1: OpenCodeV1, 2: OpenCodeV2}
+
+
+def llm_blocked_now(ctx, name: str, since: float) -> tuple[str, str] | None:
+    """('auth'|'retry', reason) when the opencode agent `name` is `blocked` only because of an LLM error newer than
+    `since` (see `_AdapterBase.llm_blocked`), else None. Reads the agent's screen; the caller checked it is blocked."""
+    from .herdr import HerdrError
+    m = ctx.cfg.member(name)
+    rec = ctx.state.member(name) or {}
+    ad = adapter_for(ctx.project) if m is not None and m.kind == "opencode" else None
+    if ad is None or not rec.get("pane_id"):
+        return None
+    try:
+        screen = ctx.h.pane_read(rec["pane_id"], lines=80, source="visible")
+    except HerdrError:
+        return None
+    return ad.llm_blocked(ctx, name, since, screen)
 
 
 def unattended_capable(ctx, m) -> bool:

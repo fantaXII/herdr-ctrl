@@ -112,6 +112,15 @@ def settle_s() -> float:
     return float(os.environ.get("HC_SETTLE_S", SETTLE_S))
 
 
+LLM_BLOCKED = object()  # _await_hook: the agent is blocked by an LLM error, not by an approval
+LLM_BLOCKED_CHECK_S = 3.0  # how often a long wait looks again whether a `blocked` agent is only an LLM error
+TYPE_WAIT_S = 20.0  # text typed into an LLM-error-blocked TUI: how long until it must have left `blocked`
+
+
+def type_wait_s() -> float:
+    return float(os.environ.get("HC_TYPE_WAIT_S", TYPE_WAIT_S))
+
+
 LATE_RESULT_S = 60.0  # the turn is over and {out} is missing: how long to keep watching before it counts as failed
 
 
@@ -262,7 +271,7 @@ class Runner:
                 return "failed", (f"agent '{name}'가 실행 중이 아닙니다 (다시 시작: hctrl restart {name}, "
                                   f"대화가 망가졌으면 hctrl restart {name} --no-handoff)")
             if st == "blocked":
-                return "blocked", f"agent '{name}'가 승인 대기 중입니다"
+                return "blocked", self._blocked_msg(step, name)
             if st not in READY_STATES:
                 try:
                     res = self.h.agent_wait(name, timeout_ms=timeout_ms)
@@ -270,7 +279,7 @@ class Runner:
                 except HerdrError as e:
                     return "timeout", f"agent '{name}'가 이전 작업을 끝내지 않았습니다: {e}"
                 if st == "blocked":
-                    return "blocked", f"agent '{name}'가 승인 대기 중입니다"
+                    return "blocked", self._blocked_msg(step, name)
             wait_ready_grace(self.ctx, name)
             text = _expand(step["prompt"], out, prev)
             parts = [text, "", f"[hctrl] 작업이 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
@@ -280,7 +289,7 @@ class Runner:
                 parts.append(f"[hctrl] 이전 시도가 실패했습니다. 원인: {last_error}")
             deadline = time.time() + timeout_ms / 1000
             step["sent_at"] = time.time()  # LLM errors older than this prompt are not about it
-            blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms)
+            blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms, step=step)
             if err:
                 return err
             return self._finish_turn(step, name, out, blocked, deadline)
@@ -303,12 +312,63 @@ class Runner:
             return False
         return probe not in screen and "[Pasted text" not in screen  # claude folds long pastes
 
-    def _prompt(self, name: str, text: str, out: Path, timeout_ms: int, resent: bool = False):
+    def _llm_blocked(self, step: dict, name: str, since: float | None = None):
+        """('auth'|'retry', reason) when the opencode agent `name` is `blocked` only because of an LLM error: herdr
+        reports a failed LLM call as blocked (2.x keeps that until the next input, 1.x shows it for a moment), which is
+        no approval wait. None: a real wait, no opencode agent, or not certain (then blocked keeps its old meaning)."""
+        from .ocadapter import llm_blocked_now
+        if since is None:
+            since = float(step.get("sent_at") or 0) - 5
+        return llm_blocked_now(self.ctx, name, since)
+
+    def _blocked_msg(self, step: dict, name: str) -> str:
+        hit = self._llm_blocked(step, name, since=0.0)
+        if hit is None:
+            return f"agent '{name}'가 승인 대기 중입니다"
+        return (f"agent '{name}'가 LLM 오류로 멈춰 있습니다 (승인 대기가 아닙니다): {hit[1][:120]}. "
+                f"화면에서 이어 가거나 hctrl restart {name}")
+
+    def _type_prompt(self, name: str, text: str, out: Path, timeout_ms: int, step: dict):
+        """`herdr agent prompt` refuses a `blocked` agent. One whose block is an LLM error (nothing is waiting for an
+        answer) takes the text typed into its TUI (measured live on 2.4.3): type it, wait until it leaves `blocked` (or a
+        newer LLM record shows the turn ran and failed again), then wait for the turn like after a prompt."""
+        pane = (self.ctx.state.member(name) or {}).get("pane_id")
+        if not pane:
+            return False, ("failed", f"agent '{name}'의 창을 찾지 못했습니다")
+        typed_at = time.time()
+        try:
+            self.h.pane_send_text(pane, text)
+            self.h.pane_send_keys(pane, "Enter")
+        except HerdrError as e:
+            self.no_retry = True
+            return False, ("failed", f"LLM 오류로 멈춘 agent '{name}'에 입력을 보내지 못했습니다: {e}")
+        from .ocadapter import adapter_for
+        ad = adapter_for(self.ctx.project)
+        end = time.time() + type_wait_s()
+        while True:
+            self._check_stop()
+            st = self._status(name)
+            if st != "blocked" or (ad is not None and ad.llm_status(self.project, name, typed_at - 1) is not None):
+                break  # it took the input (a fast failure may already be blocked again)
+            if time.time() > end:
+                self.no_retry = True
+                return False, ("failed", f"agent '{name}'에 입력을 보냈지만 반응이 없습니다 (화면을 확인한 뒤 hctrl resume <id> --resend)")
+            time.sleep(0.2)
+        try:
+            res = self.h.agent_wait(name, timeout_ms=timeout_ms)
+        except HerdrError as e:
+            return False, ("timeout", f"시간 초과 ({e})")
+        return (res.get("agent") or {}).get("agent_status") == "blocked", None
+
+    def _prompt(self, name: str, text: str, out: Path, timeout_ms: int, resent: bool = False, step: dict | None = None,
+                llm_since: float | None = None):
         """Send one prompt and wait for the turn. Returns (blocked, None) or (False, final result)."""
         try:
             res = self.h.agent_prompt(name, text, wait=True, timeout_ms=timeout_ms)
         except HerdrError as e:
             if e.code == "agent_blocked":
+                if step is not None and self._llm_blocked(step, name, llm_since) is not None:
+                    return self._type_prompt(name, text, out, timeout_ms, step)
                 return True, None
             if e.code == "timeout":
                 return False, ("timeout", "시간 초과 (프롬프트는 전달됐을 수 있어 재전송하지 않습니다)")
@@ -318,7 +378,7 @@ class Runner:
                     return False, None  # the turn did run: verify the result normally
                 if st == "failed" and not self._stall_turned and not resent and self._dropped(name, text):
                     self.no_retry = False
-                    return self._prompt(name, text, out, timeout_ms, resent=True)
+                    return self._prompt(name, text, out, timeout_ms, resent=True, step=step, llm_since=llm_since)
                 return (True, None) if st == "blocked" else (False, (st, err))
             self.no_retry = True  # delivery state unknown: never re-send automatically
             if e.code in PROMPT_NOT_DELIVERED:
@@ -360,6 +420,7 @@ class Runner:
             return "blocked", f"agent '{name}'가 승인 대기 중입니다"
         grace_end = time.time() + ua.hook_grace_s()
         told = False
+        next_llm = time.time() + LLM_BLOCKED_CHECK_S
         w0, last = self._q_wait, time.time()
         try:
             while True:
@@ -379,6 +440,10 @@ class Runner:
                     grace_end = time.time() + ua.hook_grace_s()  # a follow-up request may come
                 else:
                     self._set_question(step, None)
+                    if time.time() >= next_llm:  # an LLM error after an answer shows as the same `blocked`
+                        next_llm = time.time() + LLM_BLOCKED_CHECK_S
+                        if self._llm_blocked(step, name) is not None:
+                            return LLM_BLOCKED
                     if time.time() >= grace_end and not told:
                         told = True
                         self._notify("승인 대기", f"agent '{name}': hctrl이 처리하지 않는 승인 요청입니다. 화면에서 직접 처리하세요")
@@ -495,7 +560,7 @@ class Runner:
                              deadline: float):
         text = "\n".join([f"[hctrl] 질문 {q['id']}에 대한 답입니다. {ua.SAFETY_ANSWER}", answer, "",
                           f"[hctrl] 이어서 작업하고, 끝나면 결과 요약을 이 파일에 쓰세요: {out}"])
-        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000))
+        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step)
         delivered = err is None or err[0] == "timeout"  # timeout: it was typed, never send it twice
         if delivered:
 
@@ -516,8 +581,17 @@ class Runner:
         w_base = self._q_wait
         while True:
             deadline_ = deadline + (self._q_wait - w_base)  # time spent on questions does not count against the step
+            llm = None
+            if blocked:
+                # an opencode agent that is `blocked` by an LLM error (no request open) is no approval wait: it is
+                # handled like an agent that stopped with an LLM error, in every tab mode
+                llm = self._llm_blocked(step, name)
+                if llm is not None:
+                    blocked = False
             if blocked:
                 res = self._await_hook(step, name, deadline_)
+                if res is LLM_BLOCKED:
+                    continue
                 if res is not None:
                     return res
                 try:
@@ -528,7 +602,7 @@ class Runner:
                 if blocked:
                     continue
             if not _nonempty(out):
-                again = self._settle(name, out, deadline_)
+                again = None if llm is not None else self._settle(name, out, deadline_)
                 if again is not None:
                     blocked = again
                     if not blocked:
@@ -538,7 +612,7 @@ class Runner:
                         except HerdrError as e:
                             return "timeout", f"agent가 끝나지 않았습니다: {e}"
                     continue
-                r = self._llm_recover(step, name, out, deadline_)
+                r = self._llm_recover(step, name, out, deadline_, hit=llm)
                 if r is not None:
                     if r[0] == "final":
                         return r[1], r[2]
@@ -576,28 +650,31 @@ class Runner:
             if err:
                 return err
 
-    def _llm_recover(self, step: dict, name: str, out: Path, deadline: float):
+    def _llm_recover(self, step: dict, name: str, out: Path, deadline: float, hit: tuple[str, str] | None = None):
         """The agent stopped (idle/done) without a result. When the end of its screen shows an LLM error, tell it
         to continue after 1/2/5/10/10… minutes (policy llm_retry_max; the wait counts against the step's total
         limit). An authentication error ends the step at once. Returns None (not an LLM error), ("final", status,
-        error), ("sent", blocked) or ("busy", blocked)."""
+        error), ("sent", blocked) or ("busy", blocked). `hit` is given when the agent is `blocked` by that error (see
+        _llm_blocked)."""
         tab = self.ctx.cfg.tab_of(name)
         pol = tab.policy if tab else {"llm_retry_max": 6, "llm_error_patterns": []}
         rec = self.ctx.state.member(name) or {}
-        try:
-            screen = self.h.pane_read(rec["pane_id"], lines=80)
-        except (HerdrError, KeyError, TypeError):
-            return None
-        hit = None
-        from .ocadapter import adapter_for
-        m = self.ctx.cfg.member(name)
-        ad = adapter_for(self.ctx.project) if m and m.kind == "opencode" else None
-        if ad is not None:  # opencode: the plugin's record (statusCode, isRetryable) is exact; the screen only shows the message
-            hit = ad.llm_status(self.project, name, float(step.get("sent_at") or 0) - 5)
+        since = float(step.get("sent_at") or 0) - 5
+        from_blocked = hit is not None
         if hit is None:
-            hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
-        if hit is None:
-            return None
+            try:
+                screen = self.h.pane_read(rec["pane_id"], lines=80)
+            except (HerdrError, KeyError, TypeError):
+                return None
+            from .ocadapter import adapter_for
+            m = self.ctx.cfg.member(name)
+            ad = adapter_for(self.ctx.project) if m and m.kind == "opencode" else None
+            if ad is not None:  # opencode: the plugin's record (statusCode, isRetryable) is exact; the screen only shows the message
+                hit = ad.llm_status(self.project, name, since)
+            if hit is None:
+                hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
+            if hit is None:
+                return None
         kind, reason = hit
         who = {"agent": name, "tab": tab.name if tab else "?"}
         done = step.setdefault("llm_resumes", [])
@@ -616,12 +693,16 @@ class Runner:
         if time.time() + wait > deadline:
             return "final", "timeout", f"시간 초과 (LLM 오류 재개를 기다리다 총 상한에 도달): {reason[:160]}"
         end = time.time() + wait
+        llm_blocked, checked = from_blocked, time.time()
         while time.time() < end:
             self._check_stop()
             st = self._status(name)
             if st == "blocked":
-                return "busy", True
-            if st not in READY_STATES:
+                if llm_blocked and time.time() - checked >= LLM_BLOCKED_CHECK_S:  # still only the error, nothing asked since?
+                    llm_blocked, checked = self._llm_blocked(step, name, since) is not None, time.time()
+                if not llm_blocked:
+                    return "busy", True
+            elif st not in READY_STATES:
                 return "busy", False  # someone (the user) already got it going again
             time.sleep(min(0.5, max(0.01, end - time.time())))
         done.append({"at": time.time(), "wait_s": wait, "reason": reason[:200]})
@@ -629,7 +710,7 @@ class Runner:
         ua.audit(self.project, "llm_retry", who, n=len(done), reason=reason[:200], wait_s=wait)
         text = f"[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 {out}에 쓰세요"
         step["sent_at"] = time.time()
-        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000))
+        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step, llm_since=since)
         if err:
             return "final", err[0], err[1]
         return "sent", blocked
@@ -844,7 +925,7 @@ class Runner:
             step["error"] = f"agent가 아직 끝나지 않았습니다: {e}"
             self._save()
             return "timeout"
-        if st == "blocked" and self._tab_mode(name) != "off":
+        if st == "blocked" and (self._tab_mode(name) != "off" or self._llm_blocked(step, name) is not None):
             deadline = time.time() + (step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S)
             try:
                 self._lock(name)
@@ -860,7 +941,7 @@ class Runner:
             self._save()
             return status
         if st == "blocked":
-            step["status"], step["error"] = "blocked", "여전히 승인 대기 중입니다"
+            step["status"], step["error"] = "blocked", self._blocked_msg(step, name).replace("승인 대기 중입니다", "여전히 승인 대기 중입니다")
             return "blocked"
         if _nonempty(out):
             step["status"], step["error"] = "ok", None
