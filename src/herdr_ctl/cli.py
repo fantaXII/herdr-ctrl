@@ -1042,10 +1042,11 @@ def cmd_role(args) -> int:
 
 
 def cmd_changes(args) -> int:
-    from .watch import apply_change, default_actions, detect, save_pending
+    from .watch import (apply_change, default_actions, detect, error_line, record_failure,
+                        save_pending, with_errors)
     ctx = load_ctx(args)
     guard(ctx, current_actor(ctx), "changes")
-    changes = detect(ctx, tab=args.tab)
+    changes = with_errors(ctx.project, detect(ctx, tab=args.tab))
     if not changes:
         if args.tab is None:
             save_pending(ctx.project, [])
@@ -1057,6 +1058,8 @@ def cmd_changes(args) -> int:
     remaining = []
     for ch in changes:
         print(f"{ch.name}: {ch.detail}")
+        if ch.error:
+            print("  " + error_line(ch.error, ch.error_at))
         actions = default_actions(ch)
         if args.list:
             remaining.append(ch)
@@ -1075,12 +1078,13 @@ def cmd_changes(args) -> int:
             print("  → " + apply_change(ctx, ch, action, handoff=not args.no_handoff))
         except (RuntimeError, KeyError, HerdrError, LockBusy) as e:
             print(f"  ✘ {e}")
+            record_failure(ctx.project, ch, e)
             remaining.append(ch)
         if action == "skip":
             remaining.append(ch)
     if args.tab is not None:  # other tabs' changes stay pending as they were
         mine = {c.name for c in changes}
-        remaining += [c for c in detect(ctx) if c.name not in mine]
+        remaining += [c for c in with_errors(ctx.project, detect(ctx)) if c.name not in mine]
     save_pending(ctx.project, list({id(c): c for c in remaining}.values()))
     return 0
 

@@ -345,11 +345,12 @@ async function api(method, path, body) {
   if (!r.ok) { const err = new Error((data && data.error) || ("HTTP " + r.status)); err.status = r.status; throw err; }
   return data;
 }
-function toast(msg, action) {  // action: {label, fn} → a link button in the toast (kept a bit longer)
+function toast(msg, action, sticky) {  // action: {label, fn} → a link button in the toast (kept a bit longer); sticky: stays until clicked
   const t = h("div", { class: "toast" }, msg);
   if (action) t.append(" ", h("button", { class: "link", onclick: () => { t.remove(); action.fn(); } }, action.label));
+  if (sticky) { t.append(" ", h("button", { class: "link", onclick: () => t.remove() }, "닫기")); }
   document.body.append(t);
-  setTimeout(() => t.remove(), action ? 8000 : 4000);
+  if (!sticky) setTimeout(() => t.remove(), action ? 8000 : 4000);
 }
 const code = (t) => h("code", {}, t);
 const desc = (...parts) => h("p", { class: "desc" }, ...parts);
@@ -2798,7 +2799,10 @@ function showApply() {
     const opts = c.actions.includes("skip") ? c.actions : c.actions.concat(["skip"]);
     selects[c.name] = h("select", { "aria-label": c.name + " 조치" },
       opts.map((a, i) => h("option", { value: a, selected: i === 0 }, ACTION_LABELS[a] || a)));
-    return h("tr", {}, h("td", {}, h("b", {}, c.name)), h("td", { class: "small" }, c.detail), h("td", {}, selects[c.name]));
+    const failed = c.error ? "지난 반영 실패" + (c.error_at ? " (" + new Date(c.error_at * 1000).toTimeString().slice(0, 5) + ")" : "") + ": " + c.error : null;
+    return h("tr", {}, h("td", {}, h("b", {}, c.name)),
+      h("td", { class: "small" }, c.detail, failed ? h("div", { class: "apply-err", style: "color:var(--err)" }, failed) : null),
+      h("td", {}, selects[c.name]));
   }))));
   $("applyLater").onclick = () => dlg.close();
   $("applyNow").onclick = async () => {
@@ -2809,7 +2813,8 @@ function showApply() {
       S.pending = res.changes;
       dlg.close();
       toast((res.results.length ? res.results.join(" · ") : "반영할 것이 없었습니다")
-        + (S.pending.length ? " — 남은 변경 " + S.pending.length + "건" : ""));
+        + (S.pending.length ? " — 남은 변경 " + S.pending.length + "건" : ""),
+        null, res.results.some((r) => r.includes("✘")));  // a failure stays on screen until closed (and in the dialog)
       renderHeader();
     } catch (e) { toast(e.message); }
     finally { $("applyNow").disabled = false; $("applyNow").textContent = "지금 반영"; }

@@ -776,21 +776,22 @@ class UIServer:
         return Ctx(project, cfg, self.herdr(cfg.session), State(project))
 
     def get_changes(self, project: Project) -> dict:
-        from .watch import default_actions, detect
+        from .watch import default_actions, detect, with_errors
         ctx = self.live_ctx(project)
         if ctx is None:
             return {"running": False, "changes": []}
-        return {"running": True, "changes": [{"name": c.name, "type": c.type, "detail": c.detail,
-                                              "actions": default_actions(c)} for c in detect(ctx)]}
+        return {"running": True, "changes": [{"name": c.name, "type": c.type, "detail": c.detail, "error": c.error,
+                                              "error_at": c.error_at, "actions": default_actions(c)}
+                                             for c in with_errors(project, detect(ctx))]}
 
     def apply_changes(self, project: Project, body: dict) -> dict:
-        from .watch import apply_change, default_actions, detect, save_pending
+        from .watch import apply_change, default_actions, detect, record_failure, save_pending, with_errors
         ctx = self.live_ctx(project)
         if ctx is None:
             raise ApiError(409, "세션이 실행 중이 아니거나 저장된 설정에 오류가 있습니다")
         chosen = body.get("actions") or {}
         results, remaining = [], []
-        for ch in detect(ctx):
+        for ch in with_errors(project, detect(ctx)):
             action = chosen.get(ch.name, "skip")
             if action not in default_actions(ch) or action == "skip":
                 remaining.append(ch)
@@ -799,6 +800,7 @@ class UIServer:
                 results.append(apply_change(ctx, ch, action))
             except (RuntimeError, KeyError, HerdrError, LockBusy) as e:
                 results.append(f"{ch.name}: ✘ {e}")
+                record_failure(project, ch, e, echo=True)
                 remaining.append(ch)
         save_pending(project, remaining)
         return {"results": results, **self.get_changes(project)}

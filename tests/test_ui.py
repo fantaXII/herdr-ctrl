@@ -887,3 +887,30 @@ def test_ui_saved_start_mode_reaches_a_config_default_runtime_file(client, tmp_p
     assert st == 200 and ua.read_mode(p, "X")["mode"] == "approve"
     cfg["data"]["tabs"]["X"]["unattended_policy"] = {"flood_guard": False}
     assert client.json("PUT", "/api/project/projA/config", {"data": cfg["data"], "version": saved["version"]})[0] == 200
+
+
+def test_apply_failure_is_saved_listed_and_shown(client, tmp_path, herdr):
+    """The reason an apply failed stays: pending file, hc.log, the changes API and the page's dialog."""
+    from herdr_ctl import watch as W
+    from herdr_ctl.up import up
+    from conftest import make_ctx
+    p = make_project(tmp_path)
+    register("projA", p.root)
+    h = herdr("projA")
+    up(make_ctx(p, h), start_watch=False)
+    herdr.running = {"projA"}
+    _, cfg = client.json("GET", "/api/project/projA")
+    data = cfg["data"]
+    data["tabs"]["X"]["agents"]["x1"]["model"] = "opus"
+    assert client.json("PUT", "/api/project/projA/config", {"data": data, "version": cfg["version"]})[0] == 200
+    h.agents["x1"].status = "blocked"  # restart refuses: waiting for an approval
+    st, res = client.json("POST", "/api/project/projA/apply", {"actions": {"x1": "restart"}})
+    assert st == 200 and any("✘" in r for r in res["results"])
+    [c] = [c for c in res["changes"] if c["name"] == "x1"]
+    assert "승인 대기" in c["error"] and c["error_at"] > 0
+    assert W.load_pending(p)[0]["error"] == c["error"]
+    assert "변경 반영 실패: x1" in W.log_path(p).read_text()
+    st, ch = client.json("GET", "/api/project/projA/changes")  # a later look still has it
+    assert [x["error"] for x in ch["changes"] if x["name"] == "x1"] == [c["error"]]
+    page = (Path(ui_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
+    assert "지난 반영 실패" in page and "c.error" in page and 'r.includes("✘")' in page

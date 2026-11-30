@@ -30,6 +30,8 @@ class Change:
     name: str
     type: str  # role | restart | relayout | add | remove | flow
     detail: str
+    error: str | None = None  # why the last attempt to apply it failed (kept while it stays pending)
+    error_at: float | None = None
 
     @property
     def needs_restart(self) -> bool:
@@ -191,6 +193,12 @@ def _wait_shell(ctx: Ctx, pane: str, timeout_s: float = 20.0) -> bool:
     return False
 
 
+# herdr errors that mean the prompt was never delivered: waiting for a file would be pointless.
+# Anything else (agent_prompt_stalled, timeout, cli_failed, unknown codes) may come after delivery.
+PROMPT_NOT_DELIVERED = frozenset({"agent_not_found", "pane_not_found", "not_found", "pane_not_available",
+                                  "herdr_not_found", "agent_not_ready"})
+
+
 def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
     """Ask live agent `name` (idle) to write its handoff file and wait for it. Raises HandoffMissing
     (or RuntimeError) when no file came."""
@@ -200,14 +208,17 @@ def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
     previous = hp.read_text() if hp.exists() else ""
     hp.unlink(missing_ok=True)
     turned = True  # `prompt --wait` returned: the agent finished a turn on it
+    t0 = _now()
     try:
         try:
             ctx.h.agent_prompt(name, HANDOFF_PROMPT.format(path=hp), wait=True,
                                timeout_ms=int(timeout_s * 1000))
         except HerdrError as e:
-            if e.code != "agent_prompt_stalled":
+            if e.code in PROMPT_NOT_DELIVERED:
                 raise RuntimeError(f"인수인계 요청 실패: {e}") from e
-            _await_handoff(ctx, name, hp, timeout_s)
+            # The prompt may already be typed in (stalled, wait timeout, a dropped socket, ...): keep waiting
+            # for the file within what is left of the timeout instead of giving up on the agent's turn.
+            _await_handoff(ctx, name, hp, max(timeout_s - (_now() - t0), 1.0))
     except HandoffMissing as e:
         turned = e.turned
     if not (hp.exists() and hp.read_text().strip()):
@@ -430,8 +441,36 @@ def pending_path(project):
     return project.var_dir / "pending_changes.json"
 
 
+def _key(c) -> tuple:
+    get = c.get if isinstance(c, dict) else lambda k: getattr(c, k)
+    return get("name"), get("type"), get("detail")
+
+
+def with_errors(project, changes: list[Change]) -> list[Change]:
+    """Fill in the last failure saved for each still-pending change (detect() knows nothing of it)."""
+    old = {_key(c): c for c in load_pending(project) if isinstance(c, dict) and c.get("error")}
+    for ch in changes:
+        prev = old.get(_key(ch))
+        if prev and ch.error is None:
+            ch.error, ch.error_at = prev["error"], prev.get("error_at")
+    return changes
+
+
+def record_failure(project, ch: Change, err, echo: bool = False) -> None:
+    """Remember why applying `ch` failed (pending_changes.json) and put one line in hc.log."""
+    ch.error, ch.error_at = str(err), time.time()
+    line = f"[hctrl] 변경 반영 실패: {ch.name} — {err}"
+    (say if echo else log_line)(project, line)
+
+
 def save_pending(project, changes: list[Change]) -> None:
+    with_errors(project, changes)  # a change still waiting keeps its last error; solved or gone ones lose it
     write_json(pending_path(project), [asdict(c) for c in changes])
+
+
+def error_line(error: str, at: float | None) -> str:
+    """'지난 반영 실패 (HH:MM): <이유>'"""
+    return "지난 반영 실패" + (f" ({time.strftime('%H:%M', time.localtime(at))})" if at else "") + f": {error}"
 
 
 def load_pending(project) -> list[dict]:
