@@ -48,7 +48,7 @@ DEFAULT_POLICY = {"answer_timeout": 600.0, "max_answers_per_ask": 30, "deny": []
                   # PLAN 2-7/2-8 (always on, unattended or not): auto-resume after an LLM error, stall notice
                   "llm_retry_max": 6, "llm_error_patterns": [], "stall_notice": 600.0}
 # args that collide with what hctrl itself passes (permission flags, injected hook settings)
-# opencode: --agent / --auto come from primary_agent / permission
+# opencode 1.x: --agent / --auto come from primary_agent / permission (2.x: the session, see oc2.py)
 OPENCODE_MANAGED_ARGS = ("--agent", "--auto")
 MANAGED_ARGS = ("--permission-mode", "--allowedTools", "--allowed-tools", "--disallowedTools",
                 "--disallowed-tools", "--settings")
@@ -222,8 +222,10 @@ def _suggest(key: str, allowed: set[str]) -> str:
 
 class _Checker:
     def __init__(self, which: Callable[[str], str | None], integrations: dict[str, str] | None,
-                 root: Path | None, primary_agents: list[str] | None = None):
+                 root: Path | None, primary_agents: list[str] | None = None,
+                 opencode_major: Callable[[], int | None] | None = None):
         self.primary_agents = primary_agents  # cached opencode primary agent names (None = unknown)
+        self.opencode_major = opencode_major or (lambda: None)  # asked only when a message depends on it
         self.issues: list[Issue] = []
         self.which = which
         self.integrations = integrations
@@ -284,7 +286,8 @@ class _Checker:
                                             "위험한 명령도 묻지 않고 실행합니다. 처음 쓰는 PC라면 claude가 시작할 때 "
                                             "확인 창을 띄우니, claude --permission-mode bypassPermissions를 "
                                             "한 번 직접 실행해 수락해 두세요")
-        elif kind == "opencode" and "permission" in data and perm not in ("ask", "auto"):
+        elif kind == "opencode" and "permission" in data and perm not in ("ask", "auto") \
+                and self.opencode_major() != 2:  # 2.x: every permission is supported (session permissions, oc2.py)
             self.warn(f"{path}.permission", f"opencode는 auto(--auto)만 지원하고 '{perm}'은 적용되지 않습니다(ask는 설정 파일에 맡김). "
                                             "나머지는 opencode 설정 파일을 따릅니다")
         args = data.get("args") or []
@@ -346,8 +349,9 @@ class _Checker:
 
 def check_data(data: Any, root: Path | None = None, which: Callable[[str], str | None] = shutil.which,
                integrations: dict[str, str] | None = None,
-               primary_agents: list[str] | None = None) -> tuple[Config | None, list[Issue]]:
-    c = _Checker(which, integrations, root, primary_agents)
+               primary_agents: list[str] | None = None,
+               opencode_major: Callable[[], int | None] | None = None) -> tuple[Config | None, list[Issue]]:
+    c = _Checker(which, integrations, root, primary_agents, opencode_major)
     if not isinstance(data, dict):
         c.err("config", "최상위는 객체여야 합니다")
         return None, c.issues
@@ -716,6 +720,11 @@ def check_file(path: Path, **kw) -> tuple[Config | None, list[Issue]]:
     if issues:
         return None, issues
     kw.setdefault("primary_agents", cached_primary_agents())
+
+    def installed_major():
+        from .ocadapter import opencode_major
+        return opencode_major()
+    kw.setdefault("opencode_major", installed_major)
     return check_data(data, root=path.parent.parent, **kw)
 
 
@@ -744,8 +753,11 @@ PERMISSION_ARGS = {
 
 def agent_args(m: Member, system_prompt_file: Path | None = None,
                settings_file: Path | None = None, handoff_file: Path | None = None,
-               plugin_dir: Path | None = None) -> list[str]:
-    """Native CLI args passed after `--` to `herdr agent start`."""
+               plugin_dir: Path | None = None, opencode_v2: bool = False) -> list[str]:
+    """Native CLI args passed after `--` to `herdr agent start`. opencode 2.x gets only the user's args here:
+    model, agent and permission live in its session (oc2.py), and its TUI refuses -m / --agent."""
+    if opencode_v2 and m.kind == "opencode":
+        return list(m.args)
     args: list[str] = []
     if m.model:
         if m.kind == "claude":

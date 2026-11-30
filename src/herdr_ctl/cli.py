@@ -402,10 +402,7 @@ def opencode_support_notes(cfg, project) -> list[str]:
     """The installed opencode's version and whether unattended mode supports it (only when an opencode member
     sits in a tab with an orchestrator, where it would matter)."""
     from . import ocadapter
-    if not any(m.kind == "opencode" for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents):
-        return []
-    ok, text = ocadapter.support_line(project)
-    return [("" if ok else "⚠ ") + text]
+    return ocadapter.support_notes(cfg, project)
 
 
 def cmd_up(args) -> int:

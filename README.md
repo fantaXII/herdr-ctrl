@@ -157,7 +157,7 @@ hctrl
 
 - 고칠 때마다 검사가 돌고, 오른쪽 위에 `검사 ✔` 또는 `오류 N`이 보입니다. 오류가 있으면 [저장] 대신 **[임시 저장]**이 나타나고(아래 참고), 문제가 있는 단계에는 왼쪽 메뉴에 ✘/⚠ 표시가 붙습니다. 아래 **검사 결과**의 항목을 누르면 그 위치로 이동합니다.
 - 문제가 있는 입력칸 옆과 왼쪽 메뉴에 ⚠/✘가 붙고, 마우스를 올리면 내용이 보입니다. 탭 화면 맨 위에도 그 탭의 검사 결과가 나옵니다. 새 경고가 있는 채로 저장하면 경고 목록을 보여 주고 한 번 더 묻습니다.
-- 권한은 claude agent에서 모두 고를 수 있습니다. opencode는 `auto`(`--auto`)만 고를 수 있고, 그 밖의 종류는 각자의 설정 파일을 따르므로 선택칸이 꺼집니다.
+- 권한은 claude agent와 opencode 2.x에서 모두 고를 수 있습니다. opencode 1.x는 `auto`(`--auto`)만 고를 수 있고, 그 밖의 종류는 각자의 설정 파일을 따르므로 선택칸이 꺼집니다.
 - 처음 설정할 때(config.yaml이 없을 때)는 화면 아래에 **[← 이전] [다음 탭 →] / [③ flow (선택) →] [만들고 세션 열기]**가 나옵니다. 이미 설정이 있으면 아래 막대 없이 오른쪽 위 **[저장]**과 **[저장하고 세션 열기]**를 씁니다(세션 안에서 연 화면이면 저장 후 반영 창).
 - 저장하지 않은 변경이 있으면 오른쪽 위에 `● 저장 안 됨`이 보입니다.
 - 설정이 아직 완성되지 않아 오류가 남아 있어도 **[임시 저장]**으로 지금 상태를 보관할 수 있습니다. 임시 저장본은 `config.yaml`이 아니라 프로젝트 밖 상태 폴더(`~/.local/state/herdr_ctl/<프로젝트>-<digest>/config.draft.json`)에 저장되므로, 실행 중인 세션이나 `hctrl up`에는 영향이 없습니다. 다음에 설정 화면을 열면 임시 저장본을 이어서 불러오고(`● 임시 저장됨`), 오류를 모두 고치면 버튼이 **[저장]**으로 바뀝니다. 저장하면 임시 저장본은 지워집니다. **[임시본 버리기]**로 `config.yaml` 내용으로 돌아갈 수 있습니다.
@@ -403,7 +403,28 @@ agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청�
 
 `bypass`는 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행하므로, 격리된 환경(컨테이너, 전용 worktree 등)에서만 쓰세요. `args`에 우회 옵션(`--dangerously-skip-permissions`, `bypassPermissions` 등)을 직접 넣는 것은 여전히 `hctrl check`에서 오류입니다. `permission: bypass`로 명시하세요.
 
-opencode는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다. 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`는 설정 파일에 맡긴다는 뜻이라 경고하지 않고, `edit`/`readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서 opencode `auto`는 오류입니다(무인 모드의 opencode 지원은 [1.x만](#6-무인-모드-unattended)입니다). `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
+opencode 1.x는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다(2.x는 아래). 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`는 설정 파일에 맡긴다는 뜻이라 경고하지 않고, `edit`/`readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서 opencode `auto`는 오류입니다(무인 모드의 opencode 지원은 [1.x만](#6-무인-모드-unattended)입니다). `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
+
+#### opencode 2.x (기본 모드)
+
+opencode 2.x(2.4.3에서 확인)는 `hctrl up`/`send`/`ask`/`run`/`restart`/`down`이 1.x처럼 동작합니다. **무인 모드는 아직 지원하지 않습니다**(예정): 2.x agent의 질문과 승인은 사용자에게 넘어가고, `hctrl check`/`hctrl status`에 `opencode 2.4.3: 기본 모드 지원, 무인 모드 미지원(예정)`이 보입니다.
+
+- **실행 파일**: PATH의 `opencode` 하나만 씁니다. hctrl과 herdr가 모두 PATH의 `opencode`를 실행하므로, 2.x를 쓰려면 PATH에서 `opencode`가 2.x를 가리키게 하세요(버전은 `opencode --version`으로 자동 감지하고, 1.x는 그대로 지원합니다). 1.x와 2.x를 한 PC에서 번갈아 쓰는 것은 지원 대상이 아닙니다(둘이 같은 `opencode.db`를 씁니다). 개발·테스트에는 `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_STATE_HOME`를 분리한 환경을 권합니다.
+- **서비스**: 2.x는 모든 창이 백그라운드 서비스 하나(`opencode serve --service`, 고정 포트)를 함께 씁니다. hctrl은 agent를 띄우기 전에 서비스를 확인하고 없으면 `opencode service start`로 띄웁니다(2~4초). **hctrl은 서비스를 끄지 않습니다**(다른 opencode와 공유). 끄려면 직접 `opencode service stop`을 실행하세요. 서비스가 이미 다른 환경에서 같은 포트를 쓰고 있으면 시작 실패 사유가 `hctrl up`/`status`에 나옵니다.
+- **agent 시작 방식**: 2.x의 TUI는 `-m`/`--agent`를 받지 않고 agent별 환경 변수(`OPENCODE_CONFIG`)도 서비스에 전달되지 않습니다. 그래서 hctrl이 서비스 API로 **대화(세션)를 먼저 만들고**(`agent`=`primary_agent`, `model`, 권한, 작업 폴더, 역할 brief) `opencode -s <세션 ID>`로 붙입니다. 세션 ID는 다른 대화 ID처럼 hctrl 상태 폴더의 `sessions.json`에 저장됩니다. 1.x용 쉘 무장(`OPENCODE_CONFIG`)과 plugin 파일은 만들지 않습니다.
+- **재시작**: `hctrl restart`(기본)와 `hctrl tab reopen`은 저장된 세션 ID로 같은 대화에 다시 붙고, 그때 권한·brief·agent·모델을 새 설정으로 바꿉니다. `--fresh`/`--no-handoff`는 새 세션을 만들고 인수인계 파일 경로를 그 brief에 넣습니다. 서비스를 다시 띄워도 세션은 남습니다. brief가 262144바이트를 넘으면 경고하고 파일을 먼저 읽으라는 짧은 지시로 대체합니다.
+- **권한**: 세션 권한 규칙으로 적용되며 `--auto` 플래그는 쓰지 않습니다(`--auto`는 `prompt --wait`의 반환을 틀어지게 합니다). 2.x는 기본이 모두 허용이라 아래 규칙이 승인을 요구합니다.
+
+| `permission` | 세션 규칙 |
+|---|---|
+| `ask` | 명령 실행 ask, 파일 수정 ask |
+| `edit` (작업 agent 기본) | 파일 수정 allow, 명령 실행 ask |
+| `readonly` (orchestrator 기본) | 파일 수정 ask, 명령 실행 ask, `hctrl *` 명령 allow |
+| `auto`, `bypass` | 모두 allow. 단 opencode 기본 보호 규칙(`.env` 읽기 ask, browser deny, 서명 없는 skill ask)은 유지 |
+
+  orchestrator에는 마지막에 `hctrl auto on*`(`hctrl * auto on*`, `herdr_ctl` 형태 포함) ask 규칙이 붙습니다. 무인 모드가 아직 없으므로 지금은 확인창만 뜹니다.
+- **agent 목록·모델 목록**: 설정 화면의 주 agent 목록은 서비스가 떠 있으면 `/api/agent`로, 아니면 `opencode debug agents`(10~20초)로 받아 `primary`이고 숨김이 아닌 것만 보여 줍니다. 모델 목록은 1.x와 같은 `opencode models`입니다.
+- 2.x에서는 `permission`이 모두 지원되어 1.x의 "auto만 지원" 경고가 나오지 않습니다. `args`에 `-m`·`--agent`·`--auto`를 직접 넣지 마세요(2.x TUI가 거부하거나 위 방식과 충돌합니다).
 
 claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이 떠 있으면 hctrl이 보내는 첫 지시가 막히므로, 처음 쓰는 PC에서는 터미널에서 `claude --permission-mode bypassPermissions`를 한 번 실행해 수락해 두세요. 수락하면 이후로는 묻지 않습니다. `args`에 `--permission-mode`, `--allowedTools`, `--settings`를 직접 넣으면 hctrl이 넣는 값과 충돌하므로 `hctrl check`가 경고합니다.
 
@@ -679,7 +700,7 @@ orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번
 
 orchestrator가 있는 탭에서 작업 agent의 **질문과 승인 요청에 orchestrator가 대신 답하게** 합니다. **기본은 off**입니다. 켜지 않으면 지금까지처럼 모두 사용자가 처리합니다. 무인 모드는 **실행 중에 켜고 끕니다**(재시작 없이). 설정 파일의 `unattended`는 "시작 기본 모드"일 뿐입니다.
 
-> **opencode는 1.x를 지원합니다(1.19.4에서 확인).** 2.x는 아직 지원하지 않으며, `opencode --version`으로 버전을 확인해 2.x이거나 확인할 수 없으면 무인 모드를 적용하지 않고 질문과 승인이 사용자에게 넘어갑니다(`hctrl check`·`hctrl status`가 경고). opencode는 claude와 처리 방식이 조금 다릅니다: [opencode에서는](#opencode-1x에서의-차이) 참고.
+> **opencode 무인 모드는 1.x를 지원합니다(1.19.4에서 확인).** 2.x는 기본 모드만 지원하고 무인 모드는 아직 지원하지 않으며, `opencode --version`으로 버전을 확인해 2.x이거나 확인할 수 없으면 무인 모드를 적용하지 않고 질문과 승인이 사용자에게 넘어갑니다(`hctrl check`·`hctrl status`가 경고). opencode는 claude와 처리 방식이 조금 다릅니다: [opencode에서는](#opencode-1x에서의-차이) 참고.
 
 ```yaml
 tabs:

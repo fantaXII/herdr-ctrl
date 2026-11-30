@@ -1,9 +1,10 @@
 """opencode adapters (PLAN B-0): one per major version, only what differs between versions lives here.
 
 Version first: `opencode --version` of the executable that will actually run (cached by its path, mtime and
-size), then the adapter for that major version. No adapter (2.x not implemented yet, version unknown) means
-"unattended mode not supported": nothing is installed, the agent's questions and approvals stay with the
-user, and `hctrl check`/`hctrl status` say so.
+size), then the adapter for that major version. No adapter (2.x: basic mode only, see oc2.py; version unknown)
+means "unattended mode not supported": nothing is installed, the agent's questions and approvals stay with the
+user, and `hctrl check`/`hctrl status` say so. ADAPTERS holds the *unattended-mode* adapters only; whether the
+basic mode takes the 2.x path is `is_v2()`.
 
 An adapter owns (B-0 1~5): the plugin code it generates and how it answers (1), the config keys that load
 the plugin (2), the confirmation-dialog rules (3, orchestrator side, later), the translation of an opencode
@@ -45,7 +46,7 @@ def version_cache_path(project: Project | None = None) -> Path:
 
 
 def find_binary() -> str | None:
-    return shutil.which("opencode")
+    return shutil.which("opencode")  # herdr starts the PATH's `opencode` too: one executable, version detected
 
 
 def detect(project: Project, binary: str | None = None, run=subprocess.run) -> dict:
@@ -85,9 +86,24 @@ def adapter_for(project: Project, binary: str | None = None):
     return cls() if cls else None
 
 
+def opencode_major(project: Project | None = None, binary: str | None = None, run=subprocess.run) -> int | None:
+    """Major version of the opencode on PATH (None when unknown). 2 = the basic-mode path of oc2.py."""
+    try:
+        return detect(project, binary, run).get("major")  # the version cache ignores the project
+    except Exception:  # noqa: BLE001 - a version that cannot be read must never break config checks
+        return None
+
+
+def is_v2(project: Project | None = None, run=subprocess.run) -> bool:
+    return opencode_major(project, None, run) == 2
+
+
 def support_line(project: Project, binary: str | None = None) -> tuple[bool, str]:
-    """(supported, text) for `hctrl check` / `hctrl status`."""
+    """(unattended mode supported, text) for `hctrl check` / `hctrl status`."""
     d = detect(project, binary)
+    if d.get("major") == 2:
+        return False, (f"opencode {d['version']}: 기본 모드 지원, 무인 모드 미지원(예정). "
+                       "opencode agent의 질문/승인은 사용자에게 넘어갑니다")
     if d.get("version") is None:
         return False, ("opencode 버전을 확인하지 못했습니다: 무인 모드를 적용하지 않습니다 "
                        "(opencode agent의 질문/승인은 사용자에게 넘어갑니다)")
@@ -100,9 +116,13 @@ def support_line(project: Project, binary: str | None = None) -> tuple[bool, str
 def support_notes(cfg, project: Project) -> list[str]:
     """Version and support line for `hctrl check` / `hctrl status`: only when an opencode work agent sits in a tab
     with an orchestrator (where unattended mode would matter)."""
+    ok, text = support_line(project)
+    if opencode_major(project) == 2:  # basic mode matters for every opencode member, not only unattended tabs
+        if any(m.kind == "opencode" for t in cfg.open_tabs for m in t.members):
+            return [text]
+        return []
     if not any(m.kind == "opencode" for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents):
         return []
-    ok, text = support_line(project)
     return [("" if ok else "⚠ ") + text]
 
 

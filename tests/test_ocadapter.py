@@ -106,9 +106,13 @@ def test_check_and_status_show_version_and_support(tmp_path, fake_opencode, caps
     assert oa.support_notes(ctx.cfg, ctx.project) == ["opencode 1.19.4: 무인 모드 지원 (1.x)"]
     fake_opencode("2.1.0")
     notes = oa.support_notes(ctx.cfg, ctx.project)
-    assert notes and notes[0].startswith("⚠ opencode 2.1.0: 무인 모드 미지원")
+    # 2.x: basic mode works (oc2.py), unattended mode is not there yet
+    assert notes and notes[0].startswith("opencode 2.1.0: 기본 모드 지원, 무인 모드 미지원(예정)")
     from herdr_ctl.up import status
     assert any("opencode 2.1.0" in l for l in status(ctx))
+    fake_opencode("3.0.0")  # a major nobody has looked at: still unsupported, with the warning
+    notes = oa.support_notes(ctx.cfg, ctx.project)
+    assert notes and notes[0].startswith("⚠ opencode 3.0.0: 무인 모드 미지원")
     # no opencode work agent in an orchestrated tab: nothing to say
     c2 = make_ctx(make_project(tmp_path / "n", CFG.replace("@MODE@", "off").replace("kind: opencode", "kind: claude"), name="n"))
     assert oa.support_notes(c2.cfg, c2.project) == []
@@ -139,7 +143,7 @@ def test_plugin_goes_to_the_private_dir_and_into_the_agents_opencode_config(tmp_
 
 
 def test_no_plugin_for_an_unsupported_opencode(tmp_path, fake_opencode):
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")  # an unsupported major (2.x has its own basic-mode path, oc2.py)
     ctx = live(tmp_path)
     assert "plugin" not in agent_config(ctx)
     assert not (ctx.project.secure_dir / "opencode" / "o1-plugin.js").exists()
@@ -454,7 +458,7 @@ def test_orchestrator_config_has_ask_rules_command_and_guard_plugin(tmp_path, fa
 
 
 def test_orchestrator_without_an_adapter_gets_nothing(tmp_path, fake_opencode):
-    fake_opencode("2.0.0")
+    fake_opencode("3.0.0")  # an unsupported major (2.x has its own basic-mode path, oc2.py)
     ctx = oo_ctx(tmp_path)
     cfg = orch_config(ctx)
     assert set(cfg) == {"instructions"}

@@ -86,7 +86,12 @@ def opencode_models(run: Callable[..., Any] = subprocess.run) -> dict[str, list[
 
 
 def opencode_agents(run: Callable[..., Any] = subprocess.run) -> list[str]:
-    """`opencode agent list` → selectable primary agent names (empty when opencode is missing/fails)."""
+    """`opencode agent list` → selectable primary agent names (empty when opencode is missing/fails).
+    opencode 2.x has no such command: the running service's /api/agent or `opencode debug agents` (oc2.list_agents)."""
+    from .ocadapter import is_v2
+    if is_v2(None, run):
+        from . import oc2
+        return oc2.list_agents(run=run)
     try:
         out = run(["opencode", "agent", "list"], capture_output=True, text=True, timeout=AGENTS_TIMEOUT_S).stdout
     except (OSError, subprocess.TimeoutExpired):
@@ -586,7 +591,22 @@ class UIServer:
                 "parse_error": parse_error, "running": running,
                 "issues": self._check_fresh(project, data) if data is not None else [],
                 "draft": self.load_draft(project), "roles": self.role_summary(project),
-                "git": git, "branch": git_branch(project.root) if git else None}  # worktree needs a git repository
+                "git": git, "branch": git_branch(project.root) if git else None,  # worktree needs a git repository
+                "opencode_major": self._opencode_major(data)}
+
+    @staticmethod
+    def _opencode_major(data) -> int | None:
+        """The installed opencode's major version, only when the config has an opencode member (the page offers
+        every permission for 2.x, only `auto` for 1.x). Cached by ocadapter; None when unknown."""
+        try:
+            agents = [a for t in (data.get("tabs") or {}).values() if isinstance(t, dict)
+                      for a in list((t.get("agents") or {}).values()) + [t.get("orchestrator")] if isinstance(a, dict)]
+        except AttributeError:
+            return None
+        if not any(a.get("kind") == "opencode" for a in agents):
+            return None
+        from .ocadapter import opencode_major
+        return opencode_major()
 
     def role_summary(self, project: Project) -> dict:
         """{member: lines in its role detail (prompt)} for the saved config's agents and orchestrators."""

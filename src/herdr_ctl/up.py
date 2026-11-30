@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 import subprocess
 from dataclasses import dataclass, field
@@ -346,6 +347,15 @@ def resume_id(ctx: Ctx, m: Member, sess: dict | None) -> str | None:
         from .orchestrator import claude_transcript
         if claude_transcript(sess["id"]) is None:
             return None  # the transcript is gone: a fresh start is all that is left
+    if m.kind == "opencode":
+        from .ocadapter import is_v2
+        if is_v2(ctx.project):  # 2.x: the conversation lives in the shared service; ask it
+            from . import oc2
+            try:
+                if not oc2.session_exists(oc2.ensure_service(), sess["id"]):
+                    return None
+            except oc2.OcError:
+                return None
     return sess["id"]
 
 
@@ -447,6 +457,36 @@ def arm_pane_shell(ctx: Ctx, m: Member, pane_id: str, sealed: Path) -> bool:
     return True
 
 
+def _oc2_error():
+    from .oc2 import OcError
+    return OcError
+
+
+def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) -> str:
+    """opencode 2.x: the session id `opencode -s` attaches to. `resume`: that conversation, brought up to date with
+    the current permissions/brief/agent/model; otherwise a new one (agent, model, permissions, brief). The brief of
+    this start already holds the handoff. An entry over the service's size limit is replaced by a pointer to a file."""
+    from . import oc2
+    svc = oc2.ensure_service()
+    text = brief.read_text()
+
+    def warn(msg: str) -> None:
+        print(f"[hctrl] {m.name}: {msg}", file=sys.stderr)
+    if len(text.encode()) > oc2.BRIEF_MAX_BYTES:
+        path = _private_write(sealed_brief_path(ctx.project, m, start=True), text)
+        warn(f"brief가 {oc2.BRIEF_MAX_BYTES}바이트를 넘어 파일로 두고 읽으라고 지시합니다: {path}")
+        text = f"[hctrl] 역할과 규칙이 길어 파일에 있습니다. 먼저 이 파일을 읽고 그대로 따르세요: {path}"
+    if resume:
+        oc2.sync_session(svc, resume, m, text, warn)
+        sid = resume
+    else:
+        rec = ctx.state.member(m.name) or {}
+        directory = rec.get("cwd") or member_cwd(ctx, ctx.cfg.tab(m.tab), m)
+        sid = oc2.create_session(svc, m, directory, f"hctrl {m.name}", text, warn)
+    update_sessions(ctx.project, lambda r: r.update({m.name: {"agent": "opencode", "id": sid, "at": time.time()}}))
+    return sid
+
+
 def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
                 resume: str | None = None) -> str | None:
     """Start agent `m` in `pane_id` (continuing conversation `resume` when given).
@@ -454,7 +494,17 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     h = ctx.h
     sealed = seal_brief(ctx, m)
     brief = brief_for(ctx, m, handoff)  # this start's brief (with the handoff, when there is one)
-    armed = arm_pane_shell(ctx, m, pane_id, sealed)
+    from .ocadapter import is_v2
+    v2 = m.kind == "opencode" and is_v2(ctx.project)
+    session_id = None
+    if v2:  # opencode 2.x: the conversation is made (or brought up to date) in the service first, nothing is armed in the shell
+        try:
+            session_id = _prepare_session_v2(ctx, m, brief, resume)
+        except _oc2_error() as e:
+            return f"시작 실패: {e}"
+        armed = False
+    else:
+        armed = arm_pane_shell(ctx, m, pane_id, sealed)
     from .unattended import hook_settings, orch_settings, plugin_dir
     tab = ctx.cfg.tab(m.tab)
     settings = (hook_settings(ctx, tab, m) or orch_settings(ctx, tab, m)) if tab else None
@@ -462,8 +512,12 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     # claude reads this start's brief (with its handoff) from a private copy as well
     start_brief = _private_write(sealed_brief_path(ctx.project, m, start=True), brief.read_text()) \
         if m.kind == "claude" else None
-    args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin)
-    if resume and m.kind in RESUME_ARGS:
+    args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin,
+                      opencode_v2=v2)
+    if v2:
+        from . import oc2
+        args = oc2.launch_args(session_id, args)
+    elif resume and m.kind in RESUME_ARGS:
         args = [RESUME_ARGS[m.kind], resume] + args
     try:
         h.agent_start(m.name, m.kind, pane_id, args)
@@ -479,7 +533,7 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     # (without the handoff: that one is told once); the rest get it as a first prompt.
     # A continued conversation already has both. "[hctrl]": not counted as the user's instruction.
     prompt = None
-    if resume:
+    if resume or v2:  # 2.x: the brief (handoff included) is the session's instruction already
         pass
     elif m.kind == "opencode" and armed:
         if handoff:
