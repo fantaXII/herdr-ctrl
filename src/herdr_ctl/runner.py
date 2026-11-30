@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from .config import Flow, Step
-from .herdr import READY_STATES, HerdrError, agent_status
+from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .project import Project
 from .selfcmd import self_cmd
 from .state import LockBusy, acquire, proc_start, read_json, release, same_process_alive, write_json
@@ -110,6 +110,15 @@ def classify_llm_error(screen: str, extra: list[str] | None = None) -> tuple[str
 
 def settle_s() -> float:
     return float(os.environ.get("HC_SETTLE_S", SETTLE_S))
+
+
+LATE_RESULT_S = 60.0  # the turn is over and {out} is missing: how long to keep watching before it counts as failed
+
+
+def late_result_s() -> float:
+    """An agent that ends its turn with a long command left in the background wakes up again when that command
+    finishes (minutes later) and writes the file then. Env HC_LATE_RESULT_S (tests set 0)."""
+    return float(os.environ.get("HC_LATE_RESULT_S", LATE_RESULT_S))
 
 
 class Stopped(Exception):
@@ -312,7 +321,14 @@ class Runner:
                     return self._prompt(name, text, out, timeout_ms, resent=True)
                 return (True, None) if st == "blocked" else (False, (st, err))
             self.no_retry = True  # delivery state unknown: never re-send automatically
-            return False, ("failed", str(e))
+            if e.code in PROMPT_NOT_DELIVERED:
+                return False, ("failed", str(e))
+            # cli_failed (e.g. our `herdr agent prompt --wait` was killed), a socket error, an unknown code: the prompt
+            # may well be in. Watch the agent and the result file like after a stall; never send it again.
+            st, err = self._after_stall(name, out, timeout_ms, f"herdr 오류 ({e})")
+            if st == "ok":
+                return False, None
+            return (True, None) if st == "blocked" else (False, (st, err))
         return (res.get("agent") or {}).get("agent_status") == "blocked", None
 
     # ------------------------------------------------------ unattended mode
@@ -400,6 +416,23 @@ class Runner:
                 end = max(end, time.time() + ua.hook_grace_s())  # the dialog is about to show
             time.sleep(min(0.5, ua.poll_s()))
         return False if _nonempty(out) else None
+
+    def _late_watch(self, name: str, out: Path, deadline: float) -> str | None:
+        """The turn is over, {out} is missing and it is no LLM error. Keep watching up to HC_LATE_RESULT_S
+        (never past the step's deadline): the file may still appear, or a background job's notice may wake the
+        agent. Returns "file", "working", "blocked", or None (idle all along: it really stopped)."""
+        end = time.time() + late_result_s()
+        while time.time() < min(end, deadline):
+            self._check_stop()
+            if _nonempty(out):
+                return "file"
+            st = self._status(name)
+            if st == "blocked" or ua.open_hook_question(self.project, name):
+                return "blocked"
+            if st == "working":
+                return "working"
+            time.sleep(min(0.5, ua.poll_s()))
+        return "file" if _nonempty(out) else None
 
     def _text_question(self, step: dict, name: str, out: Path) -> dict:
         """B-type: the result file starts with `## QUESTION`. Move it aside, record the question."""
@@ -517,6 +550,16 @@ class Runner:
                         except HerdrError as e:
                             return "timeout", f"agent가 끝나지 않았습니다: {e}"
                     continue
+                late = self._late_watch(name, out, deadline_)
+                if late is not None:  # file appeared / woke up again (back to normal waiting) / asks for approval
+                    blocked = late == "blocked"
+                    if late == "working":
+                        try:
+                            r = self.h.agent_wait(name, timeout_ms=int(max(1.0, deadline_ - time.time()) * 1000))
+                            blocked = (r.get("agent") or {}).get("agent_status") == "blocked"
+                        except HerdrError as e:
+                            return "timeout", f"agent가 끝나지 않았습니다: {e}"
+                    continue
                 return "failed", f"결과 파일이 없거나 비어 있습니다: {out}"
             if not _is_question_file(out):
                 return "ok", None
@@ -591,9 +634,9 @@ class Runner:
             return "final", err[0], err[1]
         return "sent", blocked
 
-    def _after_stall(self, name: str, out: Path, timeout_ms: int) -> tuple[str, str | None]:
-        """herdr saw no activity within 5s. The prompt may still have been delivered, so never
-        re-send here: watch briefly for the turn to start, let it finish, then verify {out}."""
+    def _after_stall(self, name: str, out: Path, timeout_ms: int, cause: str | None = None) -> tuple[str, str | None]:
+        """herdr saw no activity within 5s (or `prompt --wait` failed with `cause`). The prompt may still have been
+        delivered, so never re-send here: watch briefly for the turn to start, let it finish, then verify {out}."""
         deadline = time.time() + float(os.environ.get("HC_STALL_WATCH_S", 15))
         st = agent_status(self.h, name)
         while st in READY_STATES and time.time() < deadline and not _nonempty(out):
@@ -611,6 +654,9 @@ class Runner:
         if _nonempty(out):
             return "ok", None
         self.no_retry = True
+        if cause:
+            return "failed", (f"{cause} 뒤 결과 파일이 없습니다 (프롬프트는 전달됐을 수 있어 재전송하지 않습니다). "
+                              f"화면을 확인한 뒤 hctrl resume <id> --resend")
         return "failed", ("agent가 지시에 반응하지 않았습니다 (agent_prompt_stalled). "
                           "화면을 확인한 뒤 hctrl resume <id> --resend")
 

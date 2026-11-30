@@ -32,6 +32,13 @@ AGENT_KINDS = (
 READY_STATES = ("idle", "done")
 
 
+# herdr errors that mean a prompt was never delivered: waiting for its result would be pointless.
+# Anything else (agent_prompt_stalled, timeout, cli_failed, a killed `herdr agent prompt`, unknown codes) may
+# come after delivery, so callers keep watching the agent instead of giving up (runner._prompt, watch.collect_handoff).
+PROMPT_NOT_DELIVERED = frozenset({"agent_not_found", "pane_not_found", "not_found", "pane_not_available",
+                                  "herdr_not_found", "agent_not_ready"})
+
+
 class HerdrError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(f"{code}: {message}")

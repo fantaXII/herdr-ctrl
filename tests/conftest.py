@@ -61,6 +61,7 @@ def isolate(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_HOOK_GRACE_S", "0")
     monkeypatch.setenv("HCTRL_NO_UPDATE_CHECK", "1")  # never reach GitHub from tests
     monkeypatch.setenv("HC_SETTLE_S", "0")
+    monkeypatch.setenv("HC_LATE_RESULT_S", "0")  # runner: no extra watch for a result that is late (tests opt in)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))  # never read real transcripts
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))  # never read the real opencode db
     # actor = own env only: pytest itself may run inside a herdr pane
