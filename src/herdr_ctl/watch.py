@@ -541,6 +541,7 @@ HELP = """\
       worktree는 기준 브랜치(main 등)에 모두 병합됐을 때만 정리하고, 아니면 남깁니다.
   [o] 닫힌 탭 열기: [c] 이전 대화 이어서  [f] 새로 시작. 종료된 탭은 [y/N] 확인 뒤 새로 시작
   [D] 탭 설정 삭제 (대문자 D): config.yaml에서 탭과 그 flow를 지움. prompt·작업 파일은 남음
+  대상이 '전체'일 때 탭이 필요한 키(r x o D)를 누르면 탭 번호를 묻습니다 (Enter는 취소).
   취소: 모든 질문에서 Enter·q·Esc·알 수 없는 입력·Ctrl-C는 아무것도 실행하지 않습니다.
       [y/N] 질문은 y만 실행하고 나머지는 모두 취소입니다. Enter는 실행이 아닙니다.
   LLM(claude/opencode)의 대화 원본은 어떤 경우에도 지우지 않습니다.
@@ -622,6 +623,7 @@ class Menu:
         self.target: str | None = None  # None: every tab
         self._shown: tuple | None = None
         self._esc = 0  # inside an escape sequence (arrow keys arrive as ESC [ C, one byte at a time)
+        self._last_hint: str | None = None  # last "not a menu key" line, so a held key does not flood the pane
         self._set_default_target()
 
     # ---------------------------------------------------------- target tab
@@ -768,12 +770,29 @@ class Menu:
         self._cancel()
         return False
 
-    def _need_tab(self) -> dict | None:
-        tabs = {t["name"]: t for t in self.tabs()}
-        if self.target is None or self.target not in tabs:
-            say(self.project, "[hctrl] 대상 탭을 먼저 고르세요: [Tab] 또는 숫자 키")
+    def _need_tab(self, action: str = "선택") -> dict | None:
+        """The target tab for a key that needs one. With target '전체' ask for it here (number, Enter cancels)
+        instead of ending: the user would otherwise not know whether the menu is stuck or waiting."""
+        tabs = self.tabs()
+        by_name = {t["name"]: t for t in tabs}
+        if self.target in by_name:
+            return by_name[self.target]
+        if not tabs:
+            say(self.project, "[hctrl] 대상으로 고를 탭이 없습니다")
             return None
-        return tabs[self.target]
+        say(self.project, "[hctrl] 대상이 '전체'입니다. 탭: " + "  ".join(f"[{i}] {t['name']}" for i, t in enumerate(tabs, 1)))
+        ans = self._input(f"{action}할 탭 번호 [Enter] 취소 > ")
+        if ans.isascii() and ans.isdigit() and 1 <= int(ans) <= len(tabs):
+            self.target = tabs[int(ans) - 1]["name"]
+            return tabs[int(ans) - 1]
+        self._cancel()
+        return None
+
+    def _hint(self, text: str) -> None:
+        """One line for a key that does nothing; the same line twice in a row is printed once."""
+        if text != self._last_hint:
+            self._last_hint = text
+            say(self.project, text)
 
     def _escape(self, key: str) -> bool:
         """Swallow escape sequences; ←/→ move the target tab. True when the key was part of one."""
@@ -824,7 +843,14 @@ class Menu:
             elif key in "rxo":
                 getattr(self, {"r": "restart", "x": "finish", "o": "reopen"}[key])()
             else:
+                if key in "\r\n":
+                    self._hint("[hctrl] Enter는 명령이 아닙니다. 위 메뉴의 키 하나를 누르세요 ([?] 도움말)")
+                elif key.isprintable():
+                    self._hint(f"[hctrl] '{key}'는 메뉴 키가 아닙니다. 위 메뉴의 키 하나를 누르세요 ([?] 도움말)")
+                else:
+                    self._hint("[hctrl] 메뉴 키가 아닙니다. 위 메뉴의 키 하나를 누르세요 ([?] 도움말)")
                 return
+        self._last_hint = None
         if self.fixed:
             self.draw(force=True)
         else:
@@ -832,7 +858,7 @@ class Menu:
             self.draw()
 
     def restart(self) -> None:
-        t = self._need_tab()
+        t = self._need_tab("재시작")
         if t is None:
             return
         if t["closed"] or not t["running"]:
@@ -862,7 +888,7 @@ class Menu:
         self._hctrl("restart", *target, *flag)
 
     def finish(self) -> None:
-        t = self._need_tab()
+        t = self._need_tab("종료")
         if t is None:
             return
         if t["closed"]:
@@ -876,7 +902,7 @@ class Menu:
             self._hctrl("tab", "end", t["name"])  # lists what goes and what stays, then asks
 
     def reopen(self) -> None:
-        t = self._need_tab()
+        t = self._need_tab("열기")
         if t is None:
             return
         if t["running"] and not t["closed"]:
@@ -891,7 +917,7 @@ class Menu:
             self._hctrl("tab", "reopen", t["name"], *(["--fresh"] if how == "f" else []))
 
     def delete(self) -> None:
-        t = self._need_tab()
+        t = self._need_tab("설정 삭제")
         if t is None:
             return
         self._hctrl("tab", "delete", t["name"])  # lists what goes and what stays, then asks

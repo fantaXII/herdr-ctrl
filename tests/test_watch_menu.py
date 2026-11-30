@@ -18,7 +18,7 @@ def test_keys_dispatch_while_polling(project, monkeypatch, capsys):
     polls = []
     monkeypatch.setattr(W, "watch_once", lambda *a, **k: (polls.append(1) or "sig", None, None))
     ran = []
-    menu = W.Menu(project, run=lambda cmd: ran.append(cmd[-1]) or 0)
+    menu = W.Menu(project, run=lambda cmd: ran.append(cmd[-1]) or 0, ask=lambda p: "")  # x on 전체 asks for a tab: Enter cancels
     settings = []
     monkeypatch.setattr(menu, "settings", lambda: settings.append(1))
     W.watch_loop(project, FakeHerdr(), interval=0.3, iterations=3, keys=scripted_keys("c", "t", "x", "P", "s"),
@@ -459,3 +459,49 @@ def test_child_output_is_not_piped(project, monkeypatch):
         return 0
     W.Menu(project, run=run)._hctrl("status")
     assert seen["kw"] == {}  # the real runner is subprocess.call: nothing captured, questions stay visible
+
+
+# ------------------------------------------------- target '전체': ask for the tab instead of ending
+def _all_menu(project, monkeypatch, answers):
+    menu, ran = _menu(project, monkeypatch, answers)
+    menu.target = None
+    return menu, ran
+
+
+def test_r_with_all_target_asks_tab_then_agent(project, monkeypatch, capsys):
+    menu, ran = _all_menu(project, monkeypatch, ["1", "a", "c"])
+    prompts = []
+    ask = menu.ask
+    menu.ask = lambda p: prompts.append(p) or ask(p)
+    menu.handle("r")
+    assert menu.target == "X" and ran == [["restart", "--tab", "X"]]
+    assert "재시작할 탭 번호" in prompts[0] and "agent 이름" in prompts[1]
+    assert "[1] X" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", ["", "0", "2", "x", "\x1b", KeyboardInterrupt, EOFError])
+@pytest.mark.parametrize("key", ["r", "x", "o", "D"])
+def test_tab_key_with_all_target_cancels(project, monkeypatch, capsys, key, bad):
+    menu, ran = _all_menu(project, monkeypatch, [bad])
+    menu.handle(key)
+    assert ran == [] and menu.target is None and CANCEL in capsys.readouterr().out
+
+
+def test_tab_key_with_no_tabs_only_says_so(project, monkeypatch, capsys):
+    menu, ran = _all_menu(project, monkeypatch, [])
+    monkeypatch.setattr(menu, "tabs", lambda: [])
+    menu.handle("r")
+    assert ran == [] and "탭이 없습니다" in capsys.readouterr().out
+
+
+def test_enter_and_unknown_keys_print_one_hint_without_clearing(project, monkeypatch, capsys):
+    menu = _fixed(project, monkeypatch, capsys)
+    ran = []
+    menu.run = lambda cmd: ran.append(cmd) or 0
+    capsys.readouterr()
+    for key in ["\r", "\r", "\n", "z", "\x01"]:
+        menu.handle(key)
+    out = capsys.readouterr().out
+    assert CLEAR not in out and ran == []
+    assert out.count("Enter는 명령이 아닙니다") == 1  # repeated Enter is not echoed again
+    assert "'z'는 메뉴 키가 아닙니다" in out and "메뉴 키가 아닙니다 (" not in out.split("'z'")[0]
