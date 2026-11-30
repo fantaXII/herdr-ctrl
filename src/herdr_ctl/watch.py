@@ -16,7 +16,7 @@ import yaml
 
 from .config import check_file, format_issues
 from . import progress as progress_mod
-from .herdr import READY_STATES, HerdrError, agent_status
+from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
 from .up import Ctx, flows_fingerprint, fingerprint, hc_command, start_agent, sync_mode_titles, up
 
@@ -191,12 +191,6 @@ def _wait_shell(ctx: Ctx, pane: str, timeout_s: float = 20.0) -> bool:
             return True
         time.sleep(0.5)
     return False
-
-
-# herdr errors that mean the prompt was never delivered: waiting for a file would be pointless.
-# Anything else (agent_prompt_stalled, timeout, cli_failed, unknown codes) may come after delivery.
-PROMPT_NOT_DELIVERED = frozenset({"agent_not_found", "pane_not_found", "not_found", "pane_not_available",
-                                  "herdr_not_found", "agent_not_ready"})
 
 
 def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
