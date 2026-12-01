@@ -442,6 +442,7 @@ orchestrator에는 마지막에 `hctrl auto on*`(`hctrl * auto on*`, `herdr_ctl`
 - agent 창이 `-m`/`--agent` 도움말만 보이고 시작되지 않음: `args`에 `-m`/`--agent`가 들어 있거나 PATH의 `opencode`가 다른 버전입니다(`opencode --version`).
 - 설정을 바꿨는데 이어 가는 대화에 반영되지 않았다는 경고(`이어 가는 대화의 … 바꾸지 못했습니다`): 서비스가 거절한 것입니다. `hctrl restart <agent> --fresh`로 새 대화로 시작하면 설정이 처음부터 적용됩니다.
 - 무인 모드에서 승인이 처리되지 않음: [bridge 문제 해결](#opencode-2x에서의-차이).
+- 일은 끝났는데 agent가 `blocked`로 남아 `herdr agent prompt`가 `agent_blocked`로 거부함 (`hctrl status`에 `blocked (멈춤: 열린 요청 없음)`): 열린 권한·질문이 없는데 herdr 상태만 남은 것입니다(2.x는 400 같은 재개 대상이 아닌 LLM 오류 뒤 다음 입력까지 유지). `hctrl run`/`send`는 이 경우 지시를 창에 입력해서 보냅니다([자동 재개 표](#llm-오류-자동-재개-무인-모드와-관계없이-항상)). 직접 풀려면 그 창에 아무 글자나 입력하고 Enter를 누르세요.
 
 claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이 떠 있으면 hctrl이 보내는 첫 지시가 막히므로, 처음 쓰는 PC에서는 터미널에서 `claude --permission-mode bypassPermissions`를 한 번 실행해 수락해 두세요. 수락하면 이후로는 묻지 않습니다. `args`에 `--permission-mode`, `--allowedTools`, `--settings`를 직접 넣으면 hctrl이 넣는 값과 충돌하므로 `hctrl check`가 경고합니다.
 
@@ -705,6 +706,7 @@ orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번
 | 상황 | 동작 | 대응 |
 |---|---|---|
 | agent가 승인을 요청함 (`blocked`) | 실행이 멈추고 herdr 알림이 뜸 | 해당 창에서 직접 승인한 뒤 `hctrl resume <run-id>` |
+| opencode agent가 `blocked`인데 화면에 대화상자가 없음 (`hctrl status`: `blocked (멈춤: 열린 요청 없음)`) | 승인 대기가 아니라 멈춘 상태로 보고 hctrl이 창 입력으로 자동 재개(최대 3회). 안 풀리면 `failed` | 창에서 아무 글자나 입력하거나 `hctrl restart <agent>` |
 | 쉘 명령 실패 | `on_fail` 설정에 따라 계속하거나 중단 | 로그 확인 후 `hctrl resume <run-id>` |
 | 시간 초과 | 실행이 멈춤. 프롬프트를 자동으로 재전송하지 **않음** | `hctrl status`로 상태 확인 |
 | 중단하고 싶을 때 | `hctrl stop <run-id>` (agent에게 중단 신호, 잠금 해제) | 필요하면 `hctrl resume <run-id>` |
@@ -911,6 +913,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 | `idle`/`done`, 결과 파일 없음, 화면 마지막 20줄에 LLM 오류(`API Error`, overloaded, rate limit, 429/5xx, 연결 오류 등 + `llm_error_patterns`) | **자동 재개**: `[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 <파일>에 쓰세요`를 보냅니다. 같은 지시의 재전송이 아니라 "이어서 하라"는 지시입니다 |
 | 같은 상황 + 인증·권한 오류(401, 403, authentication, invalid api key, permission_error) | 재개하지 않고 즉시 `failed` ("LLM 인증 오류 — 사용자 확인 필요") |
 | opencode agent가 `blocked`인데 열린 권한·질문이 없고 이번 지시 이후의 LLM 오류 기록이 있음 | **LLM 오류로 멈춘 것**으로 보고 위와 같은 자동 재개(간격, 횟수, 인증 오류 즉시 실패)를 적용합니다. 무인 모드가 꺼진 탭에서도 같습니다. 재개 지시는 `herdr agent prompt`가 `blocked`를 거부하므로 agent 화면에 글자를 입력해서 보냅니다. 열린 권한·질문이 있거나 판단이 확실하지 않으면(예: 2.x 서비스에 연결 안 됨) 이전처럼 승인 대기로 다룹니다. claude agent는 해당 없음 |
+| opencode agent가 `blocked`인데 **열린 권한·질문이 확실히 없고** 입력 화면(prompt)에 있음 — 오류 기록이 없거나 재개 대상이 아니어도(예: 400) | **멈춤(blocked, 열린 요청 없음)**: 일이 끝났거나 실패했는데 herdr 상태만 `blocked`로 남은 경우입니다(`herdr agent prompt`는 거부하지만 창 입력은 받습니다). 6초(`HC_STALE_BLOCKED_S`) 동안 계속 그 상태일 때만 이렇게 봅니다. 결과 파일이 이미 있으면 단계는 그대로 성공이고, 없으면 기다림 없이 `[hctrl] 입력이 멈춰 있었습니다. 이어서 작업하고 …`를 창에 입력합니다(최대 3회, 그래도 반복되면 `failed`). 단계가 시작될 때(`hctrl run`/`resume`/`send`) 이미 이 상태이면 지시 본문을 그대로(여러 줄 포함) 창에 입력해 보냅니다. LLM 오류 기록이 있으면 위 행의 정책이 먼저 적용되고(시작 때는 재개 간격 없이 바로 입력, 인증 오류(401/403)만 멈추고 알림) `hctrl status`에는 `blocked (멈춤: 열린 요청 없음)`으로 표시됩니다. 판단 기준: 1.x는 hook 질문 없음 + 화면에 대화상자 없음 + 화면 아래 `ctrl+p commands` 표시(대화상자가 열리면 사라짐), 2.x는 서비스의 권한·질문 목록이 비어 있고 세션이 실행 중이 아님(`time.idle` ≥ `time.busy`). 하나라도 확실하지 않으면 승인 대기로 다룹니다 |
 | `idle`/`done`, 결과 파일 없음, 오류 표시 없음 | 기존과 같음 (실패 처리) |
 
 - 재개 간격은 1 → 2 → 5 → 10 → 10 → 10분이고 최대 `llm_retry_max`(기본 6)회입니다. 다 쓰면 `failed` ("LLM 오류 반복")로 끝나고 알림이 옵니다. `0`이면 자동 재개를 하지 않습니다.

@@ -154,7 +154,11 @@ class _AdapterBase:
         return None
 
     # What an open permission/question dialog looks like on the TUI (1.x and 2.x show the same words).
-    REQUEST_RE = re.compile(r"Allow once|Allow always|Permission required|esc dismiss", re.I)
+    # (1.x also has the box that follows "Reject": "Reject permission ... enter confirm  esc cancel")
+    REQUEST_RE = re.compile(r"Allow once|Allow always|Permission required|esc dismiss|Reject permission|esc cancel", re.I)
+    # The idle prompt's footer (`tab agents  ctrl+p commands`, measured on 1.19.4 and 2.4.3). An open dialog replaces it,
+    # and so does a screen that is not the prompt at all: its absence means "cannot tell", never "stale".
+    PROMPT_RE = re.compile(r"ctrl\+p")
 
     def open_request(self, ctx, name: str, screen: str) -> bool | None:
         """Is a permission/question waiting for an answer? True/False, None when that cannot be told."""
@@ -162,6 +166,17 @@ class _AdapterBase:
         if ua.open_hook_question(ctx.project, name):
             return True
         return bool(self.REQUEST_RE.search(screen or ""))
+
+    def at_prompt(self, ctx, name: str, screen: str) -> bool:
+        """Is the TUI sitting at its ordinary input prompt (nothing running, nothing asking)? 1.x: the footer is on screen."""
+        return bool(self.PROMPT_RE.search(screen or ""))
+
+    def stale_blocked(self, ctx, name: str, screen: str) -> bool:
+        """True only when this `blocked` agent is certainly not waiting for anyone: no request is open AND the TUI is at its
+        input prompt. herdr keeps `blocked` after the work is over in some cases (a failed run that left no retryable record,
+        a request that was never reported as answered): such an agent refuses `herdr agent prompt` but takes typed input.
+        Anything uncertain is False (the old behaviour: an approval wait)."""
+        return self.open_request(ctx, name, screen) is False and self.at_prompt(ctx, name, screen)
 
     def llm_blocked(self, ctx, name: str, since: float, screen: str) -> tuple[str, str] | None:
         """herdr reports an LLM failure as `blocked` (the TUI plugin treats `session.error` as blocked; 2.x keeps it until
@@ -351,12 +366,17 @@ class OpenCodeV2(_AdapterBase):
             return None
         return False
 
-    def llm_blocked(self, ctx, name: str, since: float, screen: str) -> tuple[str, str] | None:
-        """Besides the common rule: the session's own `outcome` says its last run failed (measured: `failed` after an LLM
-        error, `succeeded` after a normal turn)."""
-        hit = super().llm_blocked(ctx, name, since, screen)
-        if hit is None:
-            return None
+    def at_prompt(self, ctx, name: str, screen: str) -> bool:
+        """The service knows whether the session is running: `time.busy` is set when a run starts and `time.idle` when it
+        ends (measured on 2.4.3: busy > idle while running, idle >= busy after a run, however it ended)."""
+        data = self._session(ctx, name)
+        t = data.get("time") if isinstance(data, dict) else None
+        if not isinstance(t, dict):
+            return False
+        busy, idle = t.get("busy"), t.get("idle")
+        return isinstance(idle, (int, float)) and (busy is None or (isinstance(busy, (int, float)) and idle >= busy))
+
+    def _session(self, ctx, name: str) -> dict | None:
         from . import oc2
         from .up import load_sessions
         rec = load_sessions(ctx.project).get(name)
@@ -365,7 +385,16 @@ class OpenCodeV2(_AdapterBase):
             data = svc.request("GET", f"/api/session/{rec['id']}").get("data") if svc else None
         except oc2.OcError:
             return None
-        return hit if isinstance(data, dict) and data.get("outcome") == "failed" else None
+        return data if isinstance(data, dict) else None
+
+    def llm_blocked(self, ctx, name: str, since: float, screen: str) -> tuple[str, str] | None:
+        """Besides the common rule: the session's own `outcome` says its last run failed (measured: `failed` after an LLM
+        error, `succeeded` after a normal turn)."""
+        hit = super().llm_blocked(ctx, name, since, screen)
+        if hit is None:
+            return None
+        data = self._session(ctx, name)
+        return hit if data and data.get("outcome") == "failed" else None
 
     def to_common(self, kind: str, props: dict, directory: str | None) -> dict | None:
         """The PermissionRequest-shaped payload `unattended.run_hook` judges, or None when this request must stay with
@@ -447,6 +476,23 @@ def llm_blocked_now(ctx, name: str, since: float) -> tuple[str, str] | None:
     except HerdrError:
         return None
     return ad.llm_blocked(ctx, name, since, screen)
+
+
+def stale_blocked_now(ctx, name: str) -> bool:
+    """True when the opencode agent `name` (blocked as herdr sees it) is certainly waiting for nobody (see
+    `_AdapterBase.stale_blocked`). One sample; the caller decides how long it must hold. False for anything else,
+    including claude agents and every case that cannot be told."""
+    from .herdr import HerdrError
+    m = ctx.cfg.member(name)
+    rec = ctx.state.member(name) or {}
+    ad = adapter_for(ctx.project) if m is not None and m.kind == "opencode" else None
+    if ad is None or not rec.get("pane_id"):
+        return False
+    try:
+        screen = ctx.h.pane_read(rec["pane_id"], lines=80, source="visible")
+    except HerdrError:
+        return False
+    return ad.stale_blocked(ctx, name, screen)
 
 
 def unattended_capable(ctx, m) -> bool:

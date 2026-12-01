@@ -34,6 +34,7 @@ class FakeService:
 
     def __init__(self):
         self.outcome = "failed"
+        self.time = {"busy": 1, "idle": 2}  # idle >= busy: not running (measured on 2.4.3)
         self.permissions: list = []
         self.forms: list = []
         self.requests: list = []
@@ -52,7 +53,7 @@ class FakeService:
                 elif self.path == "/api/info":
                     obj = {}
                 else:
-                    obj = {"data": {"id": "ses_o1", "outcome": svc.outcome}}
+                    obj = {"data": {"id": "ses_o1", "outcome": svc.outcome, "time": svc.time}}
                 body = json.dumps(obj).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -207,10 +208,10 @@ def test_not_certain_keeps_the_old_behaviour(tmp_path, monkeypatch, fake_opencod
     """2.x: no service to ask, a session that did not fail, or an error record older than the prompt."""
     ctx, svc = make(tmp_path, monkeypatch, fake_opencode, 2, "off")
     failing(ctx, svc, then_ok_on=99)
-    svc.outcome = "succeeded"  # the service says the last run did not fail
+    svc.outcome, svc.time = "succeeded", {"busy": 5, "idle": 2}  # the last run did not fail, and the session is running
     rec = run_one(ctx)
     assert rec["status"] == "blocked" and "승인 대기" in rec["steps"][0]["error"] and not typed(ctx)
-    svc.outcome = "failed"
+    svc.outcome, svc.time = "failed", {"busy": 1, "idle": 2}
     svc.httpd.shutdown()  # the service does not answer
     svc.httpd.server_close()
     rec = run_one(ctx)
@@ -228,13 +229,28 @@ def test_claude_agents_are_not_affected(tmp_path, monkeypatch, fake_opencode):
     assert oa.llm_blocked_now(ctx, "c1", 0.0) is None  # claude: no adapter record, blocked keeps its meaning
 
 
-def test_a_step_that_starts_on_an_llm_blocked_agent_names_the_error(tmp_path, monkeypatch, fake_opencode):
-    ctx, svc = make(tmp_path, monkeypatch, fake_opencode, 2, "off")
+@pytest.mark.parametrize("major", [1, 2])
+def test_a_step_that_starts_on_an_llm_blocked_agent_types_its_prompt(tmp_path, monkeypatch, fake_opencode, major):
+    """j0022 decision 1: no retry delay at the start of a step: the prompt goes in typed (herdr refuses `agent prompt`)."""
+    ctx, svc = make(tmp_path, monkeypatch, fake_opencode, major, "off")
     write_record(ctx, [{"type": "error", "ts": time.time(), "statusCode": 529, "isRetryable": True, "message": "Overloaded"}])
+    ctx.h.agents["o1"].status = "blocked"
+    ctx.h.on_prompt["o1"] = lambda agent, text: (Path(result_path(text)).write_text("결과\n"), "done")[1]
+    rec = run_one(ctx)
+    assert rec["status"] == "done", rec
+    assert len(typed(ctx)) == 1 and "결과 요약을 이 파일에" in typed(ctx)[0][2]  # the step's own prompt, not a resume text
+    assert not rec["steps"][0].get("llm_resumes") and not ctx.h.agents["o1"].prompts[:0]
+
+
+@pytest.mark.parametrize("major", [1, 2])
+def test_a_step_that_starts_on_an_auth_blocked_agent_stops_and_says_so(tmp_path, monkeypatch, fake_opencode, major):
+    ctx, svc = make(tmp_path, monkeypatch, fake_opencode, major, "off")
+    write_record(ctx, [{"type": "error", "ts": time.time(), "statusCode": 401, "isRetryable": False, "message": "bad key"}])
     ctx.h.agents["o1"].status = "blocked"
     rec = run_one(ctx)
     err = rec["steps"][0]["error"]
-    assert rec["status"] == "blocked" and "LLM 오류로 멈춰" in err and "승인 대기가 아닙니다" in err and "Overloaded" in err
+    assert rec["status"] == "blocked" and "LLM 오류로 멈춰" in err and "승인 대기가 아닙니다" in err and "bad key" in err
+    assert not typed(ctx)
 
 
 @pytest.mark.parametrize("major", [1, 2])

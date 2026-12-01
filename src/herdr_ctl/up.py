@@ -1063,9 +1063,11 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                 if m.name in st["attention"]:
                     extra.append("확인 필요: " + st["attention"][m.name])
                 if state == "blocked" and m.kind == "opencode":
-                    from .ocadapter import llm_blocked_now
+                    from .ocadapter import llm_blocked_now, stale_blocked_now
                     if llm_blocked_now(ctx, m.name, 0.0) is not None:  # herdr says blocked; nothing is asked of anyone
                         state = "blocked (LLM 오류)"
+                    elif stale_blocked_now(ctx, m.name):  # ... or nothing is open at all (not a wait for approval either)
+                        state = "blocked (멈춤: 열린 요청 없음)"
                 prog = progress.line(table, m.name, state)
                 if prog:
                     extra.append(prog)

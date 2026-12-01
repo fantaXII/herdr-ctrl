@@ -349,10 +349,51 @@ P1(`oc2.py`, v2.20.0)과 P2(`oc2bridge.py`)로 구현했고, P3에서 실제 환
 - 판정(`ocadapter.llm_blocked`, 1.x·2.x 공통): agent가 `blocked`이고, 이번 지시 이후(`sent_at`) LLM 오류 기록이 있고, 열린 요청이 없으면 "LLM 오류로 멈춤". 열린 요청의 판단은 1.x는 훅 질문 + 화면(`Allow once`, `Permission required`, `esc dismiss`), 2.x는 서비스의 권한·질문 목록(+ 세션 `outcome == "failed"`). 서비스에 닿지 않는 등 확실하지 않으면 판정하지 않고 기존 동작(승인 대기)을 유지한다.
 - runner: `blocked`를 만나는 경로(`_finish_turn`의 첫 `blocked`, `_await_hook` 대기 중 3초마다 재판정, 무인 모드 off, `hctrl resume`의 `_settle_after_interrupt`)에서 위 판정이면 기존 `_llm_recover`(간격 1/2/5/10분, `llm_retry_max`, 인증 오류 즉시 실패, 총 상한)로 처리한다. 대기하는 동안 `blocked`는 "누가 다시 시작함"으로 보지 않는다(3초마다 재판정해서 다른 요청이 생겼을 때만 중단).
 - 재개 지시: `herdr agent prompt`가 `agent_blocked`로 거부하면 `pane send-text` + `Enter`로 입력하고, `blocked`를 벗어나거나 더 새로운 오류 기록이 생길 때까지(`HC_TYPE_WAIT_S`, 기본 20초) 기다린 뒤 일반 prompt처럼 턴 종료를 기다린다. 반응이 없으면 `failed`.
-- `hctrl status`: 이 경우 `blocked (LLM 오류)`로 표시, 단계가 시작될 때 이미 이 상태면 "LLM 오류로 멈춰 있습니다 (승인 대기가 아닙니다)"로 보고한다. 아직 UI는 그대로 `blocked`다.
+- `hctrl status`: 이 경우 `blocked (LLM 오류)`로 표시, 단계가 시작될 때 이미 이 상태면 (v2.21.2부터) 재개 간격 없이 지시를 바로 입력해 보냅니다(인증 오류만 "LLM 오류로 멈춰 있습니다"로 멈춤). 자세한 것은 H.
 
 ### G3. live 확인 (개발 소스로 `hctrl run`)
 - 2.x: 오류로 `blocked`인 agent에 `hctrl status`가 `blocked (LLM 오류)`, `hctrl run`은 시작 때 "LLM 오류로 멈춰 있습니다" 보고. 503 오류로 막힌 단계는 `llm_retry` 2건을 남기고 입력으로 재개됨(화면에 `[hctrl] LLM 오류로 중단됐습니다…` 입력, 가짜 LLM은 파일을 쓰지 못해 결과는 `failed`). 401은 2초 만에 "LLM 인증 오류" `failed`. 같은 상태에서 `POST …/permission`으로 열린 권한을 만들자 `hctrl status`가 그냥 `blocked`, `hctrl run`은 "승인 대기 중입니다".
 - 1.x(무인 모드 off): 401 단계를 10번씩 돌려 이전 소스는 4번 "승인 대기 중입니다"(거짓 `blocked`), 새 소스는 8번 모두 "LLM 인증 오류".
 - 확인 못 함: 재개 입력이 모델의 응답을 만들어 결과 파일까지 쓰는 완전한 성공(가짜 LLM은 도구를 호출하지 못함, 단위 테스트로 확인), 429 실물(5xx와 같은 재시도 경로로 가정), 1.x에서 `blocked`가 계속 유지되는 경우(관찰되지 않음).
 
+
+
+## H. 일이 끝났는데 `blocked`로 남은 agent (열린 요청 없음)
+
+분리 환경(G와 같음)에 도구 호출을 지원하는 가짜 LLM(요청 큐: 도구 호출, 텍스트, 401/400, 스트림 끊김, 지연)을 붙여 측정했다.
+
+### H1. 후보별 재현 여부 (herdr 상태는 20ms 간격 폴링 + `herdr agent explain`)
+| 후보 | 1.x (1.19.4) | 2.x (2.4.3) |
+|---|---|---|
+| 사람이 권한 대화상자에 Allow once | `blocked` → `working` → `done`. 남지 않음 | (G, 승인 흐름은 기존 live) |
+| 사람이 Reject (+ 이유 입력 상자 Enter) | `blocked` → `working` → `done`. 이유 입력 상자 화면에는 `Reject permission … esc cancel`이 나옴(대화상자 표시 목록에 추가) | — |
+| 권한/질문 대화상자에서 Esc | 질문·부모 권한: `blocked` → `done`. 하위 세션 권한: Esc는 무시되고 `blocked` 유지(대화상자가 계속 열려 있으므로 실제 대기) | — |
+| 하위 에이전트(task 도구)의 권한 Allow / Reject | 부모 `blocked` → … → `done`. 남지 않음 | — |
+| 하위 에이전트의 LLM 401 | 부모는 `done`, 기록에 `error 401`. 남지 않음 | — |
+| 무인 모드 approve에서 hctrl plugin이 권한에 답함 | 남지 않음(`permission.replied`가 와서 풀림) | — |
+| 도구 실행 중 Esc 중단 | `done`. 기록에 `MessageAbortedError`(재개 대상 아님) | — |
+| 스트림 중간 끊김 | opencode가 재시도해 `done`(`retry` 기록) | — |
+| LLM 401 | 오류 순간만 `blocked` (G) | `blocked` 유지, 기록 있음 (G) |
+| **LLM 400(재개 대상 아닌 오류)** | (1.x는 401과 같이 순간만 `blocked`) | **`blocked`가 다음 입력까지 유지**. 기록은 있으나 `isRetryable:false`, 상태 400이라 LLM 재개 정책의 대상이 아님 → 이전 hctrl은 "승인 대기"로 멈췄다. 세션 `outcome`은 `failed`, 권한·질문 목록은 비어 있음 |
+| 사용자 환경의 1.x "끝났는데 `blocked` 유지" | **재현 못 함.** 위 후보들은 모두 정상적으로 풀렸다. 1.x TUI plugin 코드상 남을 수 있는 경로: `session.error`가 `idle` 뒤에 도착, 응답 없이 남은 요청(abort 뒤 서버에 남은 permission 목록) | — |
+
+원인 정리: 2.x는 재개 대상이 아닌 LLM 오류(400 등)가 실제로 `blocked`로 남는 것을 재현했다. 1.x는 재현하지 못했으므로, 원인이 무엇이든 "열린 요청이 없는데 `blocked`"를 상태로 판정해 다루는 방식을 택했다(원인에 의존하지 않음). 1.x의 stale `blocked`는 `herdr pane report-agent`로 만든 모의 상태에서만 확인했다(`agent prompt`가 `agent_blocked`로 거부되고, 창 입력은 정상 전달됨. 모의 보고의 `seq`가 plugin보다 커서 plugin의 이후 보고가 무시되므로 풀림까지는 볼 수 없었다).
+
+### H2. 창 입력으로 보내는 지시
+- 여러 줄 텍스트(`send-text`)는 1.x·2.x 모두 줄바꿈이 입력란에 그대로 들어가고(Enter로 제출되지 않음), `Enter` 한 번으로 하나의 메시지로 전달된다. 모델 쪽 저장 텍스트가 `line one\nline two\n\nline four [hctrl] x`로 원문 그대로임을 1.x DB와 2.x 서비스 메시지 목록에서 확인. 그래서 지시 본문을 파일로 옮기지 않는다.
+- 2.x에서 400으로 `blocked`가 된 agent에 위 입력 → 1~2초 안에 `working` → 끝나면 `done`(blocked 해제).
+
+### H3. 판정 (`ocadapter.stale_blocked`)
+열린 요청 없음(`open_request`가 False) **그리고** 입력 화면에 있음.
+- 1.x: hook 질문 없음, 화면에 대화상자 표시(`Allow once|Allow always|Permission required|esc dismiss|Reject permission|esc cancel`) 없음, 화면 아래 `ctrl+p commands` 푸터 있음(대화상자가 열려 있으면 푸터가 사라짐: 권한 대화상자·질문 대화상자 모두 실측).
+- 2.x: 서비스의 permission·form 목록이 비어 있고 세션 `time.idle >= time.busy`(실측: 실행 중 `busy > idle`, 끝난 뒤 `idle >= busy`, 성공·실패 모두).
+- 러너는 이 판정이 `HC_STALE_BLOCKED_S`(기본 6초) 동안 계속 참일 때만 stale로 본다(1.x 오류 순간처럼 잠깐 지나가는 `blocked` 제외). 하나라도 알 수 없으면(서비스 무응답, 푸터 없음) 승인 대기.
+
+### H4. 동작
+- 단계 시작(`hctrl run`/`resume`/`send` 모두 같은 runner): stale 또는 LLM 오류(재개 대상)면 기다림 없이 지시를 창에 입력. 인증 오류(401/403)만 멈춤.
+- 단계 중(`_finish_turn`, `_await_hook` 3초마다 재판정): 결과 파일이 있으면 성공, 없으면 `[hctrl] 입력이 멈춰 있었습니다. 이어서 …`를 입력(최대 3회, 이후 `failed`: "열린 요청 없이 blocked가 반복").
+- `hctrl status`: `blocked (멈춤: 열린 요청 없음)`.
+
+### H5. live 확인 (개발 소스, 2.x)
+- 400으로 `blocked`가 된 agent: `hctrl status` = `blocked (멈춤: 열린 요청 없음)`. `hctrl send o1 "<여러 줄>"` → 지시가 창 입력으로 전달, 모델이 shell 도구로 결과 파일을 쓰고(권한은 사람이 Allow once) 작업 `done`.
+- 확인 못 함: 1.x에서 stale `blocked`가 실제로 풀리는 것(재현 못 함, 위), 사용자 환경.
