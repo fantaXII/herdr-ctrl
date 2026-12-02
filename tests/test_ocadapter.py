@@ -574,3 +574,53 @@ def test_rules_follow_kind_version_and_permission(tmp_path, fake_opencode):
     fake_opencode("1.19.4")
     cl = rules(live(tmp_path / "d", "off"))  # claude orchestrator: unchanged
     assert "`/hctrl:auto`를 안내하세요" in cl
+
+
+def test_orchestrator_plugin_records_llm_errors_and_nothing_else(tmp_path, fake_opencode):
+    """1.x: the orchestrator's plugin writes <name>-llm.json like a work agent's (the watcher's auto-resume reads it);
+    permission/question events still do nothing there (it answers no requests)."""
+    import shutil
+    if shutil.which("node") is None:
+        pytest.skip("node가 없습니다")
+    ctx = oo_ctx(tmp_path)
+    ad = oa.adapter_for(ctx.project)
+    llm = ad.llm_path(ctx.project, "x-orch")
+    assert json.loads((ctx.project.secure_dir / "opencode" / "x-orch-plugin.js").read_text().split("const CFG = ")[1].split(";\n")[0])["llm_file"] == str(llm)
+    script = """
+    const hooks = await (await import(process.argv[1])).default.server({});
+    const ev = (type, properties) => hooks.event({ event: { type, properties } });
+    await ev("permission.asked", { id: "per_1", sessionID: "ses_o", action: "shell", resources: ["ls"] });
+    await ev("question.asked", { id: "q_1", sessionID: "ses_o" });
+    await ev("session.status", { sessionID: "ses_o", status: { type: "retry", attempt: 2, message: "too many requests" } });
+    await ev("session.error", { sessionID: "ses_o", error: { name: "APIError", data: { message: "too many requests", statusCode: 429, isRetryable: true } } });
+    console.log(typeof hooks["tool.execute.before"]);
+    """
+    r = subprocess.run(["node", "--input-type=module", "-e", script, str(ctx.project.secure_dir / "opencode" / "x-orch-plugin.js")],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == "function"  # the guard hook is still there
+    ev = json.loads(llm.read_text())["events"]
+    assert [e["type"] for e in ev] == ["retry", "error"]  # the permission/question events left no trace
+    assert ev[1]["statusCode"] == 429 and ev[1]["isRetryable"] is True
+    assert ad.llm_status(ctx.project, "x-orch", 0) == ("retry", "APIError 429 too many requests")
+
+
+def test_orchestrator_watcher_resumes_on_the_1x_orchestrator_record(tmp_path, fake_opencode, monkeypatch):
+    """orchresume's opencode path reads exactly that record (real adapter, no stub)."""
+    from herdr_ctl import orchresume
+    monkeypatch.setenv("HC_LLM_RETRY_S", "10")
+    ctx = oo_ctx(tmp_path)
+    for a in ctx.h.agents.values():
+        a.status = "idle"
+    ad = oa.adapter_for(ctx.project)
+    r = orchresume.OrchResumer(ctx.project, ctx.h)
+    ctx.h._pane(ctx.h.agents["x-orch"].pane_id).output = "┃  too many requests\n"
+    r.tick(ctx, now=100)
+    r.tick(ctx, now=111)
+    assert not ctx.h.agents["x-orch"].prompts  # no record yet: the words on screen mean nothing
+    oa.write_json(ad.llm_path(ctx.project, "x-orch"), {"events": [{"ts": time.time() + 5, "type": "error", "name": "APIError",
+                                                                   "message": "too many requests", "statusCode": 429, "isRetryable": True}]})
+    r.st["x-orch"]["since"] = 0
+    r.tick(ctx, now=200)
+    r.tick(ctx, now=211)
+    assert ctx.h.agents["x-orch"].prompts == [orchresume.ORCH_RESUME_TEXT]

@@ -161,3 +161,64 @@ plugin/
 |---|---|
 | 답을 **15분** 늦게 주면 확인창이 유지되고 API가 먹히는가 | **예**. `permission.asked`(23:06:00) 뒤 plugin이 900초 후 `client.postSessionIdPermissionsPermissionId({…, body:{response:"once"}})`를 보냈고 `{data:true}`, `permission.replied reply:once`, 명령이 실행됐다. 그 15분 동안 herdr 상태는 `blocked`, 확인창은 그대로였다(시간 제한 없음). |
 | question reject 경로 | `client._client.post({url:"/question/{requestID}/reject", path:{requestID}})` — **본문 없이** → `true`. 이벤트 `question.rejected {sessionID, requestID}`, 질문 창이 닫히고 agent는 질문이 거절된 것으로 보고 `idle`로 돌아갔다. |
+
+## LLM 오류 자동 재개 end-to-end 실측 (2026-12-02, commit 705c9bd)
+
+**환경**: herdr 0.9.5, claude 2.1.316 (haiku 5.5, OAuth), opencode 1.19.4(모델 zai/glm-4.7)·2.4.3. 분리 herdr 세션 `hcj32a`(claude), `hcj32b`(opencode 1.x), `hcj32c`(opencode 2.x)와 scratchpad의 임시 프로젝트. 실행은 저장소 소스(`PYTHONPATH=src python -m herdr_ctl.cli`, 설치본 아님; 감시기 로그에 `orchestrator` 줄이 나오는 것으로 705c9bd 코드임을 확인). 정책 `llm_retry_interval: 10s`. 사용자의 opencode 2.x 서비스(PID 1597374, 49374)는 건드리지 않음: XDG_DATA/STATE/CACHE 분리, 2.x는 설정 홈도 분리(`/tmp/hcj32c`; `opencode service set port 49391`로 분리 서비스; 기본 포트는 이미 사용 중이라 시작이 거부됨). 끝난 뒤 세션·서비스·bridge·프록시는 PID로 종료, 복사한 zai 인증 파일 삭제, `~/.config/opencode` 파일 mtime 불변·1597374 생존 확인.
+
+**가짜 서버**: 스크래치의 `proxy.py` — 지정한 마커 문자열이 본문에 있는 주 API POST(`/v1/messages`, `/chat/completions`)에만 429를 주고 나머지는 실제 API(`api.anthropic.com`, `api.z.ai/api/paas/v4`)로 스트리밍 그대로 중계한다(OAuth 토큰·zai 키가 프록시를 통과해 중계 성공 확인). 마커는 대화 맥락에 남아 재개한 요청도 걸리므로, 재개가 올 만큼 오류가 보이면(오류 기록/화면) 3초 뒤 실패 주입을 끈다. claude 429 본문 `rate_limit_error`, zai 429 본문 정확히 `The service is currently receiving too many requests. please wait for a moment`.
+
+### 결과 요약
+| # | 시나리오 | 결과 |
+|---|---|---|
+| 1 | claude 작업 agent | **성공** |
+| 2 | claude orchestrator + `_hc` watcher | **성공** |
+| 3a | opencode 1.19.4 작업 agent | **성공** (첫 지시는 콜드 스타트로 실패, 아래) |
+| 3b | opencode 2.4.3 작업 agent | **성공** |
+| 3c | opencode orchestrator (1.x·2.x 둘 다) | **실패: 재개 안 함** (오류 기록이 남지 않음) |
+| 4 | 연속 상한 (`llm_retry_max: 2`, claude 작업 agent) | **성공** |
+
+### 1. claude 작업 agent (hcj32a, haiku)
+- `hctrl send x1 … --detach` → claude가 429를 11번 요청(첫 요청 + 10회 재시도, **3분 5초**, 간격 0.5→…→약 38초) 뒤 `● API Error: Server is temporarily limiting requests (not your usage limit) · Number of request tokens has exceeded your per-minute rate limit` / `✻ Cooked for 3m 5s · done`, herdr 상태 **done**.
+- 10초 뒤 runner가 재개를 입력(`llm_retry n=1 streak=1 wait_s=10.0`), 이어서 `hello`를 쓰고 `send:x1: done  (LLM 오류 자동 재개 1회)`. 총 212초(오류 188초 + 재개 약 15초). step: `llm_streak 1, llm_worked true`.
+- 참고: 실패 개수를 11개로 고정했던 첫 시도는 claude 자체 재시도가 세어 12번째 요청이 통과해 hctrl 재개 없이 끝났다(49초). 그래서 "오류가 보이면 끈다" 방식으로 바꿨다. 또 이 프로젝트의 마커 없는 요청 두 건에 실제 API가 429를 돌려준 흔적이 있다(시작 직후, 프록시 로그의 `injected:false, 429`) — 계정의 실제 한도로 보이며 시험과 무관.
+
+### 2. claude orchestrator (hcj32a)
+- `_hc` watcher 실행 중, `herdr agent prompt x-orch "ZZM3 … orch-ok"` → 3분 7초 뒤 같은 `● API Error: …` 화면(상태 done). 오류 후 약 14초 뒤 `hc.log`:
+  `[hctrl watch] orchestrator 'x-orch': LLM 오류로 멈춰 이어서 하라고 지시했습니다 (1/10회, 10초 대기): API Error: Server is temporarily limiting requests …`
+- 화면에 `❯ [hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요.` → `● orch-ok` / `✻ Cooked for 4s · done`. audit: `llm_retry agent=x-orch role=orchestrator n=1 streak=1 wait_s=10.0`.
+- 입력창 위 마지막 블록이 `● API Error …`인 형태가 실제로 claude 2.1.316의 429 최종 화면과 일치함을 확인(오탐 방지 규칙의 근거).
+
+### 3a. opencode 1.19.4 작업 agent (hcj32b)
+- 429 한 번의 턴: 요청 6회(opencode 자체 재시도 5회, 약 75~85초: 간격 3, 4, 9, 20, 34초) 뒤 포기. plugin 기록 `o1-llm.json`: `retry` 5건(`attempt`, `message`) 뒤 `{"type":"error","name":"APIError","message":"The service is currently receiving too many requests. please wait for a moment","statusCode":429,"isRetryable":true}`. 화면은 `┃  The service is currently receiving too many requests. please wait for a moment`(접두사 없음) + `Sisyphus - Ultraworker · GLM-4.7`, 상태 **done**.
+- 재개: 기록 후 약 10초에 `llm_retry n=1 streak=1 reason="APIError 429 The service is …"` → 같은 대화로 이어서 성공, `send:o1: done (LLM 오류 자동 재개 1회)`, 104초.
+- **첫 지시는 실패**: 새로 뜬 1.x agent의 첫 지시는 첫 API 요청이 지시한 지 약 21초 뒤에야 나갔고(콜드 스타트), 그동안 herdr 상태가 idle이라 `agent_prompt_stalled` → "agent가 지시에 반응하지 않았습니다 … hctrl resume <id> --resend"로 `failed`(runner의 stall 감시 5초+15초를 넘김). LLM 오류와 무관한 기존 동작이지만 실제 사용에서 첫 지시가 이렇게 실패할 수 있음.
+
+### 3b. opencode 2.4.3 작업 agent (hcj32c)
+- 자체 재시도 10회(요청 11회, 약 85초). bridge 기록 `o1-llm.json`: `retry` 10건 `{"name":"provider.rate-limit","statusCode":429,"isRetryable":true}` 뒤 **`error` 2건(`session.execution.failed`/`step.failed`) `statusCode 429, isRetryable false`**. hctrl은 429를 재개 대상으로 보므로 문제 없음. 화면 `Error: The service is currently receiving too many requests. please wait for a moment` + `Build · GLM-4.7 · 1m 25s`, 상태 **blocked**(재개될 때까지 유지).
+- 오류 기록 후 약 10.6초에 `llm_retry n=1 … reason="provider.rate-limit 429 …"`, 창 입력으로 재개 → `done`.
+
+### 3c. opencode orchestrator — 재개되지 않음 (1.x, 2.x 공통)
+- 1.19.4: `x-orch`가 위와 같은 오류로 멈춤(상태 done, 화면 `┃  The service is currently receiving too many requests…`). 75~85초 뒤에도 60초 넘게 `hc.log`에 재개 줄 없음, audit 없음, **`x-orch-llm.json` 파일이 만들어지지 않음**.
+- 2.4.3: `x-orch` 상태 **blocked**로 계속 유지, 같은 결과(재개 없음, `x-orch-llm.json` 없음).
+- 원인(코드): `orchresume`은 opencode orchestrator에서 `adapter.llm_status`/`llm_blocked_now`(= `<이름>-llm.json`)만 보는데, 그 파일을 쓰는 쪽이 orchestrator에는 없다. 1.x는 작업 agent용 plugin만 `llm_file`을 받고(`ocadapter.py:217`) orchestrator용 `ORCH_PLUGIN_JS`/`orch_entries`(`:247`)에는 `llm_file`이 없다. 2.x bridge의 `session_map`은 작업 agent 세션만 매핑해(`oc2bridge.py:90`) orchestrator 세션의 `session.retry.scheduled`/오류를 버린다(`_agent_of` → None, `_record_llm`이 return).
+
+### 4. 연속 상한 (hcj32a, `llm_retry_max: 2`, claude 작업 agent)
+- 매 턴이 약 3분(요청 11회)이라 3턴, 총 **591초**. `hctrl wait` → `failed`: `LLM 오류 반복 (자동 재개 2회 연속): rate limit`, step `(LLM 오류 자동 재개 2회)`. audit: `llm_retry n=1 streak=1`, `llm_retry n=2 streak=2`, **`llm_giveup n=2` 정확히 1건**.
+- 알림(herdr toast)은 화면으로 확인하지 못했다(파일에 남지 않음). 코드상 `llm_giveup`과 같은 자리에서 한 번만 보낸다.
+- 확인 못 한 것: opencode 쪽 상한, orchestrator 쪽 상한·인증 오류·사용자 입력 취소의 실제 동작(단위 테스트만), 401 실물.
+
+### 3c 재실측 — opencode orchestrator 기록 추가 후 (2026-12-02, 수정: 1.x orchestrator plugin `llm_file`, 2.x bridge `llm_session_map`)
+수정: 1.x `ORCH_PLUGIN_JS`가 `session.status(retry)`/`session.error` 이벤트를 `<이름>-llm.json`에 기록(작업 agent plugin과 같은 형식; 권한/질문 이벤트는 여전히 무시, `tool.execute.before` 가드 그대로), 2.x bridge는 LLM 기록에만 orchestrator 세션을 포함(`llm_session_map`; 권한·질문 처리는 `session_map`=작업 agent 그대로)하고 opencode orchestrator만 있는 탭에서도 bridge가 뜬다(`wanted`). 같은 환경(분리 herdr 세션 `hcj32d`(1.x)·`hcj32e`(2.x), 분리 opencode 서비스 49391, 가짜 서버가 마커 요청에 zai 429 `The service is currently receiving too many requests. please wait for a moment`, `llm_retry_interval: 10s`).
+
+| | 1.19.4 | 2.4.3 |
+|---|---|---|
+| orchestrator 오류 후 상태 | done | **blocked** (재개될 때까지 유지) |
+| `x-orch-llm.json` | retry 5건 뒤 `error 429, isRetryable true` | retry 10건 `429, retryable true` 뒤 `error 429, isRetryable false` 2건 |
+| 화면 | `┃  The service is currently receiving too many requests. please wait for a moment` | `Error: The service is currently receiving too many requests. …` + `Build · GLM-4.7 · 1m 27s` |
+| 오류까지 걸린 시간(요청 직후) | 95초 | 약 90초 |
+| watcher 재개 | **성공**: 기록 후 약 10초에 `hc.log` `[hctrl watch] orchestrator 'x-orch': LLM 오류로 멈춰 이어서 하라고 지시했습니다 (1/10회, 10초 대기): APIError 429 …`, audit `llm_retry agent=x-orch role=orchestrator n=1 streak=1 wait_s=10.0` | **성공**: `hc.log` 같은 줄(`provider.rate-limit 429 …`), audit 동일, `blocked` 상태에서 창 입력으로 재개 |
+| 이어서 완료 | 화면 `❯ [hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요.` → `orch-ok`, 상태 done | 같은 문구 → `orch-ok`, 상태 done |
+
+정리: 두 세션·분리 서비스·bridge·프록시를 PID로 종료·삭제, 인증 복사본 삭제, 사용자 서비스(PID 1597374)·`~/.config/opencode` mtime 불변.
+

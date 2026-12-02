@@ -586,3 +586,41 @@ def test_llm_payloads_as_seen_live_on_2_4_3(env):
     drive(env, [{"type": "session.step.failed", "data": {"sessionID": "ses_w2", "assistantMessageID": "msg_2",
                                                          "error": {"type": "aborted", "message": "Step interrupted"}}}])
     assert ad.llm_status(env.project, "w2", 0) is None  # the user pressed Esc: nothing for the auto-resume to do
+
+
+# ------------------------------------------- orchestrator: LLM errors are recorded, requests are not answered
+def orch_env(env):
+    """env with an opencode orchestrator (session ses_orch) on tab X."""
+    text = CFG.replace("@MODE@", "approve").replace("orchestrator: { kind: claude, model: opus }",
+                                                    "orchestrator: { kind: opencode, model: zai/glm-4.7 }")
+    env.project.config_path.write_text(text)
+    update_sessions(env.project, lambda r: r.update({"x-orch": {"agent": "opencode", "id": "ses_orch"}}))
+    return oa.OpenCodeV2()
+
+
+def test_orchestrator_llm_errors_are_recorded(env):
+    ad = orch_env(env)
+    err = {"type": "provider.rate-limit", "message": "too many requests", "status": 429}
+    drive(env, [{"type": "session.retry.scheduled", "data": {"sessionID": "ses_orch", "attempt": 1, "error": err}},
+                {"type": "session.execution.failed", "data": {"sessionID": "ses_orch", "error": err}}])
+    rec = json.loads(ad.llm_path(env.project, "x-orch").read_text())["events"]
+    assert [e["type"] for e in rec] == ["retry", "error"] and rec[1]["statusCode"] == 429
+    assert ad.llm_status(env.project, "x-orch", 0) == ("retry", "provider.rate-limit 429 too many requests")
+    assert oc2bridge.wanted(env.project, env.bridge.load())
+
+
+def test_orchestrator_requests_are_still_not_answered(env):
+    orch_env(env)
+    env.hook.out["per_o"] = env.hook.out["per_w"] = json.dumps({"decision": "once"})
+    drive(env, [asked(perm("o", sid="ses_orch")), created(form("o", sid="ses_orch")), asked(perm("w", sid="ses_w1"))])
+    assert [p for m, p, b in replies(env)] == ["ses_w1/permission/per_w/reply"]  # nothing sent to the orchestrator's session
+    assert [n for n, d in env.hook.seen] == ["w1"]  # the hook ran for the work agent only
+    assert oc2bridge.session_map(env.project, env.bridge.load()).get("ses_orch") is None
+
+
+def test_bridge_is_wanted_for_an_opencode_orchestrator_with_claude_workers(tmp_path, monkeypatch):
+    monkeypatch.setattr(oa, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "2.4.3", "major": 2})
+    text = CFG.replace("@MODE@", "approve").replace("kind: opencode", "kind: claude").replace(
+        "orchestrator: { kind: claude, model: opus }", "orchestrator: { kind: opencode, model: zai/glm-4.7 }")
+    ctx = make_ctx(make_project(tmp_path, text, name="projF"))
+    assert oc2bridge.wanted(ctx.project, ctx.cfg) and not oc2bridge.work_agents(ctx.cfg)

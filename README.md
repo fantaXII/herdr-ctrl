@@ -922,7 +922,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - 재개를 기다린 시간도 단계의 총 상한에 포함됩니다. 총 상한에 닿으면 `timeout`입니다.
 - 재개 횟수와 사유는 run 기록(`hctrl wait` 요약에 "LLM 오류 자동 재개 N회")과 `answers.jsonl`, 구간 요약에 남습니다.
 - **orchestrator도 대상**입니다. `_hc` 탭(`hctrl watch`)이 약 5초마다 각 탭의 orchestrator를 보고, idle/done(opencode는 LLM 오류로 `blocked`인 경우 포함) 상태에서 LLM 오류가 보이면 `llm_retry_interval`만큼 기다린 뒤 "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요."를 입력합니다. 기다리는 동안 orchestrator가 일을 시작하거나 화면이 바뀌면(사용자가 입력 중) 취소하고 처음부터 다시 기다립니다. `llm_retry_max`·연속 횟수 초기화 규칙은 작업 agent와 같고, 인증 오류는 알림만 한 번 보냅니다. 상한에 닿으면 알림을 한 번 보내고, 오류가 사라질 때(다시 working이 될 때)까지 더 시도하지 않습니다. 재개는 `_hc` 탭 로그와 `answers.jsonl`(`llm_retry`/`llm_giveup`/`llm_auth`, `role: orchestrator`)에 남습니다.
-  - claude orchestrator는 답변 본문이 "429", "rate limit", "too many requests" 같은 문구를 인용할 수 있어서, 화면 맨 아래(입력창 위)의 **마지막 블록이 `API Error`로 시작할 때만** 오류로 봅니다(회사 고유 문구는 `llm_error_patterns`가 그 블록의 시작과 일치할 때). 답변 문단 안의 인용은 무시합니다. opencode는 adapter의 오류 기록(`statusCode`, `isRetryable`)만 믿고 화면 문구는 보지 않습니다. 승인·질문을 기다리는 `blocked`는 건드리지 않습니다. `hctrl watch`가 시작되기 전에 난 오류는 다루지 않습니다.
+  - claude orchestrator는 답변 본문이 "429", "rate limit", "too many requests" 같은 문구를 인용할 수 있어서, 화면 맨 아래(입력창 위)의 **마지막 블록이 `API Error`로 시작할 때만** 오류로 봅니다(회사 고유 문구는 `llm_error_patterns`가 그 블록의 시작과 일치할 때). 답변 문단 안의 인용은 무시합니다. opencode는 adapter의 오류 기록(`statusCode`, `isRetryable`)만 믿고 화면 문구는 보지 않습니다. 이 기록은 1.x는 orchestrator의 plugin이, 2.x는 bridge가 남기며(작업 agent와 같은 `<이름>-llm.json`), orchestrator의 권한·질문 처리는 기록과 무관하게 그대로입니다. 승인·질문을 기다리는 `blocked`는 건드리지 않습니다. `hctrl watch`가 시작되기 전에 난 오류는 다루지 않습니다.
 - orchestrator에게는 "`hctrl wait`가 timeout이면 `hctrl status`로 판단하고, working이 오래 지속되면 사용자에게 보고하며, 재전송은 하지 않는다"고 안내되어 있습니다.
 
 ### opencode 2.x에서의 차이

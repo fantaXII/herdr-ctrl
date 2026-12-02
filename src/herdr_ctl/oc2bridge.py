@@ -82,15 +82,28 @@ def work_agents(cfg) -> list:
     return [m for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents if m.kind == "opencode"]
 
 
+def orch_agents(cfg) -> list:
+    """The opencode orchestrators: the bridge only RECORDS their LLM errors (for the watcher's auto-resume); it never
+    answers their permissions or questions."""
+    return [t.orchestrator for t in cfg.open_tabs if t.orchestrator is not None and t.orchestrator.kind == "opencode"]
+
+
 def wanted(project: Project, cfg) -> bool:
     from .ocadapter import is_v2
-    return cfg is not None and bool(work_agents(cfg)) and is_v2(project)
+    return cfg is not None and bool(work_agents(cfg) or orch_agents(cfg)) and is_v2(project)
 
 
 def session_map(project: Project, cfg) -> dict[str, str]:
     """{session id: agent name} of this project's opencode work agents (sessions.json, written when oc2 starts them)."""
     from .up import load_sessions
     names = {m.name for m in work_agents(cfg)}
+    return {rec["id"]: name for name, rec in load_sessions(project).items() if name in names}
+
+
+def llm_session_map(project: Project, cfg) -> dict[str, str]:
+    """{session id: name} of the work agents AND the orchestrators: only for recording LLM errors (never for requests)."""
+    from .up import load_sessions
+    names = {m.name for m in work_agents(cfg)} | {m.name for m in orch_agents(cfg)}
     return {rec["id"]: name for name, rec in load_sessions(project).items() if name in names}
 
 
@@ -283,7 +296,8 @@ class Bridge:
 
     def _record_llm(self, typ: str, data: dict, cfg) -> None:
         """What an LLM failure looked like (hctrl's auto-resume reads it through OpenCodeV2.llm_status)."""
-        name = self._agent_of(data, cfg)
+        sid = data.get("sessionID")
+        name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
         if name is None or not err:
             return
