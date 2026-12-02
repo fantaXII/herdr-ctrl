@@ -222,3 +222,52 @@ plugin/
 
 정리: 두 세션·분리 서비스·bridge·프록시를 PID로 종료·삭제, 인증 복사본 삭제, 사용자 서비스(PID 1597374)·`~/.config/opencode` mtime 불변.
 
+## 백그라운드 작업 대기와 opencode 1.x 콜드 스타트 stall (2026-12-03)
+
+### 백그라운드 표시 판정 (claude)
+- 근거 형태(지시에 적힌 실제 화면): 입력창(`─` 테두리) 아래 모드 줄 `⏵⏵ bypass permissions on · 1 shell` / `· 1 monitor`, 입력창 바로 위 턴 요약 `✻ Baked for 1m 20s · done 9:48 PM · 1 shell still running`.
+- `runner.claude_background(screen)`: 마지막 테두리 아래 줄들에서 `· N shell|monitor|task…`, 또는 입력창 위쪽 테두리 바로 앞 마지막 비어 있지 않은 줄이 `✻ …N … still running`일 때만 표시로 본다. 대화 본문(`●` 문단)의 인용·들여 쓴 줄은 그 위치가 아니므로 무시(단위 테스트).
+- `_late_watch`: 표시가 보이면 대기 창을 계속 갱신해 단계 시간 제한까지 기다리고(2초마다 확인, `HC_BG_POLL_S`), 표시가 사라지면 그때부터 `HC_LATE_RESULT_S`(60초)만 더 본다. 사용자가 `hctrl stop`하면 중단. step의 `bg_wait` 표시가 `hctrl status/wait` 요약에 "백그라운드 작업 대기 중: 1 shell"로 나온다.
+- opencode: 1.19.4(여러 화면 발췌)·2.4.3 하단 줄은 `경로  tab agents  ctrl+p commands`뿐이고 백그라운드 작업 표시가 없다 → 범위 밖. 실물 claude 화면 확인은 다음 실측(3번)에서.
+
+### opencode 1.x 콜드 스타트 (분리 세션, 임시 프로젝트, zai/glm-4.7 → 가짜 서버로 중계)
+- 새 세션에서 `up` 후 입력 직후 `herdr agent prompt --wait`: 두 번 모두 **프롬프트가 화면에 전혀 안 나타남**(TUI 홈 화면 `Ask anything…`이 그대로, 50초 이상) → herdr `agent_prompt_stalled`(6~18초). 기존 `_dropped` 경로(화면에 없음 → 한 번만 재전송)가 처리하는 경우.
+- 입력이 받아진 뒤의 타임라인(3회): idle + 입력창에 지시가 보임 0.9~2.3초 → working 1.3~2.8초 → 첫 API 요청 3.5~5.8초 → done. 즉 받아진 지시는 working으로 가기 **전에 idle인 채로 화면에 보이는 구간**이 있고, 부하가 크면(j0032: 동시에 다른 세션 3개와 claude 실행) 이 구간이 ~21초까지 늘었다(이 상태에서 첫 지시가 `failed`). 21초 지연 자체는 이번에 재현하지 못했다.
+- 기준: 5초 stall + `HC_STALL_WATCH_S`(15초) 뒤에도 idle인데 지시 마지막 줄이 **보이는 화면**에 있고(`_dropped` False) opencode이면 `HC_STALL_ARRIVED_S`(90초)까지 working을 더 기다린다. 화면에 없으면 지금처럼(한 번 재전송). 그래도 안 시작하면 이전과 같은 실패. 재전송은 하지 않는다. plugin 기록(`<이름>-llm.json`)은 오류 때만 남아 도착 근거가 될 수 없어 화면만 쓴다.
+- 정리: 세션 3개 stop/delete, 프록시 종료, 인증 복사본 삭제, 사용자 서비스(1597374)·`~/.config/opencode` mtime 불변.
+
+### 실물 확인 (j0036, 2026-12-03; 소스 실행, claude haiku, 분리 세션·분리 opencode 서비스 49391, 가짜 서버는 zai 마커 요청에만 오류 주입)
+
+**a) 백그라운드 작업 대기 (claude 작업 agent, haiku, 사용자의 실제 statusline/HUD 설정)** — 성공
+- `sleep 90 && echo finished`를 `run_in_background: true`로 시키고 "알림 받으면 결과 파일 작성". 입력창 아래 실제 화면: `⏵⏵ bypass permissions on · 1 shell` (그 위에 HUD `Haiku 5.5 │ ✍️ 5% │ root │ ◑ default` / `current ●●○○… 29%` / `weekly …`). 판정 `claude_background` = `1 shell`.
+- 턴은 약 17초에 먼저 끝났고(herdr `done`), runner는 60초(`HC_LATE_RESULT_S`)가 지나도 실패시키지 않고 기다림. 약 100초에 agent가 알림을 받아 다시 working → 결과 파일 `bg done` 작성 → `done` (총 109초; 2회차 108초, 같은 결과).
+- `hctrl wait <id> --timeout 2` 출력: `[1/1] · x1 running step-1.md  (백그라운드 작업 대기 중: 1 shell)` ✔. **`hctrl status`에는 이 표시가 없음**(`실행 중: j0002 (send:x1) 단계 1/1`만; `up.py:1088`) — task.md의 "status/wait 표시" 중 status는 미반영.
+- 오탐: 백그라운드 작업이 없는 claude 창(orchestrator·작업 agent, 위 HUD, 상태줄 `⏵⏵ accept edits on (shift+tab to cycle) · ← for agents` / `⏵⏵ bypass permissions on (shift+tab to cycle) · ← fo…` + `◐ medium · /effort`)은 모두 `None`. `· ← for agents`는 숫자가 없어 걸리지 않음. 실제 서브에이전트 `· N agents` 표시는 만들어 보지 않음.
+
+**b) opencode orchestrator 자동 재개 (`llm_retry_interval: 10s`/40s, 429 = `The service is currently receiving too many requests. please wait for a moment`)**
+- 상한(`llm_retry_max: 2`) — 1.x·2.x **성공**: 재개 2회(`1/2회`, `2/2회`) 뒤 `hc.log`에 `LLM 오류 반복 — 자동 재개 2회 연속 후에도 그대로라 멈춥니다` 1줄, audit `llm_retry n=1`, `n=2`, `llm_giveup n=2` **1건**, 이후 70초 동안 추가 시도·로그 없음(1.x는 상태 done, 2.x는 blocked 유지). 걸린 시간 약 5분(1.x 308초, 2.x 331초; 한 턴 약 90초).
+- 401 — 1.x·2.x **성공**: 기록 `statusCode 401, isRetryable false`(1.x 이름 `APIError`, 2.x `provider.auth`), `hc.log`에 `LLM 인증 오류 — 사용자 확인 필요 (… 401 Authentication failed: invalid api key)` 1줄, audit `llm_auth` 1건, `llm_retry` 증가 0, 재개 문구 입력 없음.
+- 대기 중 사용자 입력 — **부분 성공, 문제 2건**:
+  - (i) 대기 12초째 입력창에 글자만 입력(Enter 없음): 첫 대기(40초)가 끝나는 시점(+30초)에는 재개가 **취소됨**(화면이 바뀌어 대기 재시작). 하지만 재시작한 40초가 지나자 재개가 **입력창에 쓰던 글 뒤에 붙어 전송됨**: `┃  사용자가 쓰는 중[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요.` (1.x·2.x 모두).
+  - (ii) 대기 12초째 사용자가 새 메시지를 보내고 정상 응답(`ok`, 3초 working)을 받음: 2.x는 이후 재개 없음. **1.x는 응답을 받은 뒤에도 옛 오류 기록으로 재개 문구를 한 번 더 보냄**(`ok` 다음에 `[hctrl] LLM 오류로 중단됐습니다…`, 각각 `진행 중인 작업이 없습니다…` 응답). 3초짜리 working이 5초 점검 사이에 끼어 관찰되지 않아 `since`가 갱신되지 않고, idle로 돌아온 뒤 `llm_status(since)`가 옛 오류 기록을 다시 돌려줌(화면이 바뀌어 대기만 재시작).
+
+**c) 콜드 스타트 지연으로 `HC_STALL_ARRIVED_S` 경로 재현 시도 (opencode 1.x, CPU 부하 10/6/9개 busy loop)** — 재현 못 함
+- 10개 + `up`부터 부하: ready 파일이 136초 뒤에야 생기고, 직후 지시가 **두 번 모두 화면에 안 들어가고**(TUI 홈 `Ask anything…` 유지) `agent_prompt_stalled` → 기존 재전송 1회도 버려져 `failed`("agent가 지시에 반응하지 않았습니다…"). 도착-하지만-느린 경우가 아니라 "입력 버림" 경우.
+- 6개/9개 부하(이미 뜬 agent): 지시가 4.6/3.5초에 화면에 보이고 working 5.1/3.5초 — herdr 5초 감시 안에 working이 되어 stall 자체가 안 남. 첫 API 요청은 18.9초/6.1초(working 중). 즉 21초 지연은 working 중에 흡수되어 stall로 보이지 않았고, "화면에 있는데 idle로 20초 이상" 구간은 만들지 못함 → 90초 기다림 경로는 실물에서 쓰이지 않음(단위 테스트만).
+- 정리: 세션·프록시·분리 서비스·bridge·부하 프로세스 PID로 종료, 인증 복사본·상태 디렉터리 삭제, 사용자 서비스 PID 1597374·`~/.config/opencode` mtime 불변.
+
+### 재실측 (j0037): 대기 중 사용자 활동이면 그 오류의 재개를 포기 (2026-12-03)
+변경: `orchresume`이 오류를 보고 기다리는 동안 화면 변화·working·herdr `state_change_seq` 변화(다른 턴이 돌고 지나감)가 보이면 그 오류를 '소비됨'으로 기억하고 재개를 포기한다. 다시 기다리는 조건은 새 오류일 때만(opencode: 더 늦은 ts의 오류 기록, claude: 오류 줄이 한 번 사라졌다 다시 나타남). 발사 직전에 입력창에 미전송 글이 있으면(claude `❯ …`, opencode 입력 상자 `┃ …`, 플레이스홀더 제외) 발사하지 않고 소비. 오류 직후 화면이 한 번 더 바뀌는 것(실측: 점검 두 번 사이에 1회 변함)은 사용자 활동이 아니므로 "바뀐 뒤 한 점검 더 같은 화면"을 기다렸다가 대기를 시작한다(`settle`). 우리가 입력한 재개는 `pending`을 비운 뒤라 활동으로 안 센다. `hctrl status`의 실행 중 줄에도 `(백그라운드 작업 대기 중: …)`.
+
+- 첫 시도에서 **정상 재개마저 안 됐다**: 오류 직후의 화면 변화(1회)를 사용자 활동으로 오판해 포기함(1.x·2.x 모두; `HC_ORCH_LLM_S` 점검 사이에 `done` 화면이 한 번 바뀜). 위 `settle` 단계로 해결. 또 입력창에 글자만 입력한 시점이 아직 `pending` 생기기 전(점검 주기가 길어 두 점검이 12초 넘게 걸림)이면 변화로 안 잡혀 재개가 입력 글에 붙었다(2.x 재현) → 발사 직전 입력창 검사로 해결, 짧은 정상 턴이 점검 사이에 끼는 경우는 `state_change_seq`로 해결.
+- 최종 재실측(분리 세션·분리 서비스 49391; 40초 간격 오류 대기 시나리오, 1.19.4 / 2.4.3):
+
+| 시나리오 | 1.x | 2.x |
+|---|---|---|
+| 평범한 429(사용자 활동 없음) → 재개 | 성공(오류 후 22초에 발사, `hc.log`·audit `llm_retry`) | 성공(21초) |
+| 대기 12초째 입력창에 글자만 입력(Enter 없음) | **재개 안 함**(70초 뒤에도 `retry audit +0`, 입력창 `┃  사용자가 쓰는 중` 그대로) | 재개 안 함 |
+| 오류 직후(1초)에 입력창에 글자 입력 | 재개 안 함 | 재개 안 함 |
+| 대기 12초째 새 메시지 → 정상 응답(`ok`) | 재개 안 함 | 재개 안 함 |
+
+- 정리: 세션·분리 서비스·bridge·프록시·watcher 모두 PID로 종료·삭제, 인증 복사본 삭제, 사용자 서비스(1597374)·`~/.config/opencode` mtime 불변.
+

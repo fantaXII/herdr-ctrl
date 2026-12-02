@@ -1085,5 +1085,9 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
         lines.append(f"질문 대기: {len(qs)}건 (hctrl pending) — " + ", ".join(f"{q['id']}({q['agent']})" for q in qs[:5]))
     active = [r for r in list_runs(ctx.project) if r.get("status") in ("pending", "running", "question")]
     for r in active:
-        lines.append(f"실행 중: {r['id']} ({r.get('flow')}) 단계 {r.get('current', 0) + 1}/{len(r.get('steps', []))}")
+        line = f"실행 중: {r['id']} ({r.get('flow')}) 단계 {r.get('current', 0) + 1}/{len(r.get('steps', []))}"
+        waiting = [st["bg_wait"] for st in r.get("steps", []) if st.get("bg_wait")]
+        if waiting:  # claude's turn is over but a background shell/monitor is still running (runner._late_watch)
+            line += f"  (백그라운드 작업 대기 중: {', '.join(waiting)})"
+        lines.append(line)
     return lines

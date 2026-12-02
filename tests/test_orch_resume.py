@@ -80,28 +80,76 @@ def test_resumes_after_the_interval_with_a_line_in_the_log(lv):
     assert len(ev) == 1 and ev[0]["agent"] == ORCH and ev[0]["role"] == "orchestrator" and ev[0]["streak"] == 1
 
 
-def test_user_typing_during_the_wait_cancels(lv):
+def test_unsent_text_in_the_input_box_cancels_the_resume_for_that_error(lv):
+    """The user typed (no Enter) while we waited: that error is given up on, so the resume text is never appended to
+    their draft and sent. Same screen afterwards = same error = still nothing."""
     r = O.OrchResumer(lv.project, lv.h)
     show(lv, ERR + TAIL)
-    run(lv, r, 100)
+    run(lv, r, 100, 104)  # settled: the wait is running
     show(lv, ERR + TAIL.replace("❯ ", "❯ 직접 쓰는 중"))  # the screen moved
-    assert run(lv, r, 111) == [] and not resumed(lv)  # restarts the wait from here
-    assert run(lv, r, 115) == [] and not resumed(lv)
-    run(lv, r, 122)
+    assert run(lv, r, 106, 125, 200, 400) == [] and not resumed(lv)
+    assert [c for c in lv.h.calls if c[0] in ("agent_prompt", "pane_send_text") and O.ORCH_RESUME_TEXT in str(c)] == []
+
+
+def test_a_new_error_after_the_user_activity_arms_again(lv):
+    """claude: the error line must have been gone once (the user's request ran) and be back."""
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, 100, 104)
+    show(lv, ERR + TAIL.replace("❯ ", "❯ draft"))
+    run(lv, r, 106)  # consumed
+    show(lv, "● 정상 응답입니다" + TAIL.replace("2m 55s", "5s"))  # no error on screen (None) ...
+    run(lv, r, 120)
+    show(lv, ERR + TAIL.replace("2m 55s", "9m 1s"))  # ... and an error again
+    run(lv, r, 130)
+    assert not resumed(lv)  # the wait starts now
+    run(lv, r, 141)
     assert len(resumed(lv)) == 1
 
 
-def test_working_cancels_and_clears(lv):
+def test_working_consumes_the_pending_error_and_only_a_new_one_arms(lv):
+    """The pending error is given up on when the agent is seen working; a later error screen needs the error line to have
+    been gone once (here: a normal answer), or `working` to have been seen again (next test)."""
     r = O.OrchResumer(lv.project, lv.h)
     show(lv, ERR + TAIL)
-    run(lv, r, 100)
+    run(lv, r, 100, 104)
     lv.h.agents[ORCH].status = "working"
     run(lv, r, 105)
+    assert r.st[ORCH]["pending"] is None and not resumed(lv)
+    show(lv, "● 정상" + TAIL)
+    run(lv, r, 310)
     show(lv, ERR + TAIL)
-    run(lv, r, 111)  # new wait starts here, the old one is gone
-    assert not resumed(lv)
-    run(lv, r, 121)
+    run(lv, r, 320, 331)
     assert len(resumed(lv)) == 1
+
+
+def test_claude_error_after_an_observed_working_turn_is_new_even_without_a_none_in_between(lv):
+    """The user typed during our wait and the turn they started was seen `working`; it ended with the same kind of
+    `API Error` block. No tick saw the error line gone, yet this is a NEW error and gets its resume."""
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, 100, 104)  # waiting
+    show(lv, ERR + TAIL.replace("❯ ", "❯ 다시 해 줘"))
+    run(lv, r, 106)  # user activity: that error is consumed
+    assert not resumed(lv) and r.st[ORCH]["consumed_flag"] is True
+    lv.h.agents[ORCH].status = "working"
+    run(lv, r, 108)
+    assert r.st[ORCH]["consumed_flag"] is False
+    show(lv, ERR + TAIL.replace("2m 55s", "4m 1s"))  # the turn failed again; status done, no None tick in between
+    assert run(lv, r, 120, 124) == [] and not resumed(lv)  # waiting
+    run(lv, r, 135)
+    assert len(resumed(lv)) == 1
+
+
+def test_our_own_resume_is_not_user_activity(lv):
+    """After we sent the text the screen changes by itself; if the agent fails again the next resume still comes."""
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, 100, 110)
+    assert len(resumed(lv)) == 1
+    show(lv, ERR + TAIL.replace("2m 55s", "9m 1s"))  # failed again (the fake agent never worked in between)
+    run(lv, r, 120, 131)
+    assert len(resumed(lv)) == 2 and r.st[ORCH]["streak"] == 2
 
 
 def test_cap_gives_up_once_and_stays_quiet_until_it_works_again(lv):
@@ -187,11 +235,14 @@ def oc(tmp_path, monkeypatch):
     up(ctx, start_watch=False)
     for a in ctx.h.agents.values():
         a.status = "idle"
-    rec = {"status": None, "blocked": None}
+    rec = {"status": None, "blocked": None, "ts": 0.0}
 
     class Ad:
         def llm_status(self, project, name, since):
             return rec["status"]
+
+        def last_error_ts(self, project, name, since):
+            return rec["ts"] if rec["status"] or rec["blocked"] else None
     monkeypatch.setattr(ocadapter, "adapter_for", lambda project: Ad())
     monkeypatch.setattr(ocadapter, "llm_blocked_now", lambda ctx, name, since: rec["blocked"])
     return ctx, rec
@@ -203,7 +254,7 @@ def test_opencode_idle_error_uses_the_adapter_record_not_the_screen(oc):
     show(ctx, "● 429 too many requests 라고 답변이 인용", status="idle")
     run(ctx, r, 100, 110)
     assert not resumed(ctx)  # no record: the words on screen mean nothing
-    rec["status"] = ("retry", "APIError 529 Overloaded")
+    rec["status"], rec["ts"] = ("retry", "APIError 529 Overloaded"), 1000.0
     run(ctx, r, 120, 130)
     assert len(resumed(ctx)) == 1
 
@@ -214,8 +265,104 @@ def test_opencode_blocked_by_the_error_is_typed_but_an_approval_wait_is_ignored(
     show(ctx, "Allow once   Allow always   Reject", status="blocked")
     run(ctx, r, 100, 110, 120)
     assert not resumed(ctx) and not [c for c in ctx.h.calls if c[0] == "typed_prompt"]  # nothing open == False is required
-    rec["blocked"] = ("retry", "APIError 529 Overloaded")
+    rec["blocked"], rec["ts"] = ("retry", "APIError 529 Overloaded"), 2000.0
     show(ctx, "error", status="blocked")
     run(ctx, r, 200, 210)
     typed = [c for c in ctx.h.calls if c[0] == "typed_prompt"]
     assert len(typed) == 1 and typed[0][2] == O.ORCH_RESUME_TEXT
+
+
+def test_opencode_short_normal_turn_after_the_error_is_not_resumed_by_the_old_record(oc):
+    """1.x: the user answers during our wait and the 3 s turn falls between two ticks (no `working` seen). The old
+    record is still the newest one; the changed screen consumed it, so it never fires -- until a newer record arrives."""
+    ctx, rec = oc
+    r = O.OrchResumer(ctx.project, ctx.h)
+    rec["status"], rec["ts"] = ("retry", "APIError 429 too many requests"), 1000.0
+    show(ctx, "┃  too many requests\n", status="idle")
+    run(ctx, r, 100, 103)  # settled: pending
+    show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n", status="idle")  # the user's message and its answer
+    assert run(ctx, r, 105, 120, 300) == [] and not resumed(ctx)
+    rec["ts"] = 3000.0  # a NEW error record
+    show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n┃  too many requests (again)\n", status="idle")
+    run(ctx, r, 400, 404)
+    assert not resumed(ctx)
+    run(ctx, r, 411)
+    assert len(resumed(ctx)) == 1
+
+
+def test_status_line_shows_the_background_wait(lv):
+    from herdr_ctl import up
+    from herdr_ctl.runner import create_job, save_run
+    rec = create_job(lv.project, "x-orch" if False else "x1", "일", None)
+    rec["status"] = "running"
+    assert not any("백그라운드" in l for l in up.status(lv))
+    rec["steps"][0]["bg_wait"] = "1 shell"
+    save_run(lv.project, rec)
+    line = [l for l in up.status(lv) if l.startswith("실행 중: ")][0]
+    assert "(백그라운드 작업 대기 중: 1 shell)" in line
+
+
+def test_a_screen_that_is_still_settling_right_after_the_error_is_no_user_activity(lv):
+    """Measured live: the screen of an agent that has just stopped changes once between two ticks. That must not
+    count as the user being at it (the wait starts from the first screen that then stays the same)."""
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL.replace("2m 55s", "2m 5"))
+    run(lv, r, 100)
+    show(lv, ERR + TAIL)  # settled
+    assert run(lv, r, 105, 108) == [] and not resumed(lv)
+    run(lv, r, 115)
+    assert len(resumed(lv)) == 1  # 10 s after the settled screen was first seen (105)
+
+
+# ---------------------------------------------------- a draft in the input box (checked again right before sending)
+def test_input_has_text_reads_the_input_box_only():
+    f = O.input_has_text
+    assert not f("claude", ERR + TAIL) and not f("claude", "") and not f("claude", ERR)
+    assert f("claude", ERR + TAIL.replace("❯ ", "❯ 쓰던 글"))
+    assert not f("claude", ERR + TAIL.replace("❯ ", '❯ Try "fix lint errors"'))  # the placeholder
+    box_empty = "  ┃  The service is currently receiving too many requests.\n     ▣  Sisyphus - Ultraworker · GLM-4.7\n\n  ┃\n  ┃\n  ┃\n  ┃  Sisyphus - Ultraworker · GLM-4.7 Z.AI\n  ╹▀▀▀\n"
+    assert not f("opencode", box_empty) and not f("opencode", "")
+    assert f("opencode", box_empty.replace("  ┃\n  ┃\n  ┃\n", "  ┃  사용자가 쓰는 중\n  ┃\n  ┃\n"))
+    assert not f("opencode", box_empty.replace("  ┃\n  ┃\n  ┃\n", "  ┃  Ask anything… \"Fix broken tests\"\n  ┃\n  ┃\n"))
+    assert f("opencode", box_empty.replace("  ┃\n  ┃\n  ┃\n", "  ┃\n  ┃  Build 를 돌려 줘\n  ┃\n").replace("Sisyphus - Ultraworker · GLM-4.7 Z.AI", "Build · GLM-4.7 Z.AI"))
+
+
+def test_a_draft_typed_before_the_wait_started_is_never_resumed_on(lv):
+    """The user's typing can land before the watcher has even seen the error (nothing to compare with): the check right
+    before sending still keeps our text away from the draft."""
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL.replace("❯ ", "❯ 쓰던 글"))
+    assert run(lv, r, 100, 104, 115, 200) == [] and not resumed(lv)
+    show(lv, ERR + TAIL.replace("2m 55s", "9m").replace("❯ ", "❯ "))  # draft cleared, a fresh error screen... same error line:
+    assert run(lv, r, 300, 304, 320) == []  # still the same (consumed) error: only a gone-and-back error re-arms
+
+
+def with_seq(lv, box):
+    """herdr's agent list with a `state_change_seq` the test controls (every status change bumps it)."""
+    real = lv.h.agent_list
+
+    def agent_list():
+        return [{**a, "state_change_seq": box["n"]} for a in real()]
+    lv.h.agent_list = agent_list
+
+
+def test_another_turn_since_the_error_is_old_news_even_if_no_tick_saw_it_working(lv):
+    """The user answered during our wait and the short turn fell between two ticks: herdr's status-change counter moved."""
+    box = {"n": 7}
+    with_seq(lv, box)
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, 100, 104)  # pending
+    box["n"] = 9  # working and done again, unseen
+    show(lv, ERR + TAIL)  # the error is still the last block on screen
+    assert run(lv, r, 106, 130, 300) == [] and not resumed(lv)
+
+
+def test_activity_before_the_wait_even_started_is_also_old_news(lv):
+    box = {"n": 1}
+    with_seq(lv, box)
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, 100)  # first sighting only
+    box["n"] = 3
+    assert run(lv, r, 104, 130, 300) == [] and not resumed(lv)

@@ -15,6 +15,7 @@ paragraph means the agent went on."""
 from __future__ import annotations
 
 import os
+import re
 import time
 
 from .herdr import HerdrError
@@ -51,6 +52,29 @@ def claude_screen_error(screen: str, extra: list[str] | None = None) -> tuple[st
     return None
 
 
+def input_has_text(kind: str, screen: str) -> bool:
+    """True when the TUI's input box holds text the user typed and did not send (a resume typed now would be appended to
+    it and sent along). False for an empty box and whenever the box cannot be found: then nothing is assumed."""
+    from .progress import BORDER_RE
+    lines = screen.splitlines()
+    if kind == "opencode":
+        # the box is the block of `┃` lines that ends with the `<agent> · <model> <provider>` line; the placeholder is `Ask anything…`
+        ends = [i for i, ln in enumerate(lines) if re.match(r"^\s*┃\s+\S.* · \S", ln)]
+        if not ends:
+            return False
+        i, text = ends[-1] - 1, []
+        while i >= 0 and re.match(r"^\s*┃", lines[i]):
+            text.append(re.sub(r"^\s*┃\s*", "", lines[i]).strip())
+            i -= 1
+        joined = " ".join(t for t in text if t)
+        return bool(joined) and not joined.startswith("Ask anything")
+    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    if len(borders) < 2:
+        return False
+    box = " ".join(ln.strip() for ln in lines[borders[-2] + 1:borders[-1]]).lstrip("❯>").strip()  # `❯ Try "fix lint errors"` is the placeholder
+    return bool(box) and not box.startswith('Try "')
+
+
 class OrchResumer:
     def __init__(self, project, h):
         self.project, self.h = project, h
@@ -81,7 +105,7 @@ class OrchResumer:
 
     # ------------------------------------------------------------------ one orchestrator
     def _hit(self, ctx, tab, o, a, status, s):
-        """(kind, reason, screen) for an LLM error at the end of this idle/done/blocked orchestrator, else None."""
+        """(kind, reason, screen, record ts or None) for an LLM error at the end of this idle/done/blocked orchestrator, else None."""
         pane = (ctx.state.member(o.name) or {}).get("pane_id") or a.get("pane_id")
         if not pane:
             return None
@@ -98,22 +122,27 @@ class OrchResumer:
                 hit = None
             if hit is None:
                 return None
-            return hit[0], hit[1], self.h.pane_read(pane, lines=80, source="visible")
+            ts = ad.last_error_ts(ctx.project, o.name, s["since"]) if hasattr(ad, "last_error_ts") else None
+            return hit[0], hit[1], self.h.pane_read(pane, lines=80, source="visible"), ts
         if status not in READY:
             return None
         screen = self.h.pane_read(pane, lines=80)
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
-        return None if hit is None else (hit[0], hit[1], screen)
+        return None if hit is None else (hit[0], hit[1], screen, None)
 
     def _one(self, ctx, tab, o, a, now, said):
         from .progress import screen_digest
         from . import unattended as ua
         from .runner import llm_interval, llm_streak_reset_s
         s = self.st.setdefault(o.name, {"since": self.t0, "streak": 0, "last": None, "worked": False, "pending": None,
-                                        "gave_up": False, "auth_told": False})
+                                        "gave_up": False, "auth_told": False,
+                                        "consumed_ts": 0.0, "consumed_flag": False})
         status = a.get("agent_status")
         who = {"agent": o.name, "tab": tab.name}
         if status == "working":  # it is going: the error (if any) is over, a pending resume is moot
+            self._consume(s)  # someone else got it going
+            s["consumed_flag"] = False  # a turn ran after that error: whatever claude's screen shows next is a NEW error (consumed_ts stays: opencode tells errors apart by ts)
+            s["settle"] = None  # (our own resume cleared `pending` when it was sent)
             s["pending"], s["gave_up"], s["auth_told"] = None, False, False
             if s["last"] is not None:
                 s["worked"] = True
@@ -121,10 +150,13 @@ class OrchResumer:
             return
         hit = self._hit(ctx, tab, o, a, status, s)
         if hit is None:
-            s["pending"] = None  # nothing (any more) to resume: also when the user got it going again
+            s["pending"], s["settle"], s["consumed_flag"] = None, None, False  # nothing (any more) to resume; the next error is a new one
             return
-        kind, reason, screen = hit
+        kind, reason, screen, ts = hit
         dig = screen_digest(screen, o.kind or "claude")
+        if (ts is not None and ts <= s["consumed_ts"]) or (ts is None and s["consumed_flag"]):
+            s["pending"], s["settle"] = None, None  # this very error was already given up on because of user activity: only a NEW one counts
+            return
         if kind == "auth":
             if not s["auth_told"]:
                 s["auth_told"] = True
@@ -137,10 +169,31 @@ class OrchResumer:
             return
         interval = llm_interval(tab.policy)
         p = s["pending"]
-        if p is None or p["digest"] != dig or p["reason"] != reason:
-            s["pending"] = {"at": now, "digest": dig, "reason": reason}  # (re)start the wait: new error, or the screen moved
+        seq = a.get("state_change_seq")  # herdr counts every status change: another turn ran since we saw the error (it may have
+        for w in (p, s.get("settle")):  # been too short for a tick to catch as `working`), so this error is old news
+            if w is not None and seq is not None and w.get("seq") is not None and w["seq"] != seq:
+                self._consume(s, w)
+                s["pending"], s["settle"] = None, None
+                return
+        if p is None or (ts is not None and p["ts"] is not None and ts > p["ts"]):
+            # A new error. The screen of an agent that has just stopped still settles for a few seconds (measured: it
+            # changed once between two ticks), which is no user activity: the wait starts from the first sighting of a
+            # screen that then stayed the same for one more tick.
+            sg = s.get("settle")
+            if sg is None or sg["digest"] != dig or sg["ts"] != ts or sg["reason"] != reason:
+                s["settle"], s["pending"] = {"at": now, "digest": dig, "reason": reason, "ts": ts, "seq": seq}, None
+                return
+            s["pending"] = p = {"at": sg["at"], "digest": dig, "reason": reason, "ts": ts, "seq": seq}
+            s["settle"] = None
+        if p["digest"] != dig or p["reason"] != reason:  # the screen moved while we waited: the user is at it
+            self._consume(s)
+            s["pending"] = None
             return
         if now - p["at"] < interval:
+            return
+        if input_has_text(o.kind or "claude", screen):  # a draft the user did not send: our text would be appended to it
+            self._consume(s)
+            s["pending"] = None
             return
         if s["last"] is not None and s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval):
             s["streak"] = 0  # it got going after the last resume: this is a new error, count from 0
@@ -157,6 +210,19 @@ class OrchResumer:
         ua.audit(self.project, "llm_retry", who, role="orchestrator", n=s["streak"], streak=s["streak"], reason=reason[:200], wait_s=interval)
         said.append(f"[hctrl watch] orchestrator '{o.name}': LLM 오류로 멈춰 이어서 하라고 지시했습니다 "
                     f"({s['streak']}/{limit}회, {interval:g}초 대기): {reason[:100]}")
+
+    @staticmethod
+    def _consume(s: dict, p: dict | None = None) -> None:
+        """The error being waited on (the `pending` wait, or the `settle` look before it) was overtaken by user activity
+        (screen change, another turn, the agent working): never resume it. Only a newer error re-arms: opencode = a record
+        with a later ts; claude = the error line was gone once, then back."""
+        p = p or s.get("pending") or s.get("settle")
+        if not p:
+            return
+        if p.get("ts") is not None:
+            s["consumed_ts"] = max(s["consumed_ts"], p["ts"])
+        else:
+            s["consumed_flag"] = True
 
     def _send(self, ctx, o, a, status) -> None:
         if status == "blocked":  # opencode `blocked` by the error only: `herdr agent prompt` refuses it, typed input is taken

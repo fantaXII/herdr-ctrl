@@ -153,6 +153,13 @@ class _AdapterBase:
             return "retry", reason
         return None
 
+    def last_error_ts(self, project: Project, name: str, since: float) -> float | None:
+        """ts of the newest `error` record (see llm_status) at or after `since`: the identity of "this error"."""
+        rec = read_json(self.llm_path(project, name))
+        events = rec.get("events") if isinstance(rec, dict) else None
+        ts = [e.get("ts", 0) for e in events or [] if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
+        return max(ts) if ts else None
+
     # What an open permission/question dialog looks like on the TUI (1.x and 2.x show the same words).
     # (1.x also has the box that follows "Reject": "Reject permission ... enter confirm  esc cancel")
     REQUEST_RE = re.compile(r"Allow once|Allow always|Permission required|esc dismiss|Reject permission|esc cancel", re.I)

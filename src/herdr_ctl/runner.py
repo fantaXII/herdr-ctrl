@@ -139,6 +139,46 @@ def type_wait_s() -> float:
 LATE_RESULT_S = 60.0  # the turn is over and {out} is missing: how long to keep watching before it counts as failed
 
 
+# ---- background work left running when claude's turn ends (a shell/monitor the agent started and will be told about)
+BG_KINDS = r"(?:shell|monitor|background task|task|local agent|agent)s?"
+BG_STATUS_RE = re.compile(rf"·\s*(\d+)\s+{BG_KINDS}\b", re.I)  # `⏵⏵ bypass permissions on · 1 shell`, `· 2 monitors`
+BG_SUMMARY_RE = re.compile(rf"^\s*✻\s.*?\b(\d+)\s+{BG_KINDS}\s+still running\b", re.I)  # `✻ Baked for 1m 20s · done 9:48 PM · 1 shell still running`
+BG_POLL_S = 2.0
+
+
+def claude_background(screen: str) -> str | None:
+    """The marker text when claude's own chrome says background work is still running, else None. Only two places count:
+    the status lines BELOW the input box, and the turn-summary line right ABOVE it. An answer that quotes
+    "1 shell still running" sits inside the conversation (an indented paragraph further up), never there."""
+    from .progress import BORDER_RE
+    lines = screen.splitlines()
+    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    if not borders:
+        return None
+    for ln in lines[borders[-1] + 1:]:
+        m = BG_STATUS_RE.search(ln)
+        if m:
+            return m.group(0).lstrip("· ").strip()
+    top = borders[-2] if len(borders) >= 2 else borders[-1]
+    above = [ln for ln in lines[:top] if ln.strip()]
+    if above:
+        m = BG_SUMMARY_RE.match(above[-1])
+        if m:
+            return f"{m.group(1)} still running"
+    return None
+
+
+def bg_poll_s() -> float:
+    return float(os.environ.get("HC_BG_POLL_S", BG_POLL_S))
+
+
+STALL_ARRIVED_S = 90.0  # opencode, prompt on screen but no turn yet after HC_STALL_WATCH_S: how much longer to wait for `working`
+
+
+def stall_arrived_s() -> float:
+    return float(os.environ.get("HC_STALL_ARRIVED_S", STALL_ARRIVED_S))
+
+
 def late_result_s() -> float:
     """An agent that ends its turn with a long command left in the background wakes up again when that command
     finishes (minutes later) and writes the file then. Env HC_LATE_RESULT_S (tests set 0)."""
@@ -442,7 +482,7 @@ class Runner:
             if e.code == "timeout":
                 return False, ("timeout", "시간 초과 (프롬프트는 전달됐을 수 있어 재전송하지 않습니다)")
             if e.code == "agent_prompt_stalled":
-                st, err = self._after_stall(name, out, timeout_ms)
+                st, err = self._after_stall(name, out, timeout_ms, text=text)
                 if st == "ok":
                     return False, None  # the turn did run: verify the result normally
                 if st == "failed" and not self._stall_turned and not resent and self._dropped(name, text):
@@ -454,7 +494,7 @@ class Runner:
                 return False, ("failed", str(e))
             # cli_failed (e.g. our `herdr agent prompt --wait` was killed), a socket error, an unknown code: the prompt
             # may well be in. Watch the agent and the result file like after a stall; never send it again.
-            st, err = self._after_stall(name, out, timeout_ms, f"herdr 오류 ({e})")
+            st, err = self._after_stall(name, out, timeout_ms, f"herdr 오류 ({e})", text=text)
             if st == "ok":
                 return False, None
             return (True, None) if st == "blocked" else (False, (st, err))
@@ -559,22 +599,54 @@ class Runner:
             time.sleep(min(0.5, ua.poll_s()))
         return False if _nonempty(out) else None
 
-    def _late_watch(self, name: str, out: Path, deadline: float) -> str | None:
+    def _background(self, name: str) -> str | None:
+        """claude only: the marker text when its screen says a shell/monitor is still running (see claude_background)."""
+        m = self.ctx.cfg.member(name)
+        pane = (self.ctx.state.member(name) or {}).get("pane_id")
+        if m is None or m.kind != "claude" or not pane:
+            return None
+        try:
+            return claude_background(self.h.pane_read(pane, lines=80))
+        except HerdrError:
+            return None
+
+    def _late_watch(self, name: str, out: Path, deadline: float, step: dict | None = None) -> str | None:
         """The turn is over, {out} is missing and it is no LLM error. Keep watching up to HC_LATE_RESULT_S
         (never past the step's deadline): the file may still appear, or a background job's notice may wake the
-        agent. Returns "file", "working", "blocked", or None (idle all along: it really stopped)."""
+        agent. While claude's screen shows background work still running, the window keeps renewing (so the wait
+        lasts up to the deadline); it is the usual HC_LATE_RESULT_S after that mark is gone. Returns "file",
+        "working", "blocked", or None (idle all along: it really stopped)."""
         end = time.time() + late_result_s()
-        while time.time() < min(end, deadline):
-            self._check_stop()
-            if _nonempty(out):
-                return "file"
-            st = self._status(name)
-            if st == "blocked" or ua.open_hook_question(self.project, name):
-                return "blocked"
-            if st == "working":
-                return "working"
-            time.sleep(min(0.5, ua.poll_s()))
-        return "file" if _nonempty(out) else None
+        next_bg, bg = 0.0, None
+        try:
+            while time.time() < deadline:
+                self._check_stop()
+                now = time.time()
+                if now >= next_bg:
+                    next_bg = now + bg_poll_s()
+                    bg = self._background(name)
+                    if bg:
+                        end = max(end, now + late_result_s())
+                        if step is not None and not step.get("bg_wait"):
+                            step["bg_wait"] = bg
+                            self._save()
+                    elif step is not None and step.get("bg_wait"):
+                        step.pop("bg_wait", None)
+                        self._save()
+                if now >= end and not bg:
+                    break
+                if _nonempty(out):
+                    return "file"
+                st = self._status(name)
+                if st == "blocked" or ua.open_hook_question(self.project, name):
+                    return "blocked"
+                if st == "working":
+                    return "working"
+                time.sleep(min(0.5, ua.poll_s()))
+            return "file" if _nonempty(out) else None
+        finally:
+            if step is not None and step.pop("bg_wait", None):
+                self._save()
 
     def _text_question(self, step: dict, name: str, out: Path) -> dict:
         """B-type: the result file starts with `## QUESTION`. Move it aside, record the question."""
@@ -701,7 +773,7 @@ class Runner:
                         except HerdrError as e:
                             return "timeout", f"agent가 끝나지 않았습니다: {e}"
                     continue
-                late = self._late_watch(name, out, deadline_)
+                late = self._late_watch(name, out, deadline_, step)
                 if late is not None:  # file appeared / woke up again (back to normal waiting) / asks for approval
                     blocked = late == "blocked"
                     if late == "working":
@@ -820,14 +892,25 @@ class Runner:
             return "final", err[0], err[1]
         return "sent", blocked
 
-    def _after_stall(self, name: str, out: Path, timeout_ms: int, cause: str | None = None) -> tuple[str, str | None]:
+    def _after_stall(self, name: str, out: Path, timeout_ms: int, cause: str | None = None,
+                     text: str | None = None) -> tuple[str, str | None]:
         """herdr saw no activity within 5s (or `prompt --wait` failed with `cause`). The prompt may still have been
-        delivered, so never re-send here: watch briefly for the turn to start, let it finish, then verify {out}."""
+        delivered, so never re-send here: watch briefly for the turn to start, let it finish, then verify {out}.
+        An opencode TUI that has the prompt on screen (it arrived: see _dropped) but is slow to start the turn (a fresh
+        1.x agent measured up to ~21 s until the first API request) is given HC_STALL_ARRIVED_S more to turn `working`."""
         deadline = time.time() + float(os.environ.get("HC_STALL_WATCH_S", 15))
         st = agent_status(self.h, name)
         while st in READY_STATES and time.time() < deadline and not _nonempty(out):
             time.sleep(1)
             st = agent_status(self.h, name)
+        m = self.ctx.cfg.member(name)
+        if st in READY_STATES and text and m is not None and m.kind == "opencode" and not _nonempty(out) \
+                and not self._dropped(name, text):
+            end = min(time.time() + stall_arrived_s(), time.time() + timeout_ms / 1000.0)
+            while st in READY_STATES and time.time() < end and not _nonempty(out):
+                self._check_stop()
+                time.sleep(1)
+                st = agent_status(self.h, name)
         self._stall_turned = st not in READY_STATES  # a turn started (or the agent went away)
         if st not in READY_STATES and st is not None:
             try:
@@ -1204,6 +1287,8 @@ def summary(rec: dict) -> list[str]:
             line += f" exit {s['exit_code']}"
         if s.get("out"):
             line += f"  {Path(s['out']).name}"
+        if s.get("bg_wait"):
+            line += f"  (백그라운드 작업 대기 중: {s['bg_wait']})"
         if s.get("llm_resumes"):
             line += f"  (LLM 오류 자동 재개 {len(s['llm_resumes'])}회)"
         if s.get("error"):
