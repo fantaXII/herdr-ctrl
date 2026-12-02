@@ -1,6 +1,6 @@
 {
   "name": "herdr-ctl",
-  "version": "2.21.2",
+  "version": "2.22.0",
   "private": true,
   "description": "Release tooling only (release-it). The project itself is Python: see pyproject.toml.",
   "scripts": {
