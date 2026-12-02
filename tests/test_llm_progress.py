@@ -166,10 +166,16 @@ def test_policy_keys_validate_and_default():
         return cfg, [i.path for i in issues if i.level == "error"]
     cfg, errs = pol()
     po = cfg.tab("X").policy
-    assert not errs and po["llm_retry_max"] == 6 and po["llm_error_patterns"] == [] and po["stall_notice"] == 600
+    assert not errs and po["llm_retry_max"] == 10 and po["llm_retry_interval"] == 60 and po["llm_error_patterns"] == [] and po["stall_notice"] == 600
     cfg, errs = pol(llm_retry_max=3, llm_error_patterns=["접속자 폭주"], stall_notice="20m")
     po = cfg.tab("X").policy
     assert not errs and po["llm_retry_max"] == 3 and po["llm_error_patterns"] == ["접속자 폭주"] and po["stall_notice"] == 1200
+    assert pol(llm_retry_interval="90s")[0].tab("X").policy["llm_retry_interval"] == 90
+    assert pol(llm_retry_interval="2m")[0].tab("X").policy["llm_retry_interval"] == 120
+    for bad in ("5s", "2h", "abc", 0, True):
+        assert pol(llm_retry_interval=bad)[1] == ["tabs.X.unattended_policy.llm_retry_interval"], bad
+    assert pol(llm_retry_max=21)[1] == ["tabs.X.unattended_policy.llm_retry_max"]
+    assert pol(llm_retry_max=20)[1] == [] and pol(llm_retry_max=0)[1] == []
     assert pol(llm_retry_max=-1)[1] == ["tabs.X.unattended_policy.llm_retry_max"]
     assert pol(llm_retry_max=True)[1] == ["tabs.X.unattended_policy.llm_retry_max"]
     assert pol(llm_error_patterns=[""])[1] == ["tabs.X.unattended_policy.llm_error_patterns"]
@@ -299,3 +305,50 @@ def test_rules_and_command_text_for_an_auto_orchestrator(tmp_path):
     assert "`hctrl auto on`이 거부됩니다 (권한이 auto라" in text and "UI의 탭 화면" in text and "`/hctrl:auto`를 안내하세요" not in text
     assert "wait`가 timeout이면 먼저 `hctrl status`를 보고 판단" in text and "재전송은 금지" in text
     assert "UI의 탭 화면 [무인 모드 켜기]나 터미널" in ua.AUTO_COMMAND
+
+
+# ------------------------------------------------- fixed interval, consecutive count
+def test_interval_is_fixed_from_policy_and_env_overrides(monkeypatch):
+    monkeypatch.delenv("HC_LLM_RETRY_S", raising=False)
+    assert runner_mod.llm_interval({"llm_retry_interval": 90.0}) == 90.0
+    assert runner_mod.llm_interval(None) == 60.0 == runner_mod.llm_interval({})
+    monkeypatch.setenv("HC_LLM_RETRY_S", "0.5,7")
+    assert runner_mod.llm_interval({"llm_retry_interval": 90.0}) == 0.5  # first value only
+    assert not hasattr(runner_mod, "LLM_DELAYS_S")
+
+
+def test_every_wait_uses_the_same_interval(actx):
+    erring(actx, then_ok_on=4)
+    rec = run_one(actx)
+    assert rec["status"] == "done" and [r["wait_s"] for r in rec["steps"][0]["llm_resumes"]] == [0.05] * 3
+
+
+def test_streak_resets_after_a_success_and_new_error(actx, monkeypatch):
+    monkeypatch.setenv("HC_LLM_STREAK_RESET_S", "0")  # threshold = max(0, interval x 2) = 0.1s
+    tab(actx).policy["llm_retry_max"] = 2
+    line = "● API Error: 529 Overloaded. This is a server-side issue"
+    n = {"k": 0}
+
+    def cb(agent, text):
+        n["k"] += 1
+        if n["k"] >= 6:
+            Path(ctx_out(text)).write_text("결과\n")
+            return "done"
+        time.sleep(0.15)  # it worked for a while, then hit a new error
+        screen(actx).output += line + "\n"
+        return "done"
+    actx.h.on_prompt["x1"] = cb
+    rec = run_one(actx)
+    s = rec["steps"][0]
+    assert rec["status"] == "done", rec
+    assert len(s["llm_resumes"]) == 5 and s["llm_streak"] <= 1  # more than llm_retry_max in total, never in a row
+
+
+def test_quick_repeat_after_a_resume_is_not_a_new_streak(actx, monkeypatch):
+    monkeypatch.setenv("HC_LLM_STREAK_RESET_S", "300")
+    tab(actx).policy["llm_retry_max"] = 3
+    n = erring(actx, then_ok_on=99)
+    rec = run_one(actx)
+    s = rec["steps"][0]
+    assert rec["status"] == "failed" and "3회 연속" in s["error"] and s["llm_streak"] == 3 and len(s["llm_resumes"]) == 3
+    assert n["k"] == 4

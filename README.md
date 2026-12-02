@@ -732,7 +732,8 @@ tabs:
       max_answers_per_ask: 30    # 구간이 아닐 때 hctrl ask 1회당 orchestrator 답변 상한
       deny: ["git push"]         # 포함되면 무조건 사용자에게
       flood_guard: { window: 10m, max: 20 }   # 폭주 감지. off로 끌 수 있음
-      llm_retry_max: 6           # LLM 오류 자동 재개 최대 횟수 (무인 모드와 무관)
+      llm_retry_max: 10          # LLM 오류 자동 재개 최대 연속 횟수 (무인 모드와 무관)
+      llm_retry_interval: 1m     # LLM 오류를 본 뒤 재개하기까지 기다리는 고정 간격 (10초~1시간)
       llm_error_patterns: []     # 회사 LLM 고유의 오류 문구를 추가 (예: "접속자 폭주")
       stall_notice: 10m          # working인데 화면이 이 시간 그대로면 멈춤 의심 알림
 ```
@@ -860,7 +861,7 @@ $ hctrl auto
 
 **⑦ 회사 LLM이 바쁠 때** ([LLM 오류 자동 재개](#llm-오류-자동-재개-무인-모드와-관계없이-항상))
 
-작업 agent가 오류를 남기고 결과 파일 없이 멈추면 hctrl이 1 → 2 → 5 → 10분 간격으로 "이어서 작업하라"고 다시 지시합니다(최대 6회). 회사 LLM이 기본 목록(`API Error`, overloaded, rate limit, 429/5xx, 연결 오류)에 없는 문구를 쓰면 추가하세요.
+작업 agent가 오류를 남기고 결과 파일 없이 멈추면 hctrl이 `llm_retry_interval`(기본 1분) 간격으로 "이어서 작업하라"고 다시 지시합니다(연속 최대 `llm_retry_max`, 기본 10회). 회사 LLM이 기본 목록(`API Error`, overloaded, rate limit, 429/5xx, 연결 오류)에 없는 문구를 쓰면 추가하세요.
 
 ```yaml
 tabs:
@@ -868,6 +869,7 @@ tabs:
     unattended_policy:
       llm_error_patterns: ["접속자가 너무 많습니다", "잠시 후 다시 시도"]
       llm_retry_max: 8        # 0이면 자동 재개 안 함
+      llm_retry_interval: 90s # 재개 간격 (기본 1m)
 ```
 
 인증 오류(401, 403, authentication, invalid api key)는 재개하지 않고 바로 실패 처리하며 "LLM 인증 오류 — 사용자 확인 필요"로 알립니다.
@@ -916,9 +918,11 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 | opencode agent가 `blocked`인데 **열린 권한·질문이 확실히 없고** 입력 화면(prompt)에 있음 — 오류 기록이 없거나 재개 대상이 아니어도(예: 400) | **멈춤(blocked, 열린 요청 없음)**: 일이 끝났거나 실패했는데 herdr 상태만 `blocked`로 남은 경우입니다(`herdr agent prompt`는 거부하지만 창 입력은 받습니다). 6초(`HC_STALE_BLOCKED_S`) 동안 계속 그 상태일 때만 이렇게 봅니다. 결과 파일이 이미 있으면 단계는 그대로 성공이고, 없으면 기다림 없이 `[hctrl] 입력이 멈춰 있었습니다. 이어서 작업하고 …`를 창에 입력합니다(최대 3회, 그래도 반복되면 `failed`). 단계가 시작될 때(`hctrl run`/`resume`/`send`) 이미 이 상태이면 지시 본문을 그대로(여러 줄 포함) 창에 입력해 보냅니다. LLM 오류 기록이 있으면 위 행의 정책이 먼저 적용되고(시작 때는 재개 간격 없이 바로 입력, 인증 오류(401/403)만 멈추고 알림) `hctrl status`에는 `blocked (멈춤: 열린 요청 없음)`으로 표시됩니다. 판단 기준: 1.x는 hook 질문 없음 + 화면에 대화상자 없음 + 화면 아래 `ctrl+p commands` 표시(대화상자가 열리면 사라짐), 2.x는 서비스의 권한·질문 목록이 비어 있고 세션이 실행 중이 아님(`time.idle` ≥ `time.busy`). 하나라도 확실하지 않으면 승인 대기로 다룹니다 |
 | `idle`/`done`, 결과 파일 없음, 오류 표시 없음 | 기존과 같음 (실패 처리) |
 
-- 재개 간격은 1 → 2 → 5 → 10 → 10 → 10분이고 최대 `llm_retry_max`(기본 6)회입니다. 다 쓰면 `failed` ("LLM 오류 반복")로 끝나고 알림이 옵니다. `0`이면 자동 재개를 하지 않습니다.
+- 재개 간격은 매번 `llm_retry_interval`(기본 1분, 10초~1시간)로 같고, 최대 `llm_retry_max`(기본 10)회 **연속**입니다. 재개 뒤 agent가 다시 일하고, 다음 오류가 마지막 재개 후 max(5분, 간격×2) 이상 지나서 나오면 "성공 후 새 오류"로 보고 횟수를 0부터 다시 셉니다(`llm_resumes` 이력과 요약의 전체 횟수는 그대로). 연속 횟수를 다 쓰면 `failed` ("LLM 오류 반복")로 끝나고 알림이 옵니다. `0`이면 자동 재개를 하지 않습니다.
 - 재개를 기다린 시간도 단계의 총 상한에 포함됩니다. 총 상한에 닿으면 `timeout`입니다.
 - 재개 횟수와 사유는 run 기록(`hctrl wait` 요약에 "LLM 오류 자동 재개 N회")과 `answers.jsonl`, 구간 요약에 남습니다.
+- **orchestrator도 대상**입니다. `_hc` 탭(`hctrl watch`)이 약 5초마다 각 탭의 orchestrator를 보고, idle/done(opencode는 LLM 오류로 `blocked`인 경우 포함) 상태에서 LLM 오류가 보이면 `llm_retry_interval`만큼 기다린 뒤 "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요."를 입력합니다. 기다리는 동안 orchestrator가 일을 시작하거나 화면이 바뀌면(사용자가 입력 중) 취소하고 처음부터 다시 기다립니다. `llm_retry_max`·연속 횟수 초기화 규칙은 작업 agent와 같고, 인증 오류는 알림만 한 번 보냅니다. 상한에 닿으면 알림을 한 번 보내고, 오류가 사라질 때(다시 working이 될 때)까지 더 시도하지 않습니다. 재개는 `_hc` 탭 로그와 `answers.jsonl`(`llm_retry`/`llm_giveup`/`llm_auth`, `role: orchestrator`)에 남습니다.
+  - claude orchestrator는 답변 본문이 "429", "rate limit", "too many requests" 같은 문구를 인용할 수 있어서, 화면 맨 아래(입력창 위)의 **마지막 블록이 `API Error`로 시작할 때만** 오류로 봅니다(회사 고유 문구는 `llm_error_patterns`가 그 블록의 시작과 일치할 때). 답변 문단 안의 인용은 무시합니다. opencode는 adapter의 오류 기록(`statusCode`, `isRetryable`)만 믿고 화면 문구는 보지 않습니다. 승인·질문을 기다리는 `blocked`는 건드리지 않습니다. `hctrl watch`가 시작되기 전에 난 오류는 다루지 않습니다.
 - orchestrator에게는 "`hctrl wait`가 timeout이면 `hctrl status`로 판단하고, working이 오래 지속되면 사용자에게 보고하며, 재전송은 하지 않는다"고 안내되어 있습니다.
 
 ### opencode 2.x에서의 차이

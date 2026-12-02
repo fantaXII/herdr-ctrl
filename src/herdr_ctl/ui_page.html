@@ -1996,7 +1996,7 @@ const UNATTENDED_HELP = {
 };
 // unattended_policy: same defaults as config.py DEFAULT_POLICY. Boxes keep what was typed (validation and wording
 // come from config.py through the check, shown by markFor); an empty box removes the key = back to the default.
-const POLICY_DEFAULT = { answer_timeout: 600, max_answers_per_ask: 30, answer_work_timeout: 1800, flood_window: 600, flood_max: 20, llm_retry_max: 6, stall_notice: 600 };
+const POLICY_DEFAULT = { answer_timeout: 600, max_answers_per_ask: 30, answer_work_timeout: 1800, flood_window: 600, flood_max: 20, llm_retry_max: 10, llm_retry_interval: 60, stall_notice: 600 };
 function policyDuration(text) {  // "5m" stays text, bare digits become a number (a wrong form is left for config.py to refuse)
   const v = String(text).trim();
   return v === "" ? undefined : /^\d+$/.test(v) ? Number(v) : v;
@@ -2037,6 +2037,7 @@ function policySummary(t) {  // non-default values only, for the folded line
   if (fg === false || fg === "off") out.push("폭주 감지 꺼짐");
   else if (fg && typeof fg === "object" && ((fg.window !== undefined && policySeconds(fg.window) !== POLICY_DEFAULT.flood_window) || (fg.max !== undefined && fg.max !== POLICY_DEFAULT.flood_max))) out.push("폭주 감지 " + (fg.window ?? "10m") + "/" + (fg.max ?? 20) + "회");
   if ("llm_retry_max" in p && p.llm_retry_max !== POLICY_DEFAULT.llm_retry_max) out.push("LLM 재개 " + p.llm_retry_max + "회");
+  if ("llm_retry_interval" in p && policySeconds(p.llm_retry_interval) !== POLICY_DEFAULT.llm_retry_interval) out.push("LLM 재개 간격 " + p.llm_retry_interval);
   if (Array.isArray(p.llm_error_patterns) ? p.llm_error_patterns.length : "llm_error_patterns" in p) out.push("LLM 오류 문구 " + (Array.isArray(p.llm_error_patterns) ? p.llm_error_patterns.length + "개" : "?"));
   if ("stall_notice" in p && policySeconds(p.stall_notice) !== POLICY_DEFAULT.stall_notice) out.push("멈춤 알림 " + p.stall_notice);
   if (Array.isArray(p.deny) ? p.deny.length : "deny" in p) out.push("deny " + (Array.isArray(p.deny) ? p.deny.length + "개" : "?"));
@@ -2459,9 +2460,13 @@ function renderOrch(tname, t) {
           "회 초과"),
         "무인 구간(hctrl auto on) 안에서 이 시간 동안 답변 또는 지시가 이 횟수를 넘으면 구간을 끝냅니다. 비우면 기본값(10분 20회)."),
       frow(["LLM 오류 재개 횟수", markFor(ppath + ".llm_retry_max")],
-        h("input", { value: pol.llm_retry_max === undefined ? "" : String(pol.llm_retry_max), placeholder: "6 (기본)", inputmode: "numeric", "aria-label": "LLM 오류 재개 횟수",
+        h("input", { value: pol.llm_retry_max === undefined ? "" : String(pol.llm_retry_max), placeholder: "10 (기본)", inputmode: "numeric", "aria-label": "LLM 오류 재개 횟수",
           onchange: (e) => { setPolicy(t, "llm_retry_max", policyCount(e.target.value)); changed(); } }),
-        "작업 agent가 LLM 오류로 결과 없이 멈추면 1→2→5→10분 간격으로 '이어서 하라'고 다시 지시하는 최대 횟수입니다 (0~20, 무인 모드와 관계없이 항상 적용). 0이면 자동 재개 안 함. 인증 오류(401/403 등)는 재개하지 않습니다."),
+        "작업 agent가 LLM 오류로 결과 없이 멈추면 '이어서 하라'고 다시 지시하는 최대 연속 횟수입니다 (0~20, 무인 모드와 관계없이 항상 적용). 재개 뒤 정상 진행되면 횟수는 0부터 다시 셉니다. 0이면 자동 재개 안 함. 인증 오류(401/403 등)는 재개하지 않습니다."),
+      frow(["LLM 오류 재개 간격", markFor(ppath + ".llm_retry_interval")],
+        h("input", { value: pol.llm_retry_interval === undefined ? "" : String(pol.llm_retry_interval), placeholder: "1m (기본)", "aria-label": "LLM 오류 재개 간격",
+          onchange: (e) => { setPolicy(t, "llm_retry_interval", policyDuration(e.target.value)); changed(); } }),
+        "LLM 오류를 본 뒤 다시 지시하기까지 기다리는 시간입니다 (10초~1시간, 예: 1m, 90s). 매번 같은 간격입니다."),
       frow(["LLM 오류 문구 추가", markFor(ppath + ".llm_error_patterns")],
         h("textarea", { rows: 2, placeholder: "한 줄에 하나 (화면 마지막 줄에 있으면 LLM 오류로 봄)", "aria-label": "LLM 오류 문구",
           onchange: (e) => { setPolicy(t, "llm_error_patterns", policyDeny(e.target.value)); changed(); } }, Array.isArray(pol.llm_error_patterns) ? pol.llm_error_patterns.join("\n") : ""),

@@ -347,7 +347,7 @@ P1(`oc2.py`, v2.20.0)과 P2(`oc2bridge.py`)로 구현했고, P3에서 실제 환
 
 ### G2. 구현 (코드)
 - 판정(`ocadapter.llm_blocked`, 1.x·2.x 공통): agent가 `blocked`이고, 이번 지시 이후(`sent_at`) LLM 오류 기록이 있고, 열린 요청이 없으면 "LLM 오류로 멈춤". 열린 요청의 판단은 1.x는 훅 질문 + 화면(`Allow once`, `Permission required`, `esc dismiss`), 2.x는 서비스의 권한·질문 목록(+ 세션 `outcome == "failed"`). 서비스에 닿지 않는 등 확실하지 않으면 판정하지 않고 기존 동작(승인 대기)을 유지한다.
-- runner: `blocked`를 만나는 경로(`_finish_turn`의 첫 `blocked`, `_await_hook` 대기 중 3초마다 재판정, 무인 모드 off, `hctrl resume`의 `_settle_after_interrupt`)에서 위 판정이면 기존 `_llm_recover`(간격 1/2/5/10분, `llm_retry_max`, 인증 오류 즉시 실패, 총 상한)로 처리한다. 대기하는 동안 `blocked`는 "누가 다시 시작함"으로 보지 않는다(3초마다 재판정해서 다른 요청이 생겼을 때만 중단).
+- runner: `blocked`를 만나는 경로(`_finish_turn`의 첫 `blocked`, `_await_hook` 대기 중 3초마다 재판정, 무인 모드 off, `hctrl resume`의 `_settle_after_interrupt`)에서 위 판정이면 기존 `_llm_recover`(고정 간격 `llm_retry_interval`, 연속 `llm_retry_max`, 인증 오류 즉시 실패, 총 상한)로 처리한다. 대기하는 동안 `blocked`는 "누가 다시 시작함"으로 보지 않는다(3초마다 재판정해서 다른 요청이 생겼을 때만 중단).
 - 재개 지시: `herdr agent prompt`가 `agent_blocked`로 거부하면 `pane send-text` + `Enter`로 입력하고, `blocked`를 벗어나거나 더 새로운 오류 기록이 생길 때까지(`HC_TYPE_WAIT_S`, 기본 20초) 기다린 뒤 일반 prompt처럼 턴 종료를 기다린다. 반응이 없으면 `failed`.
 - `hctrl status`: 이 경우 `blocked (LLM 오류)`로 표시, 단계가 시작될 때 이미 이 상태면 (v2.21.2부터) 재개 간격 없이 지시를 바로 입력해 보냅니다(인증 오류만 "LLM 오류로 멈춰 있습니다"로 멈춤). 자세한 것은 H.
 

@@ -148,7 +148,7 @@ const a = JSON.stringify(t.unattended_policy); const s1 = policySummary(t);
 setPolicy(t, "flood_guard", policyFlood(true, "5m", "9")); const b = JSON.stringify(t.unattended_policy); const s2 = policySummary(t);
 setPolicy(t, "flood_guard", policyFlood(false, "", "")); setPolicy(t, "answer_work_timeout", policyDuration("45m"));
 const s3 = policySummary(t); setPolicy(t, "answer_work_timeout", policyDuration("30m")); const s4 = policySummary(t);
-setPolicy(t, "llm_retry_max", policyCount("3")); setPolicy(t, "stall_notice", policyDuration("20m")); setPolicy(t, "llm_error_patterns", policyDeny("접속자 폭주")); const s5 = policySummary(t);
+setPolicy(t, "llm_retry_max", policyCount("3")); setPolicy(t, "llm_retry_interval", policyDuration("90s")); setPolicy(t, "stall_notice", policyDuration("20m")); setPolicy(t, "llm_error_patterns", policyDeny("접속자 폭주")); const s5 = policySummary(t);
 console.log(JSON.stringify({a, s1, b, s2, s3, s4, s5, left: [fmtLeft(59), fmtLeft(3725)],
   off: autoSummary({mode: "off", ended: "시간 기준 종료"}), nul: autoSummary(null),
   time: autoSummary({mode: "approve", interval: true, kind: "time", left_s: 90, flood_guard: {window: 600, max: 20}}),
@@ -158,9 +158,16 @@ console.log(JSON.stringify({a, s1, b, s2, s3, s4, s5, left: [fmtLeft(59), fmtLef
     assert r["a"] == '{"flood_guard":{"window":"5m"}}' and r["s1"] == ["폭주 감지 5m/20회"]
     assert r["b"] == '{"flood_guard":false}' and r["s2"] == ["폭주 감지 꺼짐"]
     assert r["s3"] == ["작성 대기 45m"] and r["s4"] == []  # 30m is the default
-    assert r["s5"] == ["LLM 재개 3회", "LLM 오류 문구 1개", "멈춤 알림 20m"]
+    assert r["s5"] == ["LLM 재개 3회", "LLM 재개 간격 90s", "LLM 오류 문구 1개", "멈춤 알림 20m"]
     assert r["left"] == ["0분 59초", "1시간 2분"]
     assert r["off"] == "off · 마지막 종료: 시간 기준 종료" and r["nul"] == "상태를 읽지 못했습니다"
     assert r["time"] == "approve (질문 + 승인) · 남은 시간 1분 30초 · 폭주 감지 10분 20회"
     assert r["count"] == "answer (질문만) · 답변 3회 남음 · 폭주 감지 꺼짐"
     assert r["start"] == "approve (질문 + 승인) · 설정 파일의 시작 기본 모드 (구간 아님)"
+
+
+def test_policy_defaults_match_config_for_llm_retry():
+    from herdr_ctl.config import DEFAULT_POLICY
+    page = (Path(__file__).resolve().parent.parent / "src" / "herdr_ctl" / "ui_page.html").read_text()
+    assert f"llm_retry_max: {DEFAULT_POLICY['llm_retry_max']}, llm_retry_interval: {int(DEFAULT_POLICY['llm_retry_interval'])}," in page
+    assert 'placeholder: "1m (기본)", "aria-label": "LLM 오류 재개 간격"' in page and 'placeholder: "10 (기본)"' in page

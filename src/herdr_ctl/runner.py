@@ -9,7 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .config import Flow, Step
+from .config import DEFAULT_POLICY, Flow, Step
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .project import Project
 from .selfcmd import self_cmd
@@ -85,12 +85,20 @@ LLM_ERR_RE = re.compile(r"API Error|overloaded|rate[ _-]?limit|too many requests
 LLM_CODE_RE = re.compile(r"\b(429|5\d\d)\b")  # a bare status number only counts next to an error word
 LLM_CONTEXT_RE = re.compile(r"error|오류|status|http|api", re.I)
 LLM_AUTH_MSG = "LLM 인증 오류 — 사용자 확인 필요"
-LLM_DELAYS_S = (60.0, 120.0, 300.0, 600.0)  # 1 → 2 → 5 → 10 → 10 … minutes
+LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more) after the last resume, with the agent having worked, starts a new streak
 
 
-def llm_delays() -> list[float]:
+def llm_interval(pol: dict | None = None) -> float:
+    """Fixed wait before each resume: the tab policy's llm_retry_interval. HC_LLM_RETRY_S (first value) overrides it (tests)."""
     raw = os.environ.get("HC_LLM_RETRY_S")
-    return [float(x) for x in raw.split(",")] if raw else list(LLM_DELAYS_S)
+    if raw:
+        return float(raw.split(",")[0])
+    return float((pol or {}).get("llm_retry_interval", DEFAULT_POLICY["llm_retry_interval"]))
+
+
+def llm_streak_reset_s(interval: float) -> float:
+    base = float(os.environ.get("HC_LLM_STREAK_RESET_S") or LLM_STREAK_RESET_S)
+    return max(base, interval * 2)
 
 
 def classify_llm_error(screen: str, extra: list[str] | None = None) -> tuple[str, str] | None:
@@ -721,12 +729,12 @@ class Runner:
 
     def _llm_recover(self, step: dict, name: str, out: Path, deadline: float, hit: tuple[str, str] | None = None):
         """The agent stopped (idle/done) without a result. When the end of its screen shows an LLM error, tell it
-        to continue after 1/2/5/10/10… minutes (policy llm_retry_max; the wait counts against the step's total
+        to continue after a fixed interval (policy llm_retry_interval; at most llm_retry_max in a row; the wait counts against the step's total
         limit). An authentication error ends the step at once. Returns None (not an LLM error), ("final", status,
         error), ("sent", blocked) or ("busy", blocked). `hit` is given when the agent is `blocked` by that error (see
         _llm_blocked)."""
         tab = self.ctx.cfg.tab_of(name)
-        pol = tab.policy if tab else {"llm_retry_max": 6, "llm_error_patterns": []}
+        pol = tab.policy if tab else {**DEFAULT_POLICY, "llm_error_patterns": []}
         rec = self.ctx.state.member(name) or {}
         since = float(step.get("sent_at") or 0) - 5
         from_blocked = hit is not None
@@ -754,13 +762,16 @@ class Runner:
             ua.audit(self.project, "llm_auth", who, reason=reason[:200])
             self._notify("LLM 인증 오류", f"agent '{name}': {reason[:160]} — 사용자 확인이 필요합니다")
             return "final", "failed", f"{LLM_AUTH_MSG}: {reason[:160]}"
-        if len(done) >= pol["llm_retry_max"]:
+        wait = llm_interval(pol)
+        last = step.get("llm_last_resume")
+        if last and step.get("llm_worked") and time.time() > last + llm_streak_reset_s(wait):
+            step["llm_streak"] = 0  # it got going after the last resume: this is a new error, count from 0
+        streak = step.get("llm_streak", 0)
+        if streak >= pol["llm_retry_max"]:
             self.no_retry = True
-            ua.audit(self.project, "llm_giveup", who, reason=reason[:200], n=len(done))
-            self._notify("LLM 오류 반복", f"agent '{name}': 자동 재개 {len(done)}회 후에도 {reason[:160]}")
-            return "final", "failed", f"LLM 오류 반복 (자동 재개 {len(done)}회): {reason[:160]}"
-        delays = llm_delays()
-        wait = delays[min(len(done), len(delays) - 1)]
+            ua.audit(self.project, "llm_giveup", who, reason=reason[:200], n=streak)
+            self._notify("LLM 오류 반복", f"agent '{name}': 자동 재개 {streak}회 연속 후에도 {reason[:160]}")
+            return "final", "failed", f"LLM 오류 반복 (자동 재개 {streak}회 연속): {reason[:160]}"
         if time.time() + wait > deadline:
             return "final", "timeout", f"시간 초과 (LLM 오류 재개를 기다리다 총 상한에 도달): {reason[:160]}"
         end = time.time() + wait
@@ -777,13 +788,15 @@ class Runner:
                 return "busy", False  # someone (the user) already got it going again
             time.sleep(min(0.5, max(0.01, end - time.time())))
         done.append({"at": time.time(), "wait_s": wait, "reason": reason[:200]})
+        step["llm_streak"], step["llm_last_resume"], step["llm_worked"] = streak + 1, time.time(), False
         self._save()
-        ua.audit(self.project, "llm_retry", who, n=len(done), reason=reason[:200], wait_s=wait)
+        ua.audit(self.project, "llm_retry", who, n=len(done), streak=streak + 1, reason=reason[:200], wait_s=wait)
         text = f"[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 {out}에 쓰세요"
         step["sent_at"] = time.time()
         blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step, llm_since=since)
         if err:
             return "final", err[0], err[1]
+        step["llm_worked"] = True  # the prompt was delivered and the turn ran (agent_prompt --wait)
         return "sent", blocked
 
     def _stale_resume(self, step: dict, name: str, out: Path, deadline: float, who: dict, since: float):

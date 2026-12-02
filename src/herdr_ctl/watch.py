@@ -15,6 +15,7 @@ from typing import Callable
 import yaml
 
 from .config import check_file, format_issues
+from . import orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
@@ -1059,6 +1060,8 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
     update_seen, update_at = None, -UPDATE_POLL_S  # interactive _hc only: new-version notice (cache read, no network)
     upgrade_told: str | None = None
     prog_at = -1e9  # progress signal (PLAN 2-7): sample every HC_PROGRESS_S
+    orch_llm_at = -1e9  # orchestrators' LLM-error auto-resume (orchresume): looked at every HC_ORCH_LLM_S
+    orch_llm = None
     bridge_at = -1e9  # opencode 2.x unattended mode: the project's bridge process is looked after every BRIDGE_CHECK_S
     while iterations is None or n < iterations:
         n += 1
@@ -1092,6 +1095,17 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                     ensure_bridge(Ctx(project, cfg_, h, State(project)))
             except Exception as e:  # noqa: BLE001 - never stop watching for it
                 log_line(project, f"[hctrl watch] opencode 2.x bridge 점검 실패: {e}")
+        if time.monotonic() - orch_llm_at >= orchresume.check_interval_s():
+            orch_llm_at = time.monotonic()
+            try:
+                cfg_, _ = check_file(project.config_path)
+                if cfg_ is not None:
+                    if orch_llm is None:
+                        orch_llm = orchresume.OrchResumer(project, h)
+                    for line in orch_llm.tick(Ctx(project, cfg_, h, State(project))):
+                        say(project, line)
+            except Exception as e:  # noqa: BLE001 - never stop watching for it
+                log_line(project, f"[hctrl watch] orchestrator LLM 오류 점검 실패: {e}")
         sig2, changes, err = watch_once(project, h, sig)
         if menu is not None:
             menu.draw()  # header: target tab state and its pending changes
