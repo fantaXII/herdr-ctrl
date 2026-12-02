@@ -505,3 +505,12 @@ def test_enter_and_unknown_keys_print_one_hint_without_clearing(project, monkeyp
     assert CLEAR not in out and ran == []
     assert out.count("Enter는 명령이 아닙니다") == 1  # repeated Enter is not echoed again
     assert "'z'는 메뉴 키가 아닙니다" in out and "메뉴 키가 아닙니다 (" not in out.split("'z'")[0]
+
+
+def test_header_shows_running_version(project):
+    from herdr_ctl import __version__
+    menu = W.Menu(project, run=lambda cmd: 0, ask=lambda prompt: "")
+    assert menu.header_lines()[0].endswith(f"  ·  hctrl v{__version__}")  # all tabs
+    menu.handle("\t")
+    assert menu.target == "X"
+    assert menu.header_lines()[0].endswith(f"  ·  hctrl v{__version__}")  # one tab

@@ -615,10 +615,10 @@ hctrl tab rename X login   # 탭 ID 변경 (창과 agent는 그대로)
 
 ### _hc 탭 메뉴 (대상 탭)
 
-`_hc` 탭 맨 위에는 지금 고른 **대상 탭**이 항상 보입니다. 키는 그 탭에만 적용되고, worktree 탭(별도 workspace)도 여기서 고릅니다.
+`_hc` 탭 맨 위에는 지금 고른 **대상 탭**이 항상 보입니다. 첫 줄 끝에는 지금 실행 중인 hctrl 버전이 보입니다(새 버전이 설치되어 다시 실행되면 새 버전으로 바뀝니다). 키는 그 탭에만 적용되고, worktree 탭(별도 workspace)도 여기서 고릅니다.
 
 ```
-대상: ◀ [2/3] login ▶  ● 실행 중 · worktree feat/login · 변경 1건
+대상: ◀ [2/3] login ▶  ● 실행 중 · worktree feat/login · 변경 1건  ·  hctrl v2.21.2
 [Tab] 대상 탭 바꾸기  [s] 설정  [c] 변경 반영  [t] 상태  [p] 질문
 [r] 재시작  [x] 탭 종료  [o] 탭 열기  [D] 탭 설정 삭제  [?] 도움말
 ```

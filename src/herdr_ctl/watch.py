@@ -710,7 +710,8 @@ class Menu:
             bits = [state] + ([f"worktree {t['worktree']}"] if t["worktree"] else []) \
                 + ([f"변경 {t['changes']}건"] if t["changes"] else [])
             head = f"대상: ◀ [{names.index(self.target) + 1}/{len(names)}] {self.target} ▶  " + " · ".join(bits)
-        return [head, *MENU_LINES]
+        from . import __version__
+        return [f"{head}  ·  hctrl v{__version__}", *MENU_LINES]
 
     def draw(self, force: bool = False) -> None:
         lines = self.header_lines()
