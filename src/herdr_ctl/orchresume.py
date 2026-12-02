@@ -33,7 +33,7 @@ def check_interval_s() -> float:
 def claude_screen_error(screen: str, extra: list[str] | None = None) -> tuple[str, str] | None:
     """('auth'|'retry', line) when the last block Claude Code printed above the input box is an API error, else None."""
     from .progress import BORDER_RE
-    from .runner import LLM_AUTH_RE
+    from .runner import is_auth_line
     lines = screen.splitlines()
     border = max((i for i, ln in enumerate(lines) if BORDER_RE.match(ln)), default=None)
     if border is not None:
@@ -48,7 +48,7 @@ def claude_screen_error(screen: str, extra: list[str] | None = None) -> tuple[st
         return None  # Claude Code's own retry: the agent is (about to be) working again
     low = body.lower()
     if body.startswith("API Error") or any(p.strip() and low.startswith(p.strip().lower()) for p in (extra or [])):
-        return ("auth" if LLM_AUTH_RE.search(body) else "retry"), body
+        return ("auth" if is_auth_line(body) else "retry"), body
     return None
 
 

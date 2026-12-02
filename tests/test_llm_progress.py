@@ -352,3 +352,31 @@ def test_quick_repeat_after_a_resume_is_not_a_new_streak(actx, monkeypatch):
     s = rec["steps"][0]
     assert rec["status"] == "failed" and "3회 연속" in s["error"] and s["llm_streak"] == 3 and len(s["llm_resumes"]) == 3
     assert n["k"] == 4
+
+
+# ----------------------------------------- a status number inside a path / identifier / line number is no LLM error
+@pytest.mark.parametrize("line", [
+    "● 결과를 /tmp/pytest-of-fanta/pytest-401/test_x0/.herdr-flow/runs/j0001/step-1.md 에 쓰세요",
+    "/tmp/pytest-of-fanta/pytest-500/x.md", "/x/403/y", "line 401", "error at line 403 of foo.py", "foo.py:401",
+    "/srv/api/v2/429/handler", "release v4.0.1 of tool-503",
+])
+def test_status_numbers_in_paths_and_line_numbers_are_not_llm_errors(line):
+    assert runner_mod.classify_llm_error(f"작업 중\n{line}\n✻ Worked for 5s · done") is None
+
+
+@pytest.mark.parametrize("line,kind", [
+    ("● API Error: 401 invalid x-api-key", "auth"), ("HTTP 403 Forbidden", "auth"), ("status 401", "auth"),
+    ("API Error: 529 Overloaded", "retry"), ("HTTP 429 Too Many Requests", "retry"), ("API Error: 500 Internal server error", "retry"),
+    ("API Error: authentication failed", "auth"), ("API Error (request failed): 401.", "auth"),
+])
+def test_real_status_lines_still_classify(line, kind):
+    assert runner_mod.classify_llm_error(f"작업 중\n{line}\n")[0] == kind
+
+
+def test_orchestrator_screen_error_ignores_numbers_in_paths():
+    from herdr_ctl import orchresume
+    box = "─" * 40
+    tail = f"\n✻ Worked for 5s · done\n\n{box}\n❯ \n{box}\n"
+    assert orchresume.claude_screen_error("● API Error: 401 Unauthorized" + tail)[0] == "auth"
+    assert orchresume.claude_screen_error("● API Error: Request failed at /tmp/pytest-401/x/403/y" + tail)[0] == "retry"
+    assert orchresume.claude_screen_error("● 결과: /tmp/pytest-401/step-1.md" + tail) is None

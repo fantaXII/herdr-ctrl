@@ -79,11 +79,23 @@ def _probe_line(text: str) -> str | None:
 
 # ---- LLM error auto-resume (PLAN 2-8): applies whether or not unattended mode is on
 LLM_TAIL_LINES = 20  # only the end of the screen counts: log lines the agent printed earlier are not errors
-LLM_AUTH_RE = re.compile(r"\b(401|403)\b|authentication|invalid[ _-]?api[ _-]?key|permission_error|unauthorized", re.I)
+# A status number only counts as a standalone number: not part of a path or an identifier (`/tmp/pytest-401/x.md`, `/x/403/y`,
+# `pytest-of-u/pytest-500`, `foo.py:401`, `v4.0.1`) and not a line number (`line 401`).
+_NUM_L = r"(?<![\w\-./#])(?<!\w:)(?<!line )(?<!lines )"
+_NUM_R = r"(?![\w\-/]|\.\w)"
+LLM_AUTH_RE = re.compile(r"authentication|invalid[ _-]?api[ _-]?key|permission_error|unauthorized", re.I)  # words: no context needed
+LLM_AUTH_CODE_RE = re.compile(_NUM_L + r"(401|403)" + _NUM_R)  # a bare number: only next to an error word (LLM_CONTEXT_RE)
 LLM_ERR_RE = re.compile(r"API Error|overloaded|rate[ _-]?limit|too many requests|ECONNREFUSED|ECONNRESET|ETIMEDOUT|"
                         r"fetch failed|Unable to connect|접속자가 너무 많|잠시 후 다시", re.I)
-LLM_CODE_RE = re.compile(r"\b(429|5\d\d)\b")  # a bare status number only counts next to an error word
+LLM_CODE_RE = re.compile(_NUM_L + r"(429|5\d\d)" + _NUM_R)  # a bare status number only counts next to an error word
 LLM_CONTEXT_RE = re.compile(r"error|오류|status|http|api", re.I)
+
+
+def is_auth_line(ln: str) -> bool:
+    """The line says authentication failed: an auth word, or 401/403 as a standalone number next to an error word."""
+    return bool(LLM_AUTH_RE.search(ln) or (LLM_AUTH_CODE_RE.search(ln) and LLM_CONTEXT_RE.search(ln)))
+
+
 LLM_AUTH_MSG = "LLM 인증 오류 — 사용자 확인 필요"
 LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more) after the last resume, with the agent having worked, starts a new streak
 
@@ -107,7 +119,7 @@ def classify_llm_error(screen: str, extra: list[str] | None = None) -> tuple[str
     tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-LLM_TAIL_LINES:]
     tail = [ln for ln in tail if "Retrying in" not in ln]
     for ln in reversed(tail):
-        if LLM_AUTH_RE.search(ln) and (LLM_ERR_RE.search(ln) or LLM_CONTEXT_RE.search(ln)):
+        if is_auth_line(ln) and (LLM_ERR_RE.search(ln) or LLM_CONTEXT_RE.search(ln)):
             return "auth", ln
     for ln in reversed(tail):
         if LLM_ERR_RE.search(ln) or (LLM_CODE_RE.search(ln) and LLM_CONTEXT_RE.search(ln)) \
