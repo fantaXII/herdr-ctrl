@@ -274,8 +274,13 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         elif not ctx.h.pane_shell_idle(pane):
             _stop_stray_agent(ctx, pane)  # an agent CLI herdr lost track of (or started by hand)
         if not ctx.h.pane_shell_idle(pane):
-            running = ", ".join(_foreground(ctx, pane)) or "다른 프로그램"
-            raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({running} 실행 중). "
+            names = _foreground(ctx, pane)
+            running = ", ".join(names) or "다른 프로그램"
+            from .herdr import AGENT_KINDS
+            cli = next((n for n in names if n in AGENT_KINDS), None)
+            what = (f"{cli} 종료 훅 실행 중일 수 있습니다: {running}" if cli and _exit_hooks(ctx, pane)
+                    else f"{running} 실행 중")
+            raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
                                "창에서 직접 종료한 뒤 다시 반영하세요")
         _wait_agent_gone(ctx, name, pane)
         why = start_agent(ctx, m, pane, handoff_path, resume=rid)
@@ -322,10 +327,42 @@ def _stop_agent(ctx: Ctx, name: str, pane: str) -> None:
         pass
     if _wait_shell(ctx, pane, 15):
         return
+    if _wait_exit_hooks(ctx, pane):
+        return
     for _ in range(2):
         _ctrl_c_burst(ctx, pane)
         if _wait_shell(ctx, pane, 5):
             return
+
+
+EXIT_HOOK_WAIT_S = 45.0  # how long past the first 15 s a quitting agent CLI may keep running its exit hooks
+
+
+def exit_hook_wait_s() -> float:
+    return float(os.environ.get("HC_EXIT_HOOK_WAIT_S", EXIT_HOOK_WAIT_S))
+
+
+def _exit_hooks(ctx: Ctx, pane: str) -> list[str]:
+    """Foreground processes of the pane that are not an agent CLI. After /exit these are the CLI's own exit hooks
+    (claude's SessionEnd hooks: node, sh, python ...): it is quitting, not stuck. Judged by 'something besides the
+    agent CLI is in the foreground', not by a list of hook names."""
+    from .herdr import AGENT_KINDS
+    return [n for n in _foreground(ctx, pane) if n not in AGENT_KINDS]
+
+
+def _wait_exit_hooks(ctx: Ctx, pane: str) -> bool:
+    """/exit was typed and the pane is still not at its shell after 15 s. While exit hooks run alongside the agent CLI,
+    wait for them without Ctrl+C (it would cut them off, or hit the hook instead of quitting claude), up to
+    EXIT_HOOK_WAIT_S. True when the shell is back; False when no hook is running (a CLI that does not leave: the
+    caller presses Ctrl+C) or the limit passed."""
+    deadline = time.time() + exit_hook_wait_s()
+    while _exit_hooks(ctx, pane):
+        if ctx.h.pane_shell_idle(pane):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
+    return ctx.h.pane_shell_idle(pane)
 
 
 def _ctrl_c_burst(ctx: Ctx, pane: str) -> None:

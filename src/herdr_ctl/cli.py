@@ -1102,9 +1102,12 @@ def cmd_restart(args) -> int:
     if args.tab:
         from .tabops import restart_tab
         guard(ctx, actor, "restart")  # a whole tab (orchestrator included): the user only
-        for line in restart_tab(ctx, args.tab, resume=resume, handoff=not args.no_handoff):
+        from .watch import log_line
+        lines = restart_tab(ctx, args.tab, resume=resume, handoff=not args.no_handoff)
+        for line in lines:
             print(line)
-        return 0
+            log_line(ctx.project, line)  # the hc tab does not pipe this output: keep the result in hc.log too
+        return 1 if any("✘" in ln for ln in lines) else 0
     if not args.name:
         raise Fail("재시작할 agent 이름이나 --tab <탭>을 주세요")
     guard(ctx, actor, "restart", [args.name])
