@@ -290,11 +290,20 @@ def test_r_first_question_cancels(project, monkeypatch, capsys, bad):
     assert ran == [] and CANCEL in capsys.readouterr().out
 
 
-def test_r_unknown_agent_is_not_a_member(project, monkeypatch, capsys):
-    menu, ran = _menu(project, monkeypatch, ["ghost"])
+@pytest.mark.parametrize("bad", ["ghost", "w1", "Boss", "0", "3", "12"])
+def test_r_names_and_out_of_range_keys_cancel(project, monkeypatch, capsys, bad):
+    menu, ran = _menu(project, monkeypatch, [bad])  # a name is never taken: the list has numbers
     menu.handle("r")
-    out = capsys.readouterr().out
-    assert ran == [] and "agent가 아닙니다" in out and "w1, Boss" in out and CANCEL in out
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+def test_r_prompt_lists_agents_by_number_in_member_order(project, monkeypatch):
+    menu, ran = _menu(project, monkeypatch, [""])
+    prompts = []
+    ask = menu.ask
+    menu.ask = lambda p: prompts.append(p) or ask(p)
+    menu.handle("r")
+    assert prompts == ["재시작: [a] 탭 'X' 전체  [1] w1  [2] Boss  [Enter] 취소 > "]
 
 
 @pytest.mark.parametrize("bad", [b for b in BAD if b != "n"] + [KeyboardInterrupt, EOFError])  # n = no handoff
@@ -308,9 +317,9 @@ def test_r_second_question_cancels(project, monkeypatch, capsys, bad):
     ("a", "c", ["restart", "--tab", "X"]),
     ("a", "f", ["restart", "--tab", "X", "--fresh"]),
     ("a", "n", ["restart", "--tab", "X", "--no-handoff"]),
-    ("w1", "c", ["restart", "w1"]),
-    ("Boss", "f", ["restart", "Boss", "--fresh"]),  # agent names keep their case
-    ("boss", "n", ["restart", "Boss", "--no-handoff"]),
+    ("1", "c", ["restart", "w1"]),
+    ("2", "f", ["restart", "Boss", "--fresh"]),  # agent names keep their case
+    ("2", "n", ["restart", "Boss", "--no-handoff"]),
 ])
 def test_r_keys_build_restart_args(project, monkeypatch, who, how, args):
     menu, ran = _menu(project, monkeypatch, [who, how])
@@ -475,7 +484,7 @@ def test_r_with_all_target_asks_tab_then_agent(project, monkeypatch, capsys):
     menu.ask = lambda p: prompts.append(p) or ask(p)
     menu.handle("r")
     assert menu.target == "X" and ran == [["restart", "--tab", "X"]]
-    assert "재시작할 탭 번호" in prompts[0] and "agent 이름" in prompts[1]
+    assert "재시작할 탭 번호" in prompts[0] and "[1] w1" in prompts[1]
     assert "[1] X" in capsys.readouterr().out
 
 
@@ -514,3 +523,58 @@ def test_header_shows_running_version(project):
     menu.handle("\t")
     assert menu.target == "X"
     assert menu.header_lines()[0].endswith(f"  ·  hctrl v{__version__}")  # one tab
+
+
+# ------------------------------------------------- [r] with 10 or more agents: number + Enter
+def _many(project, monkeypatch, answers, n=12):
+    menu, ran = _menu(project, monkeypatch, answers)
+    names = [f"a{i}" for i in range(1, n + 1)]
+    monkeypatch.setattr(menu, "tabs", lambda: [{"name": "X", "closed": False, "running": True, "worktree": None,
+                                                "changes": 0, "members": names}])
+    return menu, ran
+
+
+def test_r_ten_or_more_agents_take_a_number_and_enter(project, monkeypatch):
+    menu, ran = _many(project, monkeypatch, ["11", "n"])
+    prompts = []
+    ask = menu.ask
+    menu.ask = lambda p: prompts.append(p) or ask(p)
+    menu.handle("r")
+    assert ran == [["restart", "a11", "--no-handoff"]] and "[12] a12" in prompts[0]
+
+
+def test_r_ten_or_more_agents_a_is_the_whole_tab(project, monkeypatch):
+    menu, ran = _many(project, monkeypatch, ["a", "c"], n=10)
+    menu.handle("r")
+    assert ran == [["restart", "--tab", "X"]]
+
+
+@pytest.mark.parametrize("bad", ["0", "13", "x", "a1", "-1", "1.5"])
+def test_r_ten_or_more_agents_bad_number_is_asked_once_more(project, monkeypatch, capsys, bad):
+    menu, ran = _many(project, monkeypatch, [bad, "3", "c"])
+    menu.handle("r")
+    out = capsys.readouterr().out
+    assert ran == [["restart", "a3"]] and "목록의 번호가 아닙니다" in out
+
+
+@pytest.mark.parametrize("answers", [[""], ["\x1b"], ["99", ""], ["99", "x"], [EOFError], ["99", KeyboardInterrupt]])
+def test_r_ten_or_more_agents_cancel(project, monkeypatch, capsys, answers):
+    menu, ran = _many(project, monkeypatch, answers)
+    menu.handle("r")
+    assert ran == [] and CANCEL in capsys.readouterr().out
+
+
+def test_help_text_describes_numbers_not_names():
+    assert "agent 번호" in W.HELP and "agent 이름" not in W.HELP
+
+
+def test_r_nine_agents_is_still_one_key(project, monkeypatch):  # 경계: 9개까지는 한 글자 키
+    menu, ran = _many(project, monkeypatch, ["9", "n"], n=9)
+    menu.handle("r")
+    assert ran == [["restart", "a9", "--no-handoff"]]
+
+
+def test_r_ten_agents_is_the_first_number_and_enter_case(project, monkeypatch):  # 경계: 10개부터 번호+Enter
+    menu, ran = _many(project, monkeypatch, ["10", "n"], n=10)
+    menu.handle("r")
+    assert ran == [["restart", "a10", "--no-handoff"]]

@@ -15,7 +15,7 @@ from typing import Callable
 import yaml
 
 from .config import check_file, format_issues
-from . import orchresume
+from . import llmwait, orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
@@ -526,6 +526,30 @@ def pull_tab_titles(project, h, which=None) -> list[str]:
     return pull_titles(Ctx(project, cfg, h, State(project)), rename_rest=True)
 
 
+def sync_wait_labels(project, h, last: dict[str, str], now: float | None = None) -> None:
+    """Pane names show an LLM retry wait: `hctrl:<name> ⏳ LLM 재시도 42초 후 (3/10)`, back to `hctrl:<name>` when it is over.
+    Only the hc tab's watcher does this. `last` remembers the label each pane was given: herdr is called on a change only
+    (the first look at a pane renames it too, which also undoes a label left behind by an earlier watcher)."""
+    cfg, _ = check_file(project.config_path)
+    if cfg is None:
+        return
+    st = State(project)
+    waits = llmwait.load(project, now)
+    for t in cfg.open_tabs:
+        for m in t.members:
+            pane = (st.member(m.name) or {}).get("pane_id")
+            if not pane:
+                continue
+            want = llmwait.pane_label(m.name, waits.get(m.name), now)
+            if last.get(pane) == want:
+                continue
+            try:
+                h.pane_rename(pane, want)
+            except HerdrError:
+                continue
+            last[pane] = want
+
+
 MENU_LINES = ("[Tab] 대상 탭 바꾸기  [s] 설정  [c] 변경 반영  [t] 상태  [l] 화면 지우기",
               "[p] 질문  [r] 재시작  [x] 탭 종료  [o] 탭 열기  [D] 탭 설정 삭제  [?] 도움말")
 MENU = "  ".join(MENU_LINES)
@@ -567,7 +591,7 @@ HELP = """\
   [s] 설정 화면(브라우저)   [c] 변경 반영   [t] 상태   [p] 답을 기다리는 질문
   [l] / Ctrl-L  화면 지우기. 명령 키(s c t p r x o D ?)를 누를 때도 이전 출력을 지우고 구분선을 찍습니다
                 (대상 탭 전환과 감시 이벤트 로그는 지우지 않음). 지운 내용은 .herdr-flow/var/hc.log 에 남습니다
-  [r] 재시작: 먼저 [a] 탭 전체 또는 agent 이름(그 탭의 agent만), 이어서
+  [r] 재시작: 먼저 [a] 탭 전체 또는 목록의 agent 번호(그 탭의 agent만. 10개 이상이면 번호+Enter), 이어서
       [c] 같은 대화로 이어서(설정·skill·MCP 다시 불러옴)  [f] 인수인계 파일을 남기고 새 대화
       [n] 인수인계 없이 새 대화 (LLM 오류·context 한도로 agent가 응답하지 못할 때. 손으로 다시 띄운 agent도 이 창의 agent로 다룸)
   [x] [1] 잠시 닫기  창만 닫음. 다시 열면 이전 대화 이어서
@@ -657,6 +681,7 @@ class Menu:
         self.ask = ask
         self.target: str | None = None  # None: every tab
         self._shown: tuple | None = None
+        self._hdr_rows = 0  # rows the header (with its rule) took the last time it was drawn
         self._esc = 0  # inside an escape sequence (arrow keys arrive as ESC [ C, one byte at a time)
         self._last_hint: str | None = None  # last "not a menu key" line, so a held key does not flood the pane
         self._set_default_target()
@@ -712,7 +737,20 @@ class Menu:
                 + ([f"변경 {t['changes']}건"] if t["changes"] else [])
             head = f"대상: ◀ [{names.index(self.target) + 1}/{len(names)}] {self.target} ▶  " + " · ".join(bits)
         from . import __version__
-        return [f"{head}  ·  hctrl v{__version__}", *MENU_LINES]
+        return [f"{head}  ·  hctrl v{__version__}", *MENU_LINES, *self.wait_lines(tabs)]
+
+    def wait_lines(self, tabs: list[dict]) -> list[str]:
+        """One line per agent waiting for an LLM retry (the target tab's, or every tab's when the target is 전체)."""
+        waits = llmwait.load(self.project)
+        out = []
+        for t in tabs:
+            if self.target not in (None, t["name"]):
+                continue
+            for name in t.get("members") or []:
+                e = waits.get(name)
+                if e:
+                    out.append(f"⏳ {t['name']}/{name}  {llmwait.describe(e)}" + (f" · {e['reason'][:60]}" if e.get("reason") else ""))
+        return out
 
     def draw(self, force: bool = False) -> None:
         lines = self.header_lines()
@@ -729,6 +767,9 @@ class Menu:
         out = ["\x1b7", "\x1b[r"]  # save cursor, whole screen scrolls while drawing
         for i, line in enumerate(lines + ["─" * cols]):
             out.append(f"\x1b[{i + 1};1H\x1b[2K{_clip(line, cols)}")
+        for i in range(top, self._hdr_rows):  # the header got shorter (a retry wait ended): erase the rows it left
+            out.append(f"\x1b[{i + 1};1H\x1b[2K")
+        self._hdr_rows = top
         out.append(f"\x1b[{top + 1};{rows}r\x1b8")  # only the lines below the header scroll
         sys.stdout.write("".join(out))
         sys.stdout.flush()
@@ -900,21 +941,10 @@ class Menu:
         if t["closed"] or not t["running"]:
             say(self.project, f"[hctrl] '{t['name']}' 탭은 실행 중이 아닙니다. [o]로 여세요")
             return
-        who = self._input(f"재시작: [a] 탭 '{t['name']}' 전체  또는 agent 이름  [Enter] 취소 > ", lower=False)
-        if not who or who.lower() in ("q", "n") or "\x1b" in who:
-            self._cancel()
+        names = t.get("members") or []
+        target = self._pick_restart_target(t["name"], names)
+        if target is None:
             return
-        if who.lower() == "a":
-            target = ["--tab", t["name"]]
-        else:
-            names = t.get("members") or []
-            match = next((m for m in names if m == who), None) or next((m for m in names if m.lower() == who.lower()), None)
-            if match is None:
-                say(self.project, f"[hctrl] '{who}'은(는) '{t['name']}' 탭의 agent가 아닙니다 "
-                                  f"(agent: {', '.join(names) or '없음'})")
-                self._cancel()
-                return
-            target = [match]
         how = self._choose("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
                            "[n] 새 대화 (인수인계 없이 — LLM 오류·context 한도로 대화가 망가졌을 때)  [Enter] 취소 > ",
                            "cfn")
@@ -922,6 +952,30 @@ class Menu:
             return
         flag = {"f": ["--fresh"], "n": ["--no-handoff"]}.get(how, [])
         self._hctrl("restart", *target, *flag)
+
+    def _pick_restart_target(self, tab: str, names: list[str]) -> list[str] | None:
+        """[a] whole tab or an agent by its number in the list (never by typed name: no typos). Up to 9 agents: one key.
+        10 or more: the number and Enter; a number out of range or not a number is asked once more. None = cancelled."""
+        listing = "  ".join(f"[{i}] {n}" for i, n in enumerate(names, 1))
+        head = f"재시작: [a] 탭 '{tab}' 전체" + (f"  {listing}" if listing else "")
+        if len(names) <= 9:
+            ans = self._choose(head + "  [Enter] 취소 > ", "a" + "".join(str(i) for i in range(1, len(names) + 1)))
+            if ans is None:
+                return None
+            return ["--tab", tab] if ans == "a" else [names[int(ans) - 1]]
+        prompt = head + f"\n번호(1-{len(names)})를 입력하고 Enter  ([a] 전체  [Enter] 취소) > "
+        for attempt in (0, 1):
+            ans = self._input(prompt)
+            if not ans or "\x1b" in ans:
+                break
+            if ans == "a":
+                return ["--tab", tab]
+            if ans.isascii() and ans.isdigit() and 1 <= int(ans) <= len(names):
+                return [names[int(ans) - 1]]
+            if attempt == 0:
+                say(self.project, f"[hctrl] '{ans}'은(는) 목록의 번호가 아닙니다. 1-{len(names)} 사이의 번호를 입력하세요")
+        self._cancel()
+        return None
 
     def finish(self) -> None:
         t = self._need_tab("종료")
@@ -1059,6 +1113,7 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
         print(*MENU_LINES, sep="\n", flush=True)
     update_seen, update_at = None, -UPDATE_POLL_S  # interactive _hc only: new-version notice (cache read, no network)
     upgrade_told: str | None = None
+    wait_labels: dict[str, str] = {}  # pane id -> the name it was last given (LLM retry wait shown in the pane name)
     prog_at = -1e9  # progress signal (PLAN 2-7): sample every HC_PROGRESS_S
     orch_llm_at = -1e9  # orchestrators' LLM-error auto-resume (orchresume): looked at every HC_ORCH_LLM_S
     orch_llm = None
@@ -1076,6 +1131,10 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                 say(project, f"[hctrl watch] {line}")
         except (HerdrError, OSError):
             pass
+        try:
+            sync_wait_labels(project, h, wait_labels)
+        except Exception as e:  # noqa: BLE001 - display only: never stop watching for it
+            log_line(project, f"[hctrl watch] LLM 재시도 표시 갱신 실패: {e}")
         if time.monotonic() - prog_at >= progress_mod.sample_interval_s():
             prog_at = time.monotonic()
             try:

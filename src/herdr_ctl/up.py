@@ -1038,6 +1038,8 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
         table = progress.sample(ctx.project, ctx.cfg, h, st)
     except OSError:
         table = {}
+    from . import llmwait
+    waits = llmwait.load(ctx.project)
     lines = [f"세션 {ctx.cfg.session}  (프로젝트 {ctx.project.root})"]
     tabs = [ctx.cfg.tab(tab)] if tab else ctx.cfg.tabs
     if tab and tabs[0] is None:
@@ -1071,6 +1073,8 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                 prog = progress.line(table, m.name, state)
                 if prog:
                     extra.append(prog)
+                if m.name in waits:
+                    extra.append("⏳ " + llmwait.describe(waits[m.name]))
                 tag = "orchestrator" if m.type == "orch" else (m.kind or "shell")
                 lines.append(f"  {m.name:<14} {tag:<12} {state:<8} " + "; ".join(extra))
     from .ocadapter import support_notes

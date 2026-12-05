@@ -18,6 +18,7 @@ import os
 import re
 import time
 
+from . import llmwait
 from .herdr import HerdrError
 
 ORCH_CHECK_S = 5.0
@@ -96,11 +97,15 @@ class OrchResumer:
             a = live.get(o.name)
             if a is None:
                 self.st.pop(o.name, None)
+                llmwait.clear(self.project, o.name, llmwait.HCTRL)
                 continue
             try:
                 self._one(ctx, tab, o, a, now, said)
             except HerdrError:
                 continue
+            finally:  # display only: the shared wait entry lives exactly as long as a pending resume does
+                if (self.st.get(o.name) or {}).get("pending") is None:
+                    llmwait.clear(self.project, o.name, llmwait.HCTRL)
         return said
 
     # ------------------------------------------------------------------ one orchestrator
@@ -190,6 +195,7 @@ class OrchResumer:
             s["pending"] = None
             return
         if now - p["at"] < interval:
+            self._show_wait(o, s, p, interval, tab.policy["llm_retry_max"])
             return
         if input_has_text(o.kind or "claude", screen):  # a draft the user did not send: our text would be appended to it
             self._consume(s)
@@ -210,6 +216,19 @@ class OrchResumer:
         ua.audit(self.project, "llm_retry", who, role="orchestrator", n=s["streak"], streak=s["streak"], reason=reason[:200], wait_s=interval)
         said.append(f"[hctrl watch] orchestrator '{o.name}': LLM 오류로 멈춰 이어서 하라고 지시했습니다 "
                     f"({s['streak']}/{limit}회, {interval:g}초 대기): {reason[:100]}")
+
+    def _show_wait(self, o, s: dict, p: dict, interval: float, limit: int) -> None:
+        """Publish the pending wait (until / n of max) for the hc tab to show; the first wait of a run of errors also notifies once."""
+        from .runner import llm_streak_reset_s
+        streak = s["streak"]
+        if s["last"] is not None and s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval):
+            streak = 0  # same reset the send path applies
+        if streak >= limit:
+            return  # the send path gives up instead of resuming: nothing is being waited for
+        llmwait.safe_set(self.project, o.name, llmwait.HCTRL, p["at"] + interval, streak + 1, limit, p["reason"])
+        if streak == 0 and not p.get("told"):
+            p["told"] = True
+            self.h.notify(f"hctrl: {o.name} LLM 오류 — {interval:g}초 후 재시도", p["reason"][:200])
 
     @staticmethod
     def _consume(s: dict, p: dict | None = None) -> None:

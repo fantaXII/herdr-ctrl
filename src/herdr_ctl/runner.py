@@ -860,17 +860,24 @@ class Runner:
             return "final", "timeout", f"시간 초과 (LLM 오류 재개를 기다리다 총 상한에 도달): {reason[:160]}"
         end = time.time() + wait
         llm_blocked, checked = from_blocked, time.time()
-        while time.time() < end:
-            self._check_stop()
-            st = self._status(name)
-            if st == "blocked":
-                if llm_blocked and time.time() - checked >= LLM_BLOCKED_CHECK_S:  # still only the error, nothing asked since?
-                    llm_blocked, checked = self._llm_blocked(step, name, since) is not None, time.time()
-                if not llm_blocked:
-                    return "busy", True
-            elif st not in READY_STATES:
-                return "busy", False  # someone (the user) already got it going again
-            time.sleep(min(0.5, max(0.01, end - time.time())))
+        from . import llmwait
+        llmwait.safe_set(self.project, name, llmwait.HCTRL, end, streak + 1, pol["llm_retry_max"], reason)  # display only
+        if streak == 0:  # first wait of a run of errors: one notification (later waits and the give-up are told elsewhere)
+            self.h.notify(f"hctrl: {name} LLM 오류 — {wait:g}초 후 재시도", reason[:200])
+        try:
+            while time.time() < end:
+                self._check_stop()
+                st = self._status(name)
+                if st == "blocked":
+                    if llm_blocked and time.time() - checked >= LLM_BLOCKED_CHECK_S:  # still only the error, nothing asked since?
+                        llm_blocked, checked = self._llm_blocked(step, name, since) is not None, time.time()
+                    if not llm_blocked:
+                        return "busy", True
+                elif st not in READY_STATES:
+                    return "busy", False  # someone (the user) already got it going again
+                time.sleep(min(0.5, max(0.01, end - time.time())))
+        finally:
+            llmwait.clear(self.project, name, llmwait.HCTRL)
         done.append({"at": time.time(), "wait_s": wait, "reason": reason[:200]})
         step["llm_streak"], step["llm_last_resume"], step["llm_worked"] = streak + 1, time.time(), False
         self._save()

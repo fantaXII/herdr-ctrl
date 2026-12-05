@@ -12,12 +12,15 @@ import os
 import re
 import time
 
+from . import llmwait
 from .herdr import HerdrError
 from .project import Project
 from .state import digest, file_lock, read_json, write_json
 
 SPINNER_RE = re.compile(r"^\s*[✻✽✢✶✳·*]\s")
 BORDER_RE = re.compile(r"^\s*[─━╌╍┄]{10,}\s*$")
+RETRY_RE = re.compile(r"Retrying in (\d+)\s*(?:s\b|sec\w*)?.*?attempt (\d+)\s*/\s*(\d+)")
+RETRY_TAIL_LINES = 20  # same reach as runner.LLM_TAIL_LINES: only the end of the screen counts
 MIN_GAP_S = 5.0  # on-demand samples (status commands) are not repeated faster than this
 
 
@@ -45,6 +48,21 @@ def screen_digest(text: str, kind: str = "claude") -> str:
     return digest("\n".join(keep[-80:]))
 
 
+def claude_retry(screen: str) -> tuple[int, int, int, str] | None:
+    """(seconds, attempt, max, reason) when the end of a Claude Code screen shows its own retry line
+    ("✻ 529 Overloaded · Retrying in 4s · attempt 4/10"). reason: what stands before "Retrying" on that line, else the line above."""
+    tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-RETRY_TAIL_LINES:]
+    for i in range(len(tail) - 1, -1, -1):
+        m = RETRY_RE.search(tail[i])
+        if m is None:
+            continue
+        reason = re.sub(r"^[✻✽✢✶✳·*⎿●\s]+|[\s·]+$", "", tail[i][:m.start()].rstrip(" ·"))
+        if not reason and i > 0:
+            reason = re.sub(r"^[✻✽✢✶✳·*⎿●\s]+", "", tail[i - 1])
+        return int(m.group(1)), int(m.group(2)), int(m.group(3)), reason
+    return None
+
+
 def load(project: Project) -> dict:
     d = read_json(progress_path(project))
     return d if isinstance(d, dict) else {}
@@ -65,6 +83,7 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                 a = live.get(m.name)
                 if not a:
                     table.pop(m.name, None)
+                    llmwait.clear(project, m.name, llmwait.CLAUDE)
                     continue
                 status = a.get("agent_status")
                 e = table.get(m.name) or {}
@@ -73,12 +92,19 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                 if status != "working":
                     table[m.name] = {"status": status, "last_change": now, "sampled": now, "hash": None, "notified": False,
                                      "stalls": e.get("stalls", [])}
+                    llmwait.clear(project, m.name, llmwait.CLAUDE)
                     continue
                 pane = (state.member(m.name) or {}).get("pane_id") or a.get("pane_id")
                 try:
-                    cur = screen_digest(h.pane_read(pane, lines=120), m.kind or "claude") if pane else None
+                    screen = h.pane_read(pane, lines=120) if pane else None
                 except HerdrError:
                     continue
+                cur = screen_digest(screen, m.kind or "claude") if screen is not None else None
+                retry = claude_retry(screen) if screen is not None and (m.kind or "claude") == "claude" else None
+                if retry is None:
+                    llmwait.clear(project, m.name, llmwait.CLAUDE)  # (an entry hctrl itself keeps is not touched)
+                else:  # Claude Code retries by itself: shown by the hc tab, never acted on
+                    llmwait.safe_set(project, m.name, llmwait.CLAUDE, now + retry[0], retry[1], retry[2], retry[3])
                 if e.get("status") != "working" or cur != e.get("hash") or cur is None:
                     e = {"status": "working", "hash": cur, "last_change": now, "sampled": now, "notified": False,
                          "stalls": e.get("stalls", [])}
