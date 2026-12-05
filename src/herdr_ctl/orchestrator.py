@@ -350,7 +350,7 @@ def orch_job_span(project, run_id: str, start: bool) -> None:
 
 def _orch_minutes(ctx, actor: Actor, started: float) -> float:
     """Minutes the orchestrator itself has used since `started`: wall time minus the time its own
-    hctrl send/run jobs were running. A work agent busy on a long job must not use up the
+    hctrl send/run jobs were running and the time it rested (idle/done, recorded by the hc tab watcher). A work agent busy on a long job must not use up the
     orchestrator's time limit (seen live: one 2-hour job, then every hctrl send was refused)."""
     now = time.time()
     spans = []
@@ -369,8 +369,13 @@ def _orch_minutes(ctx, actor: Actor, started: float) -> float:
             hi = min(float(end if end is not None else now), now)
             if hi > lo:
                 spans.append((lo, hi))
+    from .progress import idle_spans  # the hc tab watcher's record of the orchestrator resting (idle/done): no watcher, no spans
+    for lo, hi in idle_spans(ctx.project, actor.name):
+        lo, hi = max(lo, started), min(hi, now)
+        if hi > lo:
+            spans.append((lo, hi))
     waited, cur_lo, cur_hi = 0.0, None, None
-    for lo, hi in sorted(spans):  # union, so parallel jobs count once
+    for lo, hi in sorted(spans):  # union, so parallel jobs and idle time count once
         if cur_hi is None or lo > cur_hi:
             if cur_hi is not None:
                 waited += cur_hi - cur_lo

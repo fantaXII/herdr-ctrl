@@ -808,6 +808,41 @@ def _auto_tab(ctx, actor, name: str | None):
     return tab
 
 
+HCTRL_NAMES = ("hctrl", "herdr_ctl")  # what install.sh / pip entry points create; the ask rules match these command names
+ORCH_AUTO_ON_FORM = ("orchestrator는 `hctrl auto on <answer|approve> [--tab T] (--for … | --answers N --steps N)` 형태로만 "
+                     "무인 모드를 켤 수 있습니다 (다른 형태는 확인창을 거치지 않습니다). 사용자에게 /hctrl:auto 를 안내하세요")
+
+
+def orch_auto_on_form_ok(raw: list[str]) -> bool:
+    """`[--project X | --project=X] auto on <mode> ...`: the only shape the Claude Code ask rules (unattended.ASK_RULES) see
+    as `auto on`, so the only one that reaches the confirmation dialog. argparse takes options in any order, the rules do not."""
+    i = 0
+    while i < len(raw):
+        if raw[i] == "--project":
+            i += 2
+        elif raw[i].startswith("--project="):
+            i += 1
+        else:
+            break
+    rest = raw[i:]
+    return len(rest) >= 3 and rest[0] == "auto" and rest[1] == "on" and not rest[2].startswith("-")
+
+
+def _check_orch_auto_on_form(ctx, actor, args) -> None:
+    """An orchestrator may turn unattended mode on only in a form that passes through the confirmation dialog. Refusals are audited."""
+    from . import unattended as ua
+    raw = getattr(args, "raw_argv", None)
+    prog = getattr(args, "prog", None)  # basename of sys.argv[0] for a real command line; None when main() was given an argv
+    why = None
+    if raw is None or not orch_auto_on_form_ok(raw):
+        why = "form"
+    elif prog is not None and prog not in HCTRL_NAMES:
+        why = f"command:{prog}"  # python -m herdr_ctl.cli, cli.py run directly ...: no ask rule matches that command line
+    if why:
+        ua.audit(ctx.project, "auto_on_refused", None, agent=actor.name, reason=why, argv=list(raw or [])[:12])
+        raise ScopeError(ORCH_AUTO_ON_FORM)
+
+
 def cmd_auto(args) -> int:
     """hctrl auto [on <answer|approve> (--for 6h | --answers N --steps N) | off] [--tab T]"""
     from . import unattended as ua
@@ -817,6 +852,8 @@ def cmd_auto(args) -> int:
         raise ScopeError("작업 agent는 'hctrl auto'를 사용할 수 없습니다")
     words = args.words
     action = words[0] if words else "status"
+    if actor.kind == "orch" and action == "on":
+        _check_orch_auto_on_form(ctx, actor, args)
     tab = _auto_tab(ctx, actor, args.tab)
     if action == "status":
         tabs = [tab] if tab else [t for t in ctx.cfg.open_tabs if t.orchestrator is not None]
@@ -1311,6 +1348,7 @@ LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "resume", "wait"
 
 
 def main(argv: list[str] | None = None) -> int:
+    real_cli = argv is None  # a command line of this process, as opposed to a call from Python (tests, ui)
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in LONG_RUNNING or (argv[0] not in SUBCOMMANDS and not argv[0].startswith("-")):
         from .selfcmd import preload
@@ -1335,6 +1373,8 @@ def main(argv: list[str] | None = None) -> int:
         if argv[0] not in SUBCOMMANDS and not argv[0].startswith("-"):
             return cmd_open(argv[0])
         args = build_parser().parse_args(argv)
+        args.raw_argv = list(argv)  # cmd_auto: an orchestrator's `auto on` must have the shape the ask rules match
+        args.prog = os.path.basename(sys.argv[0]) if real_cli else None
         if not args.cmd:
             return cmd_open(None)
         return HANDLERS[args.cmd](args)

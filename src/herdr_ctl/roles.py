@@ -336,7 +336,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "- 같은 파일을 두 agent에게 동시에 맡기지 않습니다.",
         "", ORCH_DECISION_RULES.rstrip(),
         "", "## 상한 (hctrl이 강제)",
-        f"- 사용자의 지시 1회(hctrl ask 또는 이 창에 직접 입력)당 지시 {lim['max_steps_per_ask']}회, {lim['max_minutes_per_ask']}분(작업 agent를 기다린 시간 제외), "
+        f"- 사용자의 지시 1회(hctrl ask 또는 이 창에 직접 입력)당 지시 {lim['max_steps_per_ask']}회, {lim['max_minutes_per_ask']}분(작업 agent를 기다린 시간과 쉬는 시간 제외), "
         f"같은 agent에게 같은 지시 반복 {lim['max_retries_per_agent']}회",
         "- 무인 구간(`hctrl auto on`) 중에는 위 지시·시간·답변 상한 대신 구간의 시간 또는 횟수 예산이 적용됩니다 (`hctrl auto`로 확인). "
         "같은 지시 반복 상한은 그대로입니다.",

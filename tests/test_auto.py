@@ -492,10 +492,13 @@ def test_orchestrator_fingerprint_marker_restarts_older_state_once(tmp_path):
     ctx = make(tmp_path, "off")
     from herdr_ctl.up import fingerprint
     fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
-    assert fp["auto"] == 1
-    ctx.state["applied"]["x-orch"].pop("auto")
+    assert fp["auto"] == 2  # 2: the ask rules also match options between `auto` and `on`
     from herdr_ctl.watch import detect
-    assert {c.name: c.type for c in detect(ctx)} == {"x-orch": "restart"}
+    for old in (None, 1):  # state from before the marker, and from the first rule set: one restart each
+        ctx.state["applied"]["x-orch"].pop("auto", None)
+        if old:
+            ctx.state["applied"]["x-orch"]["auto"] = old
+        assert {c.name: c.type for c in detect(ctx)} == {"x-orch": "restart"}
 
 
 def test_a_user_settings_arg_keeps_the_existing_warning_rule():

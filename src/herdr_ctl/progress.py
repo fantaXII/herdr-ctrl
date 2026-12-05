@@ -63,6 +63,53 @@ def claude_retry(screen: str) -> tuple[int, int, int, str] | None:
     return None
 
 
+IDLE_KEEP_S = 7 * 86400.0
+IDLE_STATES = ("idle", "done")  # herdr.READY_STATES: the orchestrator is resting, waiting for its next turn (working/blocked are not)
+
+
+def idle_path(project: Project):
+    return project.secure_dir / "orch-idle.json"
+
+
+def record_orch_idle(project: Project, cfg, live: dict, now: float) -> None:
+    """Ledger of the time each tab's orchestrator spent idle/done (orch-idle.json: {name: [{start, seen, open}]}), for
+    orchestrator._orch_minutes: resting between /loop turns is not 'used' time. While the idleness lasts `seen` follows the
+    clock; a span that stops being renewed ends at its `seen` (a dead watcher never makes it longer). Spans older than 7 days go."""
+    names = {tab.orchestrator.name: live.get(tab.orchestrator.name) for tab in cfg.open_tabs if tab.orchestrator}
+    with file_lock(idle_path(project).with_suffix(".lock")):
+        led = read_json(idle_path(project))
+        led = led if isinstance(led, dict) else {}
+        for name, a in names.items():
+            spans = [sp for sp in led.get(name, []) if isinstance(sp, dict) and sp.get("seen", 0) >= now - IDLE_KEEP_S]
+            last = spans[-1] if spans else None
+            if a is not None and a.get("agent_status") in IDLE_STATES:
+                if last is not None and last.get("open"):
+                    last["seen"] = now
+                else:
+                    spans.append({"start": now, "seen": now, "open": True})
+            elif last is not None:
+                last["open"] = False  # working / blocked / gone: the idle span is over
+            led[name] = spans
+        for name in [n for n in led if n not in names]:  # an orchestrator no longer in an open tab: close its span, keep it for the age limit
+            spans = [sp for sp in led[name] if isinstance(sp, dict) and sp.get("seen", 0) >= now - IDLE_KEEP_S]
+            if spans:
+                spans[-1]["open"] = False
+            led[name] = spans
+        write_json(idle_path(project), led)
+
+
+def idle_spans(project: Project, name: str) -> list[tuple[float, float]]:
+    """[(start, seen)] of the orchestrator's recorded idle spans (empty without a watcher)."""
+    led = read_json(idle_path(project))
+    out = []
+    for sp in (led.get(name) or []) if isinstance(led, dict) else []:
+        try:
+            out.append((float(sp["start"]), float(sp["seen"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
 def load(project: Project) -> dict:
     d = read_json(progress_path(project))
     return d if isinstance(d, dict) else {}
@@ -118,6 +165,10 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                         notices.append((tab, m, now - e["last_change"]))
                 table[m.name] = e
         write_json(progress_path(project), table)
+    try:
+        record_orch_idle(project, cfg, live, now)
+    except OSError:
+        pass
     from . import unattended as ua
     for tab, m, idle in notices:  # outside the lock
         ua.audit(project, "stall", {"agent": m.name, "tab": tab.name}, for_s=int(idle))
