@@ -2212,7 +2212,7 @@ function permHelp(spec, dflt) {
   return permKind(spec) ? PERM_HELP[spec.permission || dflt]
     : spec.kind + "는 시작 옵션으로 권한을 지정할 수 없어, " + spec.kind + " 설정 파일의 권한을 따릅니다.";
 }
-function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
+function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX, unattended = !!(cx && cx.unattended)) {
   const modes = permModes(spec, dflt === "readonly");
   if (!modes.length || modes.length === 1 && spec.kind === "opencode") {
     // nothing (or only auto) to choose; a leftover unsupported value stays visible so it can be cleared
@@ -2229,6 +2229,7 @@ function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
       oc ? h("option", { value: "auto", selected: spec.permission === "auto" }, "auto") : null,
       left ? h("option", { value: spec.permission, selected: true }, spec.permission + " (적용 안 됨)") : null);
   }
+  const opts = [...new Set([...perms.filter((p) => modes.includes(p)), ...(spec.permission ? [spec.permission] : [])])];
   return h("select", { "aria-label": "권한", onchange: (e) => {
       const v = e.target.value;
       if (v === "bypass" && !confirm("bypass는 모든 권한 확인을 건너뜁니다. 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행합니다. 설정할까요?")) {
@@ -2237,7 +2238,14 @@ function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
       if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
     h("option", { value: "" }, "(기본 " + dflt + ")"),
     // keep an unsupported current value visible so the check error can point at it
-    [...new Set([...perms.filter((p) => modes.includes(p)), ...(spec.permission ? [spec.permission] : [])])].map((p) => h("option", { value: p, selected: p === spec.permission }, p)));
+    opts.map((p) => {
+      if (unattended && p === "bypass") {
+        return spec.permission === "bypass"
+          ? h("option", { value: "bypass", selected: true }, "bypass (무인 모드 불가)")
+          : h("option", { value: "bypass", disabled: true }, "bypass (무인 모드 불가)");
+      }
+      return h("option", { value: p, selected: p === spec.permission }, p);
+    }));
 }
 
 // ------------------------------------------------------------------ render
@@ -2585,7 +2593,7 @@ function renderOrch(tname, t) {
     h("div", { class: "form" },
       o.kind === "opencode" ? frow(["주 agent", markFor(opath + ".primary_agent")], agentControl(o),
         "OMO가 있으면 Sisyphus 등, 없으면 build/plan. subagent나 없는 이름은 opencode가 기본 agent로 대체합니다.") : null,
-      frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly"), permHelp(o, "readonly")),
+      frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly", PERMS, TAB_CX, unatt !== "off"), permHelp(o, "readonly")),
       frow(["역할 변경 정책", markFor("tabs." + tname + ".role_update")],
         h("select", { "aria-label": "역할 변경 정책", onchange: (e) => { t.role_update = e.target.value; changed(); } },
           ["confirm", "auto", "off"].map((v) => h("option", { value: v, selected: v === role }, v))),
@@ -2648,6 +2656,7 @@ function renderOrch(tname, t) {
 // rename(from, to, isShell), remove(name, isShell), roleBtn(name) } — the tab screen's cx is tabCx() below.
 function tabCx(tname, t) {
   return { changed: () => changed(), mark: markFor, base: "tabs." + tname + ".agents.",
+    unattended: !!(t.unattended && t.unattended !== "off"),
     taken: (nv) => allMembers(S.data).some((m) => m.name === nv),
     rename: (from, to, isShell) => {
       if (isShell) { t.shells = renameKey(t.shells, from, to); renameMember(from, to); }

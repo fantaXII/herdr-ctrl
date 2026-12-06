@@ -493,10 +493,12 @@ from test_duration_fields import FAKE  # noqa: E402
 from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
 
 PAGE_JS = "".join(piece(n) for n in (
-    "PERMS", "permModes", "EFFORTS", "EFFORT_HELP", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
-    "agyModelGroups", "agyModelState", "hasEffort", "modelControl", "effortControl", "kindSelect",
+    "PERMS", "permModes", "permKind", "PERM_HELP", "AGY_PERM_HELP", "permHelp", "permSelect",
+    "EFFORTS", "EFFORT_HELP", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
+    "agyModelGroups", "agyModelState", "hasEffort", "modelControl", "effortControl", "kindSelect", "tabCx",
 )) + FAKE + \
     "const typing = new Set(); const TAB_CX = { changed() {} }; " \
+    "const markFor = () => null; const roleButton = () => null; " \
     "S.models = { kinds: ['claude', 'opencode', 'agy'], claude: ['opus', 'sonnet', 'haiku'] }; S.ocMajor = 2;"
 
 
@@ -767,3 +769,49 @@ def test_readonly_settings_still_deny_all_writes():
     """The measured reason for the restart rule: no allow rule can open one path under `deny write_file(*)`."""
     assert agy.ORCH_READONLY_SETTINGS["permissions"]["deny"] == ["write_file(*)"]
     assert all(not r.startswith("write_file") for r in agy.ORCH_READONLY_SETTINGS["permissions"]["allow"])
+
+
+@needs_node
+def test_unattended_bypass_option_and_tab_cx():
+    js = PAGE_JS + r"""
+    const findBypass = (sel) => sel.kids.flat().filter(Boolean).find((k) => k.props && k.props.value === "bypass");
+    const optInfo = (o) => o ? { value: o.props.value, text: o.textContent, disabled: !!o.props.disabled, selected: !!o.props.selected } : null;
+
+    const out = { off: {}, on: {}, existing: {}, cx: {} };
+
+    for (const kind of ["agy", "claude"]) {
+      for (const [role, dflt] of [["agent", "edit"], ["orch", "readonly"]]) {
+        const key = `${kind}_${role}`;
+        out.off[key] = optInfo(findBypass(permSelect({ kind }, dflt, PERMS, { changed() {}, unattended: false })));
+        out.on[key + "_unset"] = optInfo(findBypass(permSelect({ kind }, dflt, PERMS, { changed() {}, unattended: true })));
+        out.on[key + "_edit"] = optInfo(findBypass(permSelect({ kind, permission: "edit" }, dflt, PERMS, { changed() {}, unattended: true })));
+
+        const spec = { kind, permission: "bypass" };
+        const sel = permSelect(spec, dflt, PERMS, { changed() {}, unattended: true });
+        const before = optInfo(findBypass(sel));
+        const nextVal = role === "orch" ? "readonly" : "edit";
+        sel.props.onchange({ target: { value: nextVal } });
+        out.existing[key] = { before, afterPerm: spec.permission };
+      }
+    }
+
+    out.cx = {
+      undef: tabCx("t1", {}).unattended,
+      off: tabCx("t1", { unattended: "off" }).unattended,
+      questions: tabCx("t1", { unattended: "questions" }).unattended,
+      approve: tabCx("t1", { unattended: "approve" }).unattended,
+    };
+
+    console.log(JSON.stringify(out));
+    """
+    r = node(js)
+    for key in ("agy_agent", "agy_orch", "claude_agent", "claude_orch"):
+        assert r["off"][key] == {"value": "bypass", "text": "bypass", "disabled": False, "selected": False}
+        assert r["on"][key + "_unset"] == {"value": "bypass", "text": "bypass (무인 모드 불가)", "disabled": True, "selected": False}
+        assert r["on"][key + "_edit"] == {"value": "bypass", "text": "bypass (무인 모드 불가)", "disabled": True, "selected": False}
+        expected_next = "readonly" if key.endswith("_orch") else "edit"
+        assert r["existing"][key] == {
+            "before": {"value": "bypass", "text": "bypass (무인 모드 불가)", "disabled": False, "selected": True},
+            "afterPerm": expected_next,
+        }
+    assert r["cx"] == {"undef": False, "off": False, "questions": True, "approve": True}
