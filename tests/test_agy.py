@@ -815,3 +815,139 @@ def test_unattended_bypass_option_and_tab_cx():
             "afterPerm": expected_next,
         }
     assert r["cx"] == {"undef": False, "off": False, "questions": True, "approve": True}
+
+
+def test_start_agent_records_pending_brief_on_all_three_failure_paths(late_block, monkeypatch):
+    import herdr_ctl.up as up_mod
+    from herdr_ctl.herdr import HerdrError
+
+    m1 = late_block.cfg.member("a1")
+    h1 = late_block.h
+    late_block.state["members"].setdefault(m1.name, {})
+
+    # 1. agent_not_ready
+    def fail_ready(*a, **k):
+        raise HerdrError("agent_not_ready", "timed out")
+
+    monkeypatch.setattr(h1, "agent_start", fail_ready)
+    up_mod.start_agent(late_block, m1, "w1:p1")
+    assert late_block.state["members"][m1.name].get("pending_brief")
+
+    # 2. _blocked_after_start (trust screen)
+    late_block.state["members"][m1.name].pop("pending_brief", None)
+    monkeypatch.setattr(h1, "agent_start", lambda *a, **k: None)
+    monkeypatch.setattr(up_mod, "_blocked_after_start", lambda *a, **k: "trust")
+    up_mod.start_agent(late_block, m1, "w1:p1")
+    assert late_block.state["members"][m1.name].get("pending_brief")
+
+    # 3. agent_prompt HerdrError
+    late_block.state["members"][m1.name].pop("pending_brief", None)
+    monkeypatch.setattr(up_mod, "_blocked_after_start", lambda *a, **k: None)
+    monkeypatch.setattr(h1, "pane_read", lambda *a, **k: "● ok\n" + "─" * 30 + "\n>\n" + "─" * 30 + "\n")
+
+    def fail_prompt(*a, **k):
+        raise HerdrError("prompt_failed", "prompt failed")
+
+    monkeypatch.setattr(h1, "agent_prompt", fail_prompt)
+    up_mod.start_agent(late_block, m1, "w1:p1")
+    assert late_block.state["members"][m1.name].get("pending_brief")
+
+
+def test_deliver_pending_briefs_gates_and_delivers(late_block, monkeypatch):
+    import herdr_ctl.watch as watch_mod
+
+    up(late_block, start_watch=False)
+    ctx, m, h = late_block, late_block.cfg.member("a1"), late_block.h
+    h.agents[m.name].prompts.clear()
+
+    # 1. No pending_brief -> returns [] without calling agent_prompt
+    assert watch_mod.deliver_pending_briefs(ctx.project, h) == []
+    assert h.agents[m.name].prompts == []
+
+    # Set pending_brief
+    ctx.state["members"].setdefault(m.name, {})["pending_brief"] = "/tmp/brief.md"
+    ctx.state["members"][m.name]["attention"] = "trust"
+    ctx.state.save()
+
+    # 2. Blocked status -> not delivered
+    h.agents[m.name].status = "blocked"
+    assert watch_mod.deliver_pending_briefs(ctx.project, h) == []
+    assert h.agents[m.name].prompts == []
+    assert ctx.state["members"][m.name].get("pending_brief") == "/tmp/brief.md"
+
+    # 3. Trust screen -> not delivered
+    h.agents[m.name].status = "idle"
+    monkeypatch.setattr(h, "pane_read", lambda *a, **k: TRUST)
+    assert watch_mod.deliver_pending_briefs(ctx.project, h) == []
+    assert h.agents[m.name].prompts == []
+
+    # 4. Input has text -> not delivered
+    monkeypatch.setattr(h, "pane_read", lambda *a, **k: "● ok\n" + "─" * 30 + "\n> draft text\n" + "─" * 30 + "\n")
+    assert watch_mod.deliver_pending_briefs(ctx.project, h) == []
+    assert h.agents[m.name].prompts == []
+
+    # 5. Idle + empty input -> delivers once, clears pending_brief & attention, sets started_at
+    monkeypatch.setattr(h, "pane_read", lambda *a, **k: "● ok\n" + "─" * 30 + "\n>\n" + "─" * 30 + "\n")
+    lines = watch_mod.deliver_pending_briefs(ctx.project, h)
+    assert len(lines) == 1
+    assert len(h.agents[m.name].prompts) == 1
+    from herdr_ctl.state import State
+    full_st = State(ctx.project)
+    st = full_st["members"][m.name]
+    assert "pending_brief" not in st
+    assert m.name not in full_st.get("attention", {})
+    assert st.get("started_at")
+
+    # 6. Re-calling does not duplicate
+    assert watch_mod.deliver_pending_briefs(ctx.project, h) == []
+    assert len(h.agents[m.name].prompts) == 1
+
+
+def test_runner_prepends_pending_brief_once(late_block, monkeypatch):
+    import herdr_ctl.runner as rn
+
+    up(late_block, start_watch=False)
+    ctx, m, h = late_block, late_block.cfg.member("a1"), late_block.h
+    ctx.state["members"].setdefault(m.name, {})["pending_brief"] = "/tmp/role.md"
+    ctx.state.save()
+    h.agents[m.name].status = "idle"
+    monkeypatch.setattr(h, "pane_read", lambda *a, **k: "● ok\n" + "─" * 30 + "\n>\n" + "─" * 30 + "\n")
+
+    sent = []
+    monkeypatch.setattr(h, "agent_prompt", lambda name, text, **kw: (sent.append(text), {"agent": {"agent_status": "idle"}})[1])
+    monkeypatch.setattr(rn.Runner, "_finish_turn", lambda self, step, name, out, blocked, deadline: ("done", None))
+
+    rec1 = rn.create_job(ctx.project, m.name, "do task 1", 10)
+    rn.execute(ctx, rec1)
+    assert sent[0].startswith("[hctrl] 먼저 /tmp/role.md 파일을 읽고 그 역할과 규칙을 따르세요.")
+    assert "do task 1" in sent[0]
+    assert "pending_brief" not in ctx.state["members"][m.name]
+
+    rec2 = rn.create_job(ctx.project, m.name, "do task 2", 10)
+    rn.execute(ctx, rec2)
+    assert not sent[1].startswith("[hctrl] 먼저 /tmp/role.md")
+    assert "do task 2" in sent[1]
+
+
+def test_orchestrator_ask_prepends_pending_brief_once(late_block, monkeypatch):
+    import herdr_ctl.orchestrator as orch_mod
+
+    up(late_block, start_watch=False)
+    ctx, h = late_block, late_block.h
+    orch = next(x for x in ctx.cfg.tab("T").members if x.type == "orch")
+    orch.kind = "agy"
+    ctx.state["members"][orch.name] = {"pending_brief": "/tmp/orch_role.md"}
+    ctx.state.save()
+    h.agents[orch.name].status = "idle"
+    monkeypatch.setattr(h, "pane_read", lambda *a, **k: "● ok\n" + "─" * 30 + "\n>\n" + "─" * 30 + "\n")
+
+    sent = []
+    monkeypatch.setattr(h, "agent_prompt", lambda name, text, **kw: (sent.append(text), {"agent": {"agent_status": "idle"}})[1])
+
+    orch_mod.ask(ctx, "T", "first question")
+    assert sent[0].startswith("[hctrl] 먼저 /tmp/orch_role.md 파일을 읽고 그 역할과 규칙을 따르세요.")
+    assert "first question" in sent[0]
+    assert "pending_brief" not in ctx.state["members"][orch.name]
+
+    orch_mod.ask(ctx, "T", "second question")
+    assert sent[1] == "second question"

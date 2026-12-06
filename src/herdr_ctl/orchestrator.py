@@ -485,7 +485,7 @@ def ask(ctx, tab_name: str, text: str) -> None:
         raise RuntimeError(f"탭 '{tab.name}'에는 orchestrator가 없습니다 (orchestrator: none). "
                            f"정해진 순서 실행은 hctrl run <flow>를 쓰세요")
     name = orch_name(tab.name)
-    from .up import live_agent_status
+    from .up import clear_pending_brief, live_agent_status, pending_brief_path
     st = live_agent_status(ctx, name)  # adopts an orchestrator started by hand in its pane
     if st is None:
         raise RuntimeError(f"orchestrator '{name}'가 실행 중이 아닙니다 (hctrl restart {name})")
@@ -494,7 +494,12 @@ def ask(ctx, tab_name: str, text: str) -> None:
     if st not in ("idle", "done"):
         raise RuntimeError(f"orchestrator '{name}'가 작업 중({st})입니다. 끝난 뒤 다시 지시하세요")
     start_ask(ctx, tab)
+    pb = pending_brief_path(ctx, name)
+    if pb:
+        text = f"[hctrl] 먼저 {pb} 파일을 읽고 그 역할과 규칙을 따르세요.\n\n{text}"
     try:
         ctx.h.agent_prompt(name, text, wait=False)
     except HerdrError as e:
         raise RuntimeError(f"orchestrator에게 전달 실패: {e}") from e
+    if pb:
+        clear_pending_brief(ctx, name)

@@ -19,7 +19,17 @@ from . import agyresp, llmwait, orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
-from .up import Ctx, flows_fingerprint, fingerprint, hc_command, start_agent, sync_mode_titles, up
+from .up import (
+    Ctx,
+    deliver_pending_brief,
+    flows_fingerprint,
+    fingerprint,
+    hc_command,
+    pending_brief_path,
+    start_agent,
+    sync_mode_titles,
+    up,
+)
 
 HANDOFF_PROMPT = ("[hctrl] 곧 새 설정으로 다시 시작됩니다. 지금까지의 작업 상태(완료한 것, 진행 중인 것, "
                   "다음에 할 일, 주의점)를 이 파일에 요약해 쓰세요. 전에 쓴 적이 있어도 지금 상태로 "
@@ -1145,6 +1155,22 @@ def _upgrade(menu: Menu | None, told: str | None) -> str | None:
     raise Reexec(new)
 
 
+def deliver_pending_briefs(project, h) -> list[str]:
+    st = State(project)
+    if not any(rec.get("pending_brief") for rec in st["members"].values()):
+        return []
+    cfg, _ = check_file(project.config_path)
+    if cfg is None:
+        return []
+    ctx = Ctx(project, cfg, h, st)
+    out: list[str] = []
+    for t in cfg.open_tabs:
+        for m in t.members:
+            if m.is_agent and pending_brief_path(ctx, m.name) and deliver_pending_brief(ctx, m):
+                out.append(f"[hctrl watch] '{m.name}' 역할 프롬프트 전달")
+    return out
+
+
 def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                keys: Callable[[float], str | None] | None = None, menu: Menu | None = None) -> None:
     sig = _signature(project)
@@ -1177,6 +1203,11 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                 say(project, f"[hctrl watch] {line}")
         except (HerdrError, OSError):
             pass
+        try:
+            for line in deliver_pending_briefs(project, h):
+                say(project, line)
+        except Exception as e:  # noqa: BLE001 - never stop watching for it
+            log_line(project, f"[hctrl watch] 역할 프롬프트 전달 점검 실패: {e}")
         try:
             sync_wait_labels(project, h, wait_labels)
         except Exception as e:  # noqa: BLE001 - display only: never stop watching for it

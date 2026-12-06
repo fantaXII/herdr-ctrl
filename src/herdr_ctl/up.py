@@ -556,6 +556,52 @@ def _agy_trust_prompt(h, pane_id: str) -> bool:
         return False
 
 
+def brief_prompt(brief: Path | str) -> str:
+    return f"[hctrl] {brief} 파일을 읽고 그 역할과 규칙을 따르세요. 확인했으면 '준비됨'이라고만 답하세요."
+
+
+def pending_brief_path(ctx: Ctx, name: str) -> str | None:
+    rec = ctx.state.member(name)
+    return rec.get("pending_brief") if rec else None
+
+
+def clear_pending_brief(ctx: Ctx, name: str, save: bool = True) -> None:
+    rec = ctx.state.member(name)
+    if rec and rec.pop("pending_brief", None) is not None and save:
+        ctx.state.save()
+
+
+def deliver_pending_brief(ctx: Ctx, m: Member) -> bool:
+    pb = pending_brief_path(ctx, m.name)
+    rec = ctx.state.member(m.name)
+    pane_id = rec.get("pane_id") if rec else None
+    if not pb or not pane_id:
+        return False
+    from .herdr import READY_STATES, agent_status
+    if agent_status(ctx.h, m.name) not in READY_STATES:
+        return False
+    try:
+        screen = ctx.h.pane_read(pane_id, lines=40, source="visible")
+    except HerdrError:
+        screen = ""
+    from . import orchresume
+    if orchresume.input_has_text(m.kind or "", screen):
+        return False
+    if m.kind == "agy":
+        from . import agy
+        if agy.trust_prompt(screen) or agy.parse_dialog(screen):
+            return False
+    try:
+        ctx.h.agent_prompt(m.name, brief_prompt(pb), wait=False)
+    except HerdrError:
+        return False
+    rec.pop("pending_brief", None)
+    ctx.state["attention"].pop(m.name, None)
+    rec.setdefault("started_at", time.time())
+    ctx.state.save()
+    return True
+
+
 def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
                 resume: str | None = None) -> str | None:
     """Start agent `m` in `pane_id` (continuing conversation `resume` when given).
@@ -588,6 +634,11 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         args = oc2.launch_args(session_id, args)
     elif resume and m.kind in RESUME_ARGS:
         args = resume_args(m.kind, resume) + args
+    prompt_brief_target = (
+        str(brief)
+        if not (resume or v2) and not (m.kind == "opencode" and armed) and m.kind != "claude"
+        else None
+    )
     try:
         h.agent_start(m.name, m.kind, pane_id, args)
     except HerdrError as e:
@@ -595,6 +646,8 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
             reason = _blocked_start_reason(h, m, pane_id)
         else:
             return f"시작 실패: {e}"
+        if prompt_brief_target and ctx.state.member(m.name) is not None:
+            ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target
         ctx.state["attention"][m.name] = reason
         ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
         return reason
@@ -608,20 +661,29 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         if handoff:
             prompt = f"[hctrl] 이전 작업 상태가 {handoff} 에 있습니다. 먼저 읽고 이어서 작업하세요."
     elif m.kind != "claude":
-        prompt = f"[hctrl] {brief} 파일을 읽고 그 역할과 규칙을 따르세요. 확인했으면 '준비됨'이라고만 답하세요."
+        prompt = brief_prompt(brief)
     if prompt:
         if m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ:
             from .runner import wait_plugin_ready  # a first prompt typed before opencode loaded its plugins is dropped
             wait_plugin_ready(ctx, m, time.time())
         reason = _blocked_after_start(ctx, m, pane_id)
         if reason:  # a person has to answer first: the prompt would be lost on that screen
+            if prompt_brief_target and ctx.state.member(m.name) is not None:
+                ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target
             ctx.state["attention"][m.name] = reason
             ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
             return reason
         try:
             h.agent_prompt(m.name, prompt, wait=False)
         except HerdrError:
-            pass
+            if prompt_brief_target and ctx.state.member(m.name) is not None:
+                ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target
+        else:
+            if ctx.state.member(m.name) is not None:
+                ctx.state["members"][m.name].pop("pending_brief", None)
+    else:
+        if ctx.state.member(m.name) is not None:
+            ctx.state["members"][m.name].pop("pending_brief", None)
     ctx.state["attention"].pop(m.name, None)
     ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
     if ctx.state.member(m.name) is not None:
@@ -685,6 +747,8 @@ def ensure_agents(ctx: Ctx, group: TabGroup, report: UpReport, resume: bool = Fa
             else:
                 report.skipped.append(m.name)
                 st["applied"].setdefault(m.name, fingerprint(ctx.project, m))
+                if pending_brief_path(ctx, m.name):
+                    deliver_pending_brief(ctx, m)
             continue
         if not h.pane_shell_idle(rec["pane_id"]):
             report.attention[m.name] = "창에서 다른 프로그램이 실행 중이라 agent를 시작할 수 없습니다"

@@ -337,7 +337,7 @@ class Runner:
             self.no_retry = True
             return "failed", f"잠금 사용 중: {e}"
         try:
-            from .up import live_agent_status
+            from .up import clear_pending_brief, live_agent_status, pending_brief_path
             st = live_agent_status(self.ctx, name)  # adopts an agent started by hand in its pane
             if st is None:
                 self.no_retry = True
@@ -362,6 +362,9 @@ class Runner:
             wait_ready_grace(self.ctx, name)
             text = _expand(step["prompt"], out, prev)
             parts = [text, "", f"[hctrl] 작업이 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
+            pb = pending_brief_path(self.ctx, name)
+            if pb:
+                parts.insert(0, f"[hctrl] 먼저 {pb} 파일을 읽고 그 역할과 규칙을 따르세요.")
             if prev:
                 parts.append(f"[hctrl] 이전 단계 결과: {prev} — {SAFETY_NOTE}")
             if last_error:
@@ -373,6 +376,8 @@ class Runner:
                 ua.audit(self.project, "stuck_start", {"agent": name, "tab": tab.name if tab else "?"},
                          kind=unstick[0], reason=unstick[1][:200])
             blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms, step=step, typed=unstick is not None)
+            if pb and (err is None or err[0] == "timeout"):
+                clear_pending_brief(self.ctx, name)
             if err:
                 return err
             return self._finish_turn(step, name, out, blocked, deadline)
