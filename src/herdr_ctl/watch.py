@@ -1104,7 +1104,7 @@ class Menu:
         if target is None:
             return
         how = self._choose("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
-                           "[n] 새 대화 (인수인계 없이 — LLM 오류·context 한도로 대화가 망가졌을 때)  [Enter] 취소 > ",
+                           "[n] 새 대화 (인수인계 없이 — 다른 주제로 새로 시작·LLM 오류·context 한도로 대화가 망가졌을 때)  [Enter] 취소 > ",
                            "cfn")
         if how is None:
             return
