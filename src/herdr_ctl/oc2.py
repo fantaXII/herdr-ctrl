@@ -38,9 +38,10 @@ PROTECTED_DEFAULTS = (("skill", "*@sha256:*", "ask"), ("read", "*.env", "ask"), 
                       ("read", "*.env.example", "allow"), ("browser", "*", "deny"), ("skill", "browser", "deny"))
 
 # `hctrl auto on` always asks (same patterns as the 1.x adapter: hctrl is also called with --project <dir> first)
-# `auto *on*` also asks when options sit between auto and on (`hctrl auto --tab X on approve`); `*` is opencode's wildcard (any characters).
-ASK_PATTERNS = ("hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*",
-                "hctrl auto *on*", "hctrl * auto *on*", "herdr_ctl auto *on*", "herdr_ctl * auto *on*")
+# `*` is opencode's wildcard (any characters); a trailing ` *` is optional. Same set as the 1.x adapter: only the shapes the CLI lets an
+# orchestrator use (cli.orch_auto_on_form_ok); a bare `* auto on` would also stop `hctrl send x "... auto on ..."`.
+ASK_PATTERNS = ("hctrl auto on *", "hctrl --project * auto on *", "hctrl --project=* auto on *",
+                "herdr_ctl auto on *", "herdr_ctl --project * auto on *", "herdr_ctl --project=* auto on *")
 
 
 class OcError(RuntimeError):

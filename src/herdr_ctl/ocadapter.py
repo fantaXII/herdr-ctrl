@@ -247,10 +247,12 @@ class OpenCodeV1(_AdapterBase):
     # -- 3. confirmation-dialog rules (orchestrator): `hctrl auto on` always asks; every other hctrl command stays
     # as the user's own permission config has it (last matching rule wins; these keys come after the user's)
     # opencode's bash patterns are Wildcard.match: `*` = any characters (also none), `?` = one character, anchored at both ends
-    # (a trailing ` *` is optional) — no `:*` form as in Claude Code. `auto *on*` also catches options between auto and on
-    # (`hctrl auto --tab X on approve`: argparse takes them in any order); `hctrl auto`, `auto off`, `auto --tab X off`, `status` stay out.
-    ASK_PATTERNS = ("hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*",
-                    "hctrl auto *on*", "hctrl * auto *on*", "herdr_ctl auto *on*", "herdr_ctl * auto *on*")
+    # (a trailing ` *` is optional, so `hctrl auto on *` also matches a bare `hctrl auto on` but not `hctrl auto only`) — no `:*` form
+    # as in Claude Code. Only the shapes the CLI lets an orchestrator use: `hctrl auto on ...`, `hctrl --project X|--project=X auto on ...`.
+    # No bare `*` before `auto`: it matches any text, so `hctrl send x "... auto on ..."` would stop at a dialog. Other shapes
+    # (`hctrl auto --tab X on approve`) are refused by cmd_auto itself (cli.orch_auto_on_form_ok).
+    ASK_PATTERNS = ("hctrl auto on *", "hctrl --project * auto on *", "hctrl --project=* auto on *",
+                    "herdr_ctl auto on *", "herdr_ctl --project * auto on *", "herdr_ctl --project=* auto on *")
 
     def orch_plugin_path(self, project: Project, m) -> Path:
         return self.dir(project) / f"{m.name}-plugin.js"
@@ -648,8 +650,8 @@ export default {
 # the orchestrator's plugin (1.x): it answers no questions, it only keeps `hctrl auto on` behind the user.
 # A model cannot run /hctrl:auto by itself (opencode has no tool for commands), but oh-my-openagent's `skill` tool
 # tries: any non-bash tool call naming hctrl:auto is refused. For bash: the confirmation dialog comes from the ask
-# patterns `hctrl auto on*` / `hctrl auto *on*` / `hctrl * auto on*` / `hctrl * auto *on*` (command fragments starting exactly
-# with `hctrl ` or `herdr_ctl `; the `*on*` ones also cover options between auto and on, which argparse accepts).
+# patterns `hctrl auto on *` / `hctrl --project * auto on *` / `hctrl --project=* auto on *` (command fragments starting exactly
+# with `hctrl ` or `herdr_ctl `; other shapes, e.g. options between auto and on, are refused by the CLI itself).
 # Whatever else would run `auto on` (/usr/bin/hctrl, python3 -m herdr_ctl.cli, env X=1 hctrl, sh -c "…") would not match
 # them, and with a permissive bash default would run without any dialog, so the plugin refuses those under every
 # permission. Under --auto (every dialog answered by opencode itself) all forms are refused. `hctrl auto`,
@@ -670,11 +672,12 @@ function record(rec) {  // what an LLM failure looked like (hctrl's auto-resume 
   } catch (e) { log("record failed: " + e); }
 }
 
-const AUTO_ON = /(^|[\s\/])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+(\S+\s+)*on\b/;   // an invocation
-const AUTO_ON_QUOTED = /(^|[\s\/(`])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+(\S+\s+)*on\b/;  // inside quotes, `$(` and ` start a command
+const AUTO_ON = /(^|[\s\/])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;   // an invocation
+const AUTO_ON_QUOTED = /(^|[\s\/(`])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;  // inside quotes, `$(` and ` start a command
 const INTERP = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "xargs", "exec", "python", "python3",
   "node", "bun", "perl", "ruby", "php", "lua", "env", "nohup", "time", "command", "builtin", "sudo", "su", "timeout", "watch"]);
-const MENTION_OK = new Set(["echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "less", "head", "tail", "man", "which", "type", "ls", "diff", "wc"]);
+const ASK_FORM = /^(hctrl|herdr_ctl)\s+(--project(?:\s+|=)\S+\s+)*auto\s+on\b/;  // the shapes the ask patterns cover (= cli.orch_auto_on_form_ok)
+const MENTION_OK = new Set(["hctrl", "herdr_ctl", "echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "less", "head", "tail", "man", "which", "type", "ls", "diff", "wc"]);
 
 // split into command fragments: at unquoted ; & | newline ( ) ` and $( ; keep what was quoted apart from the rest
 function fragments(cmd) {
@@ -705,15 +708,15 @@ function word(f) {   // the command word: first token that is not VAR=value, wit
 }
 // "ok" | "ask" (only the dialog form: allowed) | "refuse" (a form the dialog does not cover)
 function classify(cmd) {
-  if (!/\bauto\b[\s\S]*\bon\b/.test(cmd)) return "ok";
+  if (!/auto\s*on/.test(cmd)) return "ok";
   const frags = fragments(cmd);
-  const dynamic = frags.some((f) => INTERP.has(word(f)) && /\bauto\b[\s\S]*\bon\b/.test(cmd));
+  const dynamic = frags.some((f) => INTERP.has(word(f)) && /auto\s+on/.test(cmd));
   let res = "ok";
   for (const f of frags) {
     const direct = AUTO_ON.test(f.bare);
     const mention = !direct && AUTO_ON_QUOTED.test(" " + f.quoted);
     if (direct) {
-      const askForm = /^(hctrl|herdr_ctl)\s/.test(f.raw) && /^(hctrl|herdr_ctl)\s+(\S+\s+)*auto\s+(\S+\s+)*on\b/.test(f.bare);
+      const askForm = /^(hctrl|herdr_ctl)\s/.test(f.raw) && ASK_FORM.test(f.bare);
       if (!askForm) return "refuse";
       res = "ask";
     } else if (mention) {

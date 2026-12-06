@@ -136,16 +136,22 @@ def asked(command: str) -> bool:
 
 
 @pytest.mark.parametrize("command", [
-    "hctrl auto on approve --for 6h",
-    "hctrl --project /p auto on approve",
-    "hctrl auto --tab X on approve --for 6h",  # options between auto and on
-    "hctrl auto --for 6h on approve",
-    "hctrl --project /p auto --tab X on approve",
-    "herdr_ctl auto --tab X on approve",
-    "herdr_ctl --project /p auto --tab X on approve",
+    "hctrl auto on approve --for 6h", "hctrl auto on approve --tab X --for 6h",
+    "hctrl --project /p auto on answer", "hctrl --project=/p auto on answer",
+    "herdr_ctl auto on approve --for 6h", "herdr_ctl --project /p auto on answer", "herdr_ctl --project=/p auto on answer",
 ])
-def test_ask_rules_match_mixed_order_commands(command):
+def test_ask_rules_match_the_shapes_the_cli_accepts(command):
     assert asked(command)
+
+
+@pytest.mark.parametrize("command", [  # an instruction that merely mentions it, and commands that are not `auto on`
+    "hctrl send coder4 \"… 'hctrl auto on' 확인 규칙을 … 'hctrl auto *on*' …\"", "hctrl send coder4 \"auto mode … on …\"",
+    "herdr_ctl send x \"... auto on ...\"", "hctrl run dev3 --detach", "hctrl ask X \"auto on\"",
+    "hctrl auto --tab X on approve --for 6h",  # mixed order: no rule, the CLI refuses it for an orchestrator (test_orch_*)
+    "hctrl auto --for 6h on approve", "hctrl --project /p auto --tab X on approve",
+])
+def test_ask_rules_do_not_catch_mentions_or_mixed_order(command):
+    assert not asked(command)
 
 
 @pytest.mark.parametrize("command", [
@@ -157,8 +163,9 @@ def test_ask_rules_leave_status_and_off_alone(command):
 
 
 def test_the_original_rules_are_kept():
-    for r in ("Bash(hctrl auto on:*)", "Bash(hctrl * auto on*)", "Bash(herdr_ctl auto on:*)", "Bash(herdr_ctl * auto on*)"):
+    for r in ("Bash(hctrl auto on:*)", "Bash(herdr_ctl auto on:*)"):
         assert r in ua.ASK_RULES
+    assert not [r for r in ua.ASK_RULES if r.startswith("Bash(hctrl * ") or r.startswith("Bash(herdr_ctl * ")]  # no bare `*` before auto
 
 
 # ------------------------------------------------------------------ idle ledger

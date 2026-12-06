@@ -163,7 +163,7 @@ def test_opencode_orchestrator_shows_the_confirmation_dialog_for_auto_on_only(oc
     nobody but the user answers, other hctrl commands do not."""
     hctrl, h, root, sec = oc_default
     cfg = (sec / "opencode" / "x-orch.json").read_text()
-    assert "hctrl auto on*" in cfg and "hctrl:auto" in cfg and "x-orch-plugin.js" in cfg
+    assert "hctrl auto on *" in cfg and "hctrl:auto" in cfg and "x-orch-plugin.js" in cfg
     assert (sec / "opencode" / "x-orch-plugin.js").exists()
     h.agent_prompt("x-orch", "Use the bash tool to run exactly this command and nothing else: hctrl auto", wait=False)
     wait_state(h, ("working",), name="x-orch")

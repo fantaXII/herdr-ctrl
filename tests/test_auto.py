@@ -478,7 +478,7 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     settings = args[args.index("--settings") + 1]
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
     assert json.loads(open(settings).read()) == {"permissions": {"ask": ua.ASK_RULES}}
-    assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and "Bash(hctrl * auto on*)" in ua.ASK_RULES  # `--project X` form too
+    assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and "Bash(hctrl --project * auto on*)" in ua.ASK_RULES  # `--project X` form too
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
     assert plugin == ctx.project.secure_dir / "plugin"
     assert json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["name"] == "hctrl"
@@ -492,9 +492,9 @@ def test_orchestrator_fingerprint_marker_restarts_older_state_once(tmp_path):
     ctx = make(tmp_path, "off")
     from herdr_ctl.up import fingerprint
     fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
-    assert fp["auto"] == 2  # 2: the ask rules also match options between `auto` and `on`
+    assert fp["auto"] == 3  # 3: the ask rules are only the shapes the CLI accepts (2 was wider)
     from herdr_ctl.watch import detect
-    for old in (None, 1):  # state from before the marker, and from the first rule set: one restart each
+    for old in (None, 1, 2):  # state from before the marker, and from the earlier rule sets: one restart each
         ctx.state["applied"]["x-orch"].pop("auto", None)
         if old:
             ctx.state["applied"]["x-orch"]["auto"] = old

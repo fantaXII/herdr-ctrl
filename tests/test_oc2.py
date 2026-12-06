@@ -209,7 +209,7 @@ def test_orchestrator_gets_the_auto_on_ask_rules_last():
     tail = rules[-len(oc2.ASK_PATTERNS):]
     assert [r["resource"] for r in tail] == list(oc2.ASK_PATTERNS)
     assert all(r == {"action": "shell", "resource": r["resource"], "effect": "ask"} for r in tail)
-    assert "hctrl auto on*" in oc2.ASK_PATTERNS  # after the `*` allow: the later, more specific rule wins
+    assert "hctrl auto on *" in oc2.ASK_PATTERNS  # after the `*` allow: the later, more specific rule wins
 
 
 def test_model_object():
