@@ -209,20 +209,32 @@ def parse_dialog(screen: str) -> dict | None:
     unknown: some other dialog (a person answers).
     A narrow pane wraps long lines (an option, a path, a command): lines that start no option belong to the one before."""
     lines = _lines_of(screen)
-    if len(lines) < 4 or "Navigate" not in lines[-2] or not lines[-1].lstrip().startswith("esc to cancel"):
+    if len(lines) < 4:
+        return None
+    nav_idx = None
+    for i in range(len(lines) - 1, max(len(lines) - 11, 0) - 1, -1):
+        if BORDER_RE.match(lines[i]):
+            break
+        if i < len(lines) - 1 and (
+            "↑/↓ Navigate" in lines[i]
+            or ("Navigate" in lines[i] and lines[i + 1].lstrip().startswith("esc to cancel"))
+        ):
+            nav_idx = i
+            break
+    if nav_idx is None or nav_idx < 2:
         return None
     first = None  # the line of option `1.`
-    for i in range(len(lines) - 3, -1, -1):
+    for i in range(nav_idx - 1, -1, -1):
         m = OPTION_RE.match(lines[i])
         if m and m.group(1) == "1":
             first = i
             break
-        if len(lines) - i > 40:
+        if nav_idx - i > 40:
             return None
     if first is None:
         return None
     opts: list[tuple[str, str]] = []
-    for ln in lines[first:len(lines) - 2]:
+    for ln in lines[first:nav_idx]:
         m = OPTION_RE.match(ln)
         if m and int(m.group(1)) == len(opts) + 1:
             opts.append((m.group(1), m.group(2)))

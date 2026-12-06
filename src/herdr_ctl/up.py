@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import CONTROL_TAB, Config, Member, TabCfg, agent_args
-from .herdr import HerdrError
+from .herdr import Herdr, HerdrError
 from .layout import TabGroup, group_tab, source_slot
 from .project import FLOW_DIR, Project
 from .selfcmd import self_cmd
@@ -726,6 +726,13 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
     if tab and tabs[0].closed:
         raise RuntimeError(f"탭 '{tabs[0].name}'은 종료된 탭입니다. 다시 시작하려면: hctrl tab reopen {tabs[0].name}")
     ctx.project.ensure_dirs()
+    if isinstance(ctx.h, Herdr):
+        try:
+            from . import manifests
+            kinds = [m.kind for t in ctx.cfg.open_tabs for m in t.members if m.is_agent and m.kind]
+            manifests.sync_manifests(kinds=kinds, reload_fn=ctx.h.reload_agent_manifests)
+        except Exception:
+            pass
     wid = ensure_workspace(ctx)
     ensure_control(ctx, wid, start_watch)
     from .unattended import sync_baseline

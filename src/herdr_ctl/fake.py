@@ -85,6 +85,9 @@ class FakeHerdr:
     def session_delete(self, name):
         self.sessions.pop(name, None)
 
+    def reload_agent_manifests(self) -> None:
+        pass
+
     # workspaces -------------------------------------------------------------
     def workspace_list(self):
         return [dict(w) for w in self.workspaces.values()]

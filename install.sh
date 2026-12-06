@@ -56,6 +56,7 @@ chmod 755 "$TMP"
 mv -f "$TMP" "$BIN_DIR/hctrl"
 trap - EXIT INT TERM
 ln -sf hctrl "$BIN_DIR/herdr_ctl"
+"$BIN_DIR/hctrl" _sync-manifests >/dev/null 2>&1 || true
 say "설치 완료: $BIN_DIR/hctrl ($VERSION)"
 
 # 4. hints

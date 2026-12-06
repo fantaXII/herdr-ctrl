@@ -179,6 +179,12 @@ class Herdr:
     def session_delete(self, name: str) -> None:
         self.text("session", "delete", name)
 
+    def reload_agent_manifests(self) -> None:
+        try:
+            self.text("server", "reload-agent-manifests")
+        except HerdrError:
+            pass
+
     # ------------------------------------------------------------ workspaces
     def workspace_list(self) -> list[dict]:
         return self.call("workspace", "list").get("workspaces", [])

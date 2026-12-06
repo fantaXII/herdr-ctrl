@@ -366,3 +366,50 @@ def test_runner_status_says_blocked_for_a_dialog_herdr_calls_idle(rctx):
     assert r._status("a1") == "blocked"
     screen(rctx, "a1", "● ok\n" + "─" * 30 + "\n>\n" + "─" * 30 + "\n? for shortcuts\n")
     assert r._status("a1") == "idle"
+
+
+def test_parse_dialog_with_custom_hud_replaces_esc_to_cancel():
+    # Case A: 3-line custom HUD replaces `esc to cancel` below `↑/↓ Navigate`
+    base = fx("shell_dialog").replace("esc to cancel\n", "")
+    screen_text = base + "[HUD] model: gemini-4 | ctx: 12%\n[HUD] branch: main | git: clean\n[HUD] tokens: 1.2k\n"
+    d = agy.parse_dialog(screen_text)
+    assert d is not None
+    assert d["kind"] == "permission"
+    assert d["tool_name"] == "Bash"
+    assert d["tool_input"]["command"]
+
+
+def test_parse_dialog_with_custom_hud_stacked_below_esc():
+    # Case B: `esc to cancel` + 3-line custom HUD below it
+    screen_text = fx("shell_dialog") + "[HUD] model: gemini-4 | ctx: 12%\n[HUD] branch: main | git: clean\n[HUD] tokens: 1.2k\n"
+    d = agy.parse_dialog(screen_text)
+    assert d is not None
+    assert d["kind"] == "permission"
+    assert d["tool_name"] == "Bash"
+    assert d["tool_input"]["command"]
+
+
+def test_parse_dialog_question_with_custom_hud():
+    base = fx("question1").replace("esc to cancel\n", "")
+    screen_text = base + "[HUD] line 1\n[HUD] line 2\n[HUD] line 3\n"
+    d = agy.parse_dialog(screen_text)
+    assert d is not None
+    assert d["kind"] == "choice"
+    assert d["options"]
+
+
+def test_parse_dialog_ignores_stale_dialog_above_prompt_border_with_hud():
+    screen_text = (
+        "Run command: echo old\n"
+        "1. Allow once\n"
+        "2. Deny\n"
+        "↑/↓ Navigate · Enter Confirm\n"
+        "● Done\n"
+        + "─" * 30 + "\n"
+        + "> \n"
+        + "─" * 30 + "\n"
+        "[HUD] line 1\n"
+        "[HUD] line 2\n"
+        "[HUD] line 3\n"
+    )
+    assert agy.parse_dialog(screen_text) is None

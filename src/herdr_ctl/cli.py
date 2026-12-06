@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
+               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
 
 class Fail(Exception):
@@ -331,7 +331,7 @@ def cmd_update(args) -> int:
     if _managed_pane():
         raise ScopeError("agent 창에서는 hctrl update를 사용할 수 없습니다 (사용자 전용)")
     try:
-        return update.run_update(check_only=args.check)
+        rc = update.run_update(check_only=args.check)
     except update.UpdateError as e:
         raise Fail(str(e)) from e
     except urllib.error.HTTPError as e:
@@ -340,11 +340,27 @@ def cmd_update(args) -> int:
         raise Fail(f"GitHub에 연결하지 못했습니다: {e.reason}") from e
     except OSError as e:  # e.g. no write permission on the install directory
         raise Fail(f"설치 파일을 바꾸지 못했습니다: {e}") from e
+    if rc == 0 and not args.check:
+        try:
+            from . import manifests
+            manifests.sync_manifests()
+        except Exception:
+            pass
+    return rc
 
 
 def cmd_update_check(args) -> int:
     from . import update
     update.check_now()
+    return 0
+
+
+def cmd_sync_manifests(args) -> int:
+    try:
+        from . import manifests
+        manifests.sync_manifests()
+    except Exception:
+        pass
     return 0
 
 
@@ -1350,6 +1366,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("update", help="새 버전으로 업데이트 (hctrl.pyz 설치)")
     s.add_argument("--check", action="store_true", help="확인만 하고 설치하지 않음")
     sub.add_parser("_update-check")
+    sub.add_parser("_sync-manifests")
     s = sub.add_parser("_perm-hook")
     s.add_argument("agent")
     s = sub.add_parser("_oc-hook")
@@ -1368,7 +1385,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
 
 
