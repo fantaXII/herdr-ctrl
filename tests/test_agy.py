@@ -494,7 +494,7 @@ from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
 
 PAGE_JS = "".join(piece(n) for n in (
     "PERMS", "permModes", "permKind", "PERM_HELP", "AGY_PERM_HELP", "permHelp", "permSelect",
-    "EFFORTS", "EFFORT_HELP", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
+    "EFFORTS", "EFFORT_HELP", "effortHelp", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
     "agyModelGroups", "agyModelState", "hasEffort", "modelControl", "effortControl", "kindSelect", "tabCx",
 )) + FAKE + \
     "const typing = new Set(); const TAB_CX = { changed() {} }; " \
@@ -588,14 +588,26 @@ def test_agy_model_groups_and_effort_separation():
       .props.onchange({ target: { value: 'gemini-4-carbon' } });
     out.switchDrop = { ...s3 };
 
-    // 5. orchestrator model has no effort; hand-edited effort stays visible until cleared
+    // 5. orchestrator model has no effort; shows disabled control, hand-edited effort stays clearable
     const s4 = { kind: 'agy', model: 'gemini-4-neon-high' };
     modelControl(s4, (v) => { if (v === undefined) delete s4.model; else s4.model = v; })
       .props.onchange({ target: { value: 'gemini-pro-orchestrator' } });
-    out.orchAfterSwitch = { ...s4, hasEffort: hasEffort(s4) };
+    const e4 = effortControl(s4);
+    out.orchAfterSwitch = {
+      ...s4,
+      hasEffort: hasEffort(s4),
+      disabled: !!e4.props.disabled,
+      opts: e4.kids.flat().filter(Boolean).map((k) => [k.props.value, k.textContent]),
+      help: effortHelp(s4),
+      neonHelpIsDefault: effortHelp({ kind: 'agy', model: 'gemini-4-neon-high' }) === EFFORT_HELP,
+    };
     const s4bad = { kind: 'agy', model: 'gemini-pro-orchestrator', effort: 'low' };
     const e4bad = effortControl(s4bad);
-    out.orchBad = { hasEffort: hasEffort(s4bad), opts: e4bad.kids.flat().filter(Boolean).map((k) => [k.props.value, k.textContent, !!k.props.selected]) };
+    out.orchBad = {
+      hasEffort: hasEffort(s4bad),
+      disabled: !!e4bad.props.disabled,
+      opts: e4bad.kids.flat().filter(Boolean).map((k) => [k.props.value, k.textContent, !!k.props.selected]),
+    };
 
     // 6. conflicting model + effort shows __conflict and resolves when effort is picked
     const s5 = { kind: 'agy', model: 'gemini-4-neon-high', effort: 'low' };
@@ -622,8 +634,17 @@ def test_agy_model_groups_and_effort_separation():
     assert r["clearEffort"] == {"kind": "agy", "model": "gemini-4-neon"}
     assert r["switchKeep"] == {"kind": "agy", "model": "gemini-4-carbon-low"}
     assert r["switchDrop"] == {"kind": "agy", "model": "gemini-4-carbon"}
-    assert r["orchAfterSwitch"] == {"kind": "agy", "model": "gemini-pro-orchestrator", "hasEffort": False}
+    assert r["orchAfterSwitch"] == {
+        "kind": "agy",
+        "model": "gemini-pro-orchestrator",
+        "hasEffort": True,
+        "disabled": True,
+        "opts": [["", "(이 모델은 effort 미지원)"]],
+        "help": "이 모델은 effort를 지원하지 않습니다.",
+        "neonHelpIsDefault": True,
+    }
     assert r["orchBad"]["hasEffort"] is True
+    assert r["orchBad"]["disabled"] is False
     assert ["low", "low (지원 안 함)", True] in r["orchBad"]["opts"]
     assert ["__conflict", "low (모델과 충돌)", True] in r["conflictOpts"]
     assert r["conflictResolved"] == {"kind": "agy", "model": "gemini-4-neon-low"}
@@ -951,3 +972,22 @@ def test_orchestrator_ask_prepends_pending_brief_once(late_block, monkeypatch):
 
     orch_mod.ask(ctx, "T", "second question")
     assert sent[1] == "second question"
+
+
+def test_orchestrator_permission_outside_advanced_settings():
+    from test_tpl_edit_ui import SRC
+
+    start = SRC.index("function renderOrch(")
+    end = SRC.index("\nfunction ", start + 1)
+    body = SRC[start:end]
+
+    effort_pos = body.index("effortControl(")
+    perm_pos = body.index("permSelect(o,")
+    goal_pos = body.index("프로젝트 목표")
+    adv_pos = body.index('class: "adv"')
+    assert effort_pos < perm_pos < goal_pos < adv_pos
+
+    assert "고급 설정 (역할 정책 · 무인 모드)" in body
+    cb_start = body.index("changedBits")
+    cb_line = body[cb_start : body.index("\n", cb_start)]
+    assert '"권한 "' not in cb_line

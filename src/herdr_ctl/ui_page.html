@@ -1974,13 +1974,14 @@ function modelControl(spec, onChange, cx = TAB_CX) {
   return textBox("모델 (선택)", false);
 }
 // kinds that take --effort
-function hasEffort(spec) {
-  const k = spec.kind || "claude";
-  if (k === "claude") return true;
-  if (k !== "agy") return false;
-  if (spec.effort) return true;  // keep a configured value visible so it can be cleared or fixed
-  const groups = agyModelGroups(S.models && S.models.agy);
-  return agyModelState(spec, groups).levels.length > 0;
+function hasEffort(spec) { return ["claude", "agy"].includes(spec.kind || "claude"); }
+function effortHelp(spec) {
+  if ((spec.kind || "claude") === "agy") {
+    const groups = agyModelGroups(S.models && S.models.agy);
+    const st = agyModelState(spec, groups);
+    if (!st.levels.length && !st.effort) return "이 모델은 effort를 지원하지 않습니다.";
+  }
+  return EFFORT_HELP;
 }
 function effortControl(spec, cx = TAB_CX) {
   const kind = spec.kind || "claude";
@@ -1988,6 +1989,10 @@ function effortControl(spec, cx = TAB_CX) {
     const groups = agyModelGroups(S.models && S.models.agy);
     const st = agyModelState(spec, groups);
     const cur = st.effort;
+    if (!st.levels.length && !cur) {
+      return h("select", { "aria-label": "effort", disabled: true, title: "이 모델은 effort를 지원하지 않습니다." },
+        h("option", { value: "", selected: true }, "(이 모델은 effort 미지원)"));
+    }
     return h("select", { "aria-label": "effort", title: EFFORT_HELP, onchange: (e) => {
         const v = e.target.value;
         if (v === "__conflict") return;
@@ -2572,7 +2577,8 @@ function renderOrch(tname, t) {
   card.append(h("div", { class: "form" },
     frow(["종류 / 모델", markFor(opath + ".kind"), markFor(opath + ".model")], [kindSelect(o, TAB_CX, true), modelControl(o, (v) => setModel(o, v))],
       "판단이 중요하므로 큰 모델(opus 등)을 권합니다."),
-    hasEffort(o) ? frow(["effort", markFor(opath + ".effort")], effortControl(o), EFFORT_HELP) : null,
+    hasEffort(o) ? frow(["effort", markFor(opath + ".effort")], effortControl(o), effortHelp(o)) : null,
+    frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly", PERMS, TAB_CX, unatt !== "off"), permHelp(o, "readonly")),
     frow("프로젝트 목표",
       h("input", { value: o.goal || "", placeholder: "예: 로그인/결제 모듈 개발", "aria-label": "프로젝트 목표",
         onchange: (e) => { const v = e.target.value.trim(); if (v) o.goal = v; else delete o.goal; changed(); } }),
@@ -2580,7 +2586,7 @@ function renderOrch(tname, t) {
     frow("역할 상세 (prompt)", roleButton(oname),
       "orchestrator 자신의 일하는 방식을 씁니다. 작업자 분담표는 각 agent의 한 줄 역할로 자동으로 만들어집니다.")));
   // rarely changed settings stay folded; non-default values are summarized on the folded line
-  const changedBits = [o.primary_agent ? "주 agent " + o.primary_agent : null, o.permission && o.permission !== "readonly" ? "권한 " + o.permission : null,
+  const changedBits = [o.primary_agent ? "주 agent " + o.primary_agent : null,
     role !== "confirm" ? "역할 정책 " + role : null, unatt !== "off" ? "무인 모드 " + unatt : null, ...policySummary(t)].filter(Boolean);
   const pol = t.unattended_policy && typeof t.unattended_policy === "object" ? t.unattended_policy : {};
   const ppath = "tabs." + tname + ".unattended_policy";
@@ -2588,12 +2594,11 @@ function renderOrch(tname, t) {
   const fgOff = pol.flood_guard === false || pol.flood_guard === "off";
   const fgObj = pol.flood_guard && typeof pol.flood_guard === "object" ? pol.flood_guard : {};  // editable while off, just not in effect yet
   const adv = h("details", { class: "adv", open: S.adv.has(tname) },
-    h("summary", {}, "고급 설정 (권한 · 역할 정책 · 무인 모드)",
+    h("summary", {}, "고급 설정 (역할 정책 · 무인 모드)",
       h("span", { class: "advsum" }, changedBits.length ? "· " + changedBits.join(" · ") : "· 모두 기본값")),
     h("div", { class: "form" },
       o.kind === "opencode" ? frow(["주 agent", markFor(opath + ".primary_agent")], agentControl(o),
         "OMO가 있으면 Sisyphus 등, 없으면 build/plan. subagent나 없는 이름은 opencode가 기본 agent로 대체합니다.") : null,
-      frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly", PERMS, TAB_CX, unatt !== "off"), permHelp(o, "readonly")),
       frow(["역할 변경 정책", markFor("tabs." + tname + ".role_update")],
         h("select", { "aria-label": "역할 변경 정책", onchange: (e) => { t.role_update = e.target.value; changed(); } },
           ["confirm", "auto", "off"].map((v) => h("option", { value: v, selected: v === role }, v))),
