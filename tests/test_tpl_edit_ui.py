@@ -170,4 +170,6 @@ def test_policy_defaults_match_config_for_llm_retry():
     from herdr_ctl.config import DEFAULT_POLICY
     page = (Path(__file__).resolve().parent.parent / "src" / "herdr_ctl" / "ui_page.html").read_text()
     assert f"llm_retry_max: {DEFAULT_POLICY['llm_retry_max']}, llm_retry_interval: {int(DEFAULT_POLICY['llm_retry_interval'])}," in page
-    assert 'placeholder: "1m (기본)", "aria-label": "LLM 오류 재개 간격"' in page and 'placeholder: "10 (기본)"' in page
+    # the interval box is a number + unit select (default unit 초): its placeholder is the default in seconds
+    assert f'dflt: "s", range: DUR_RANGE.llm_retry_interval,\n          placeholder: "{int(DEFAULT_POLICY["llm_retry_interval"])}"' in page
+    assert 'placeholder: "10 (기본)"' in page

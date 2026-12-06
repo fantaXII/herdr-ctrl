@@ -125,6 +125,9 @@ table.agents td:nth-child(4) { width: 130px; } table.agents td:last-child { widt
 .issues li.error, .ilist li.error { color: var(--err); } .issues li.warning, .ilist li.warning { color: var(--warn); }
 .ilist ul { margin: 4px 0 0; padding-left: 18px; } .ilist li { overflow-wrap: anywhere; }
 .mark { cursor: help; margin-left: 4px; }
+.durfield { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.durfield input { width: 90px; flex: none; } .durfield select { width: auto; flex: none; }
+.durfield.bad input { border-color: var(--err); } .durerr { color: var(--err); }
 .notice { padding: 10px 12px; border-radius: 8px; background: var(--chip); margin-bottom: 12px; }
 .toast { position: fixed; right: 20px; top: 64px; background: var(--ink); color: var(--bg); padding: 8px 14px;
   border-radius: 8px; z-index: 20; max-width: 420px; }
@@ -2001,6 +2004,50 @@ function policyDuration(text) {  // "5m" stays text, bare digits become a number
   const v = String(text).trim();
   return v === "" ? undefined : /^\d+$/.test(v) ? Number(v) : v;
 }
+// Duration boxes: a number + a unit select, stored as "10m" / "90s" / "2h" (never a bare number = seconds). The ranges are config.py's
+// (tests/test_duration_fields.py pins them); a box shows a stored value in the largest unit that divides it evenly.
+const DUR_UNITS = { s: ["초", 1], m: ["분", 60], h: ["시간", 3600] };
+const DUR_RANGE = { answer_timeout: [10, 3600], answer_work_timeout: [60, 21600], flood_window: [10, 86400], llm_retry_interval: [10, 3600], stall_notice: [60, 21600], auto_for: [60, 86400] };
+function durHuman(sec) { return sec % 3600 === 0 ? sec / 3600 + "시간" : sec % 60 === 0 ? sec / 60 + "분" : sec + "초"; }
+function durParts(v, units, dflt) {  // stored value -> {n: text for the number box, unit}; units are listed small to large
+  if (v === undefined || v === null || v === "") return { n: "", unit: dflt };
+  const s = policySeconds(v);
+  if (!Number.isFinite(s)) return { n: String(v), unit: dflt };  // not a duration at all: show it as written, config.py says why
+  if (s === 0) return { n: "0", unit: dflt };
+  for (const u of [...units].reverse()) if (s % DUR_UNITS[u][1] === 0) return { n: String(s / DUR_UNITS[u][1]), unit: u };
+  return { n: String(s / DUR_UNITS[units[0]][1]), unit: units[0] };  // e.g. 90s in a minutes/hours box: 1.5 분 (flagged: not a whole number)
+}
+function durText(n, unit) {  // number box + unit -> the config.yaml text; an empty box = no key
+  const t = String(n).trim();
+  return t === "" ? undefined : t + unit;
+}
+function durError(n, unit, range) {  // "" = fine (or empty)
+  const t = String(n).trim();
+  if (t === "") return "";
+  if (!/^\d+$/.test(t)) return "⚠ 0 이상의 정수로 입력하세요";
+  const s = Number(t) * DUR_UNITS[unit][1];
+  return s >= range[0] && s <= range[1] ? "" : "⚠ " + durHuman(range[0]) + "~" + durHuman(range[1]) + " 사이로 입력하세요";
+}
+// o: {key (remembers the unit of an empty box), label, value, units, dflt, range, placeholder, commit(text|undefined), live(text|undefined, err), disabled, style}
+function durField(o) {
+  const mem = (S.durUnit = S.durUnit || {});
+  const p = durParts(o.value, o.units, mem[o.key] || o.dflt);
+  const err = h("span", { class: "durerr small" }, durError(p.n, p.unit, o.range));
+  const num = h("input", { type: "number", min: "0", step: "1", value: p.n, placeholder: o.placeholder, disabled: !!o.disabled, "aria-label": o.label });
+  const sel = h("select", { disabled: !!o.disabled, "aria-label": o.label + " 단위" },
+    o.units.map((u) => h("option", { value: u, selected: u === p.unit }, DUR_UNITS[u][0])));
+  const wrap = h("span", { class: "durfield" + (err.textContent ? " bad" : ""), style: o.style || "" }, num, sel, err);
+  const check = () => {
+    const e = durError(num.value, sel.value, o.range);
+    err.textContent = e; wrap.classList.toggle("bad", !!e);
+    if (o.live) o.live(durText(num.value, sel.value), e);
+  };
+  num.addEventListener("input", check);
+  num.addEventListener("change", () => { mem[o.key] = sel.value; check(); o.commit(durText(num.value, sel.value)); });
+  sel.addEventListener("change", () => { mem[o.key] = sel.value; check(); if (num.value.trim() !== "") o.commit(durText(num.value, sel.value)); });
+  if (o.live) o.live(durText(p.n, p.unit), err.textContent);
+  return wrap;
+}
 function policyCount(text) {
   const v = String(text).trim();
   return v === "" ? undefined : /^-?\d+$/.test(v) ? Number(v) : v;
@@ -2437,23 +2484,24 @@ function renderOrch(tname, t) {
             .map(([v, l]) => h("option", { value: v, selected: v === unatt }, l))),
         UNATTENDED_HELP[unatt] + " 여기서 고르는 값은 시작 기본 모드입니다. 실행 중에는 탭 화면의 [무인 모드]나 hctrl auto로 켜고 끕니다."),
       frow(["답변 대기 시간", markFor(ppath + ".answer_timeout")],
-        h("input", { value: pol.answer_timeout === undefined ? "" : String(pol.answer_timeout), placeholder: "10m (기본)", style: dimmed, "aria-label": "답변 대기 시간",
-          onchange: (e) => { setPolicy(t, "answer_timeout", policyDuration(e.target.value)); changed(); } }),
-        "질문이 생긴 뒤 orchestrator가 답하기까지 기다리는 시간입니다 (10초~1시간, 예: 300s, 10m). 넘기면 사용자에게 넘어갑니다. 비우면 기본값(10분)."),
+        durField({ key: ppath + ".answer_timeout", label: "답변 대기 시간", value: pol.answer_timeout, units: ["s", "m", "h"], dflt: "m", range: DUR_RANGE.answer_timeout,
+          placeholder: "10", style: dimmed, commit: (v) => { setPolicy(t, "answer_timeout", v); changed(); } }),
+        "질문이 생긴 뒤 orchestrator가 답하기까지 기다리는 시간입니다 (10초~1시간). 넘기면 사용자에게 넘어갑니다. 비우면 기본값(10분)."),
       frow(["지시 1회당 답변 상한", markFor(ppath + ".max_answers_per_ask")],
         h("input", { value: pol.max_answers_per_ask === undefined ? "" : String(pol.max_answers_per_ask), placeholder: "30 (기본)", inputmode: "numeric", style: dimmed, "aria-label": "지시 1회당 답변 상한",
           onchange: (e) => { setPolicy(t, "max_answers_per_ask", policyCount(e.target.value)); changed(); } }),
         "지시 한 번에 orchestrator가 대신 답할 수 있는 횟수 (0 이상의 정수). 비우면 기본값(30)."),
       frow(["답변 작성 시간", markFor(ppath + ".answer_work_timeout")],
-        h("input", { value: pol.answer_work_timeout === undefined ? "" : String(pol.answer_work_timeout), placeholder: "30m (기본)", style: dimmed, "aria-label": "답변 작성 시간",
-          onchange: (e) => { setPolicy(t, "answer_work_timeout", policyDuration(e.target.value)); changed(); } }),
+        durField({ key: ppath + ".answer_work_timeout", label: "답변 작성 시간", value: pol.answer_work_timeout, units: ["s", "m", "h"], dflt: "m", range: DUR_RANGE.answer_work_timeout,
+          placeholder: "30", style: dimmed, commit: (v) => { setPolicy(t, "answer_work_timeout", v); changed(); } }),
         "orchestrator가 질문을 확인한 뒤 답을 쓰는 데 주는 시간입니다 (1분~6시간). 느린 LLM을 위해 확인 대기보다 길게 둡니다. 비우면 기본값(30분)."),
       frow(["폭주 감지", markFor(ppath + ".flood_guard")],
         h("div", { class: "row small", style: dimmed + ";gap:6px;flex-wrap:wrap" },
           h("label", { class: "row small" }, h("input", { type: "checkbox", checked: fgOff, "aria-label": "폭주 감지 끄기",
             onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(e.target.checked, "", "")); changed(); } }), "끄기"),
-          h("input", { value: fgObj.window === undefined ? "" : String(fgObj.window), placeholder: "10m", disabled: fgOff, style: "width:70px", "aria-label": "폭주 감지 시간 창",
-            onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(false, e.target.value, fgObj.max === undefined ? "" : String(fgObj.max))); changed(); } }),
+          durField({ key: ppath + ".flood_window", label: "폭주 감지 시간 창", value: fgObj.window, units: ["s", "m", "h"], dflt: "m", range: DUR_RANGE.flood_window,
+            placeholder: "10", disabled: fgOff,
+            commit: (v) => { setPolicy(t, "flood_guard", policyFlood(false, v === undefined ? "" : v, fgObj.max === undefined ? "" : String(fgObj.max))); changed(); } }),
           "동안",
           h("input", { value: fgObj.max === undefined ? "" : String(fgObj.max), placeholder: "20", inputmode: "numeric", disabled: fgOff, style: "width:50px", "aria-label": "폭주 감지 횟수",
             onchange: (e) => { setPolicy(t, "flood_guard", policyFlood(false, fgObj.window === undefined ? "" : String(fgObj.window), e.target.value)); changed(); } }),
@@ -2464,16 +2512,16 @@ function renderOrch(tname, t) {
           onchange: (e) => { setPolicy(t, "llm_retry_max", policyCount(e.target.value)); changed(); } }),
         "작업 agent가 LLM 오류로 결과 없이 멈추면 '이어서 하라'고 다시 지시하는 최대 연속 횟수입니다 (0~20, 무인 모드와 관계없이 항상 적용). 재개 뒤 정상 진행되면 횟수는 0부터 다시 셉니다. 0이면 자동 재개 안 함. 인증 오류(401/403 등)는 재개하지 않습니다."),
       frow(["LLM 오류 재개 간격", markFor(ppath + ".llm_retry_interval")],
-        h("input", { value: pol.llm_retry_interval === undefined ? "" : String(pol.llm_retry_interval), placeholder: "1m (기본)", "aria-label": "LLM 오류 재개 간격",
-          onchange: (e) => { setPolicy(t, "llm_retry_interval", policyDuration(e.target.value)); changed(); } }),
-        "LLM 오류를 본 뒤 다시 지시하기까지 기다리는 시간입니다 (10초~1시간, 예: 1m, 90s). 매번 같은 간격입니다."),
+        durField({ key: ppath + ".llm_retry_interval", label: "LLM 오류 재개 간격", value: pol.llm_retry_interval, units: ["s", "m", "h"], dflt: "s", range: DUR_RANGE.llm_retry_interval,
+          placeholder: "60", commit: (v) => { setPolicy(t, "llm_retry_interval", v); changed(); } }),
+        "LLM 오류를 본 뒤 다시 지시하기까지 기다리는 시간입니다 (10초~1시간). 매번 같은 간격입니다."),
       frow(["LLM 오류 문구 추가", markFor(ppath + ".llm_error_patterns")],
         h("textarea", { rows: 2, placeholder: "한 줄에 하나 (화면 마지막 줄에 있으면 LLM 오류로 봄)", "aria-label": "LLM 오류 문구",
           onchange: (e) => { setPolicy(t, "llm_error_patterns", policyDeny(e.target.value)); changed(); } }, Array.isArray(pol.llm_error_patterns) ? pol.llm_error_patterns.join("\n") : ""),
         "기본 목록(API Error, overloaded, rate limit, 429, 5xx, 연결 오류 등)에 더할 회사 LLM 고유의 오류 문구입니다 (예: 접속자가 너무 많습니다)."),
       frow(["멈춤 의심 알림", markFor(ppath + ".stall_notice")],
-        h("input", { value: pol.stall_notice === undefined ? "" : String(pol.stall_notice), placeholder: "10m (기본)", "aria-label": "멈춤 의심 알림 시간",
-          onchange: (e) => { setPolicy(t, "stall_notice", policyDuration(e.target.value)); changed(); } }),
+        durField({ key: ppath + ".stall_notice", label: "멈춤 의심 알림 시간", value: pol.stall_notice, units: ["s", "m", "h"], dflt: "m", range: DUR_RANGE.stall_notice,
+          placeholder: "10", commit: (v) => { setPolicy(t, "stall_notice", v); changed(); } }),
         "agent가 working인데 화면이 이 시간 동안 그대로면 알림을 한 번 보냅니다 (1분~6시간). 자동으로 중단하거나 다시 지시하지 않습니다."),
       frow(["deny 목록", markFor(ppath + ".deny")],
         h("textarea", { rows: 3, placeholder: "한 줄에 하나", style: dimmed, "aria-label": "deny 목록",
@@ -2894,7 +2942,9 @@ function autoSummary(a) {
   return mode + " · " + rest + " · 폭주 감지 " + (a.flood_guard ? Math.round(a.flood_guard.window / 60) + "분 " + a.flood_guard.max + "회" : "꺼짐");
 }
 function autoDialog(tname) {
-  const o = { mode: "approve", basis: "time", preset: "1h", custom: "", answers: "30", steps: "20", flood: true };
+  const o = { mode: "approve", basis: "time", preset: "1h", custom: "", customErr: "", answers: "30", steps: "20", flood: true };
+  let go = null;  // the [켜기] button: off while the typed custom time is empty or out of range
+  const sync = () => { if (go) go.disabled = o.basis === "time" && o.preset === "custom" && (!o.custom || !!o.customErr); };
   const radio = (name, val, label, cur, set, hint) => h("label", { class: "opt" }, h("input", { type: "radio", name, checked: cur === val, onchange: () => { set(val); } }),
     h("b", {}, label), hint ? h("span", { class: "muted small" }, hint) : null);
   const body = h("div", {},
@@ -2902,16 +2952,17 @@ function autoDialog(tname) {
     radio("am", "questions", "answer", o.mode, (v) => { o.mode = v; }, "작업 agent의 질문에만 orchestrator가 대신 답합니다. 권한 승인은 사용자가 처리합니다."),
     radio("am", "approve", "approve", o.mode, (v) => { o.mode = v; }, "질문과 권한 승인 모두 orchestrator가 처리합니다 (안전장치에 걸리는 요청은 사용자에게)."),
     h("p", { class: "small" }, h("b", {}, "끝나는 기준 (하나만)")),
-    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", checked: true, onchange: () => { o.basis = "time"; } }), h("b", {}, "시간"),
-      h("select", { "aria-label": "시간", onchange: (e) => { o.preset = e.target.value; } },
+    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", checked: true, onchange: () => { o.basis = "time"; sync(); } }), h("b", {}, "시간"),
+      h("select", { "aria-label": "시간", onchange: (e) => { o.preset = e.target.value; sync(); } },
         [["1h", "1시간 (추천)"], ["3h", "3시간"], ["6h", "6시간"], ["custom", "직접 입력"]].map(([v, l]) => h("option", { value: v }, l))),
-      h("input", { placeholder: "예: 90m, 12h (최대 24h)", "aria-label": "직접 입력 시간", style: "width:170px", oninput: (e) => { o.custom = e.target.value; o.preset = "custom"; o.basis = "time"; } })),
-    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", onchange: () => { o.basis = "count"; } }), h("b", {}, "횟수"),
-      "답변", h("input", { value: o.answers, inputmode: "numeric", style: "width:60px", "aria-label": "답변 횟수", oninput: (e) => { o.answers = e.target.value; o.basis = "count"; } }), "회 ·",
-      "지시", h("input", { value: o.steps, inputmode: "numeric", style: "width:60px", "aria-label": "지시 횟수", oninput: (e) => { o.steps = e.target.value; o.basis = "count"; } }), "회",
+      durField({ key: "auto_for", label: "직접 입력 시간", value: undefined, units: ["m", "h"], dflt: "m", range: DUR_RANGE.auto_for, placeholder: "90",
+        commit: () => {}, live: (v, err) => { o.custom = v || ""; o.customErr = err; if (v) { o.preset = "custom"; o.basis = "time"; } sync(); } })),
+    h("label", { class: "opt" }, h("input", { type: "radio", name: "ab", onchange: () => { o.basis = "count"; sync(); } }), h("b", {}, "횟수"),
+      "답변", h("input", { value: o.answers, inputmode: "numeric", style: "width:60px", "aria-label": "답변 횟수", oninput: (e) => { o.answers = e.target.value; o.basis = "count"; sync(); } }), "회 ·",
+      "지시", h("input", { value: o.steps, inputmode: "numeric", style: "width:60px", "aria-label": "지시 횟수", oninput: (e) => { o.steps = e.target.value; o.basis = "count"; sync(); } }), "회",
       h("span", { class: "muted small" }, "둘 중 하나를 다 쓰면 끝납니다. 시간 제한은 없고 안전 상한 24시간만 있습니다.")),
     h("label", { class: "row small" }, h("input", { type: "checkbox", checked: true, onchange: (e) => { o.flood = e.target.checked; } }), "폭주 감지 켜기 (이번 구간)"));
-  opDialog("탭 '" + tname + "' 무인 모드 켜기", body, h("button", { class: "primary", onclick: async (e) => {
+  go = h("button", { class: "primary", onclick: async (e) => {
     const req = { mode: o.mode === "questions" ? "answer" : "approve", flood_guard: o.flood };
     if (o.basis === "time") req.for = o.preset === "custom" ? o.custom.trim() : o.preset;
     else { const a = Number(o.answers), st = Number(o.steps);
@@ -2920,7 +2971,8 @@ function autoDialog(tname) {
     e.target.disabled = true;
     try { const res = await tabOp(tname, "auto-on", req); $("tabOpDialog").close(); S.live = { running: res.running, tabs: res.tabs }; toast("무인 모드를 켰습니다"); render(); }
     catch (err) { toast(err.message); e.target.disabled = false; }
-  } }, "켜기"));
+  } }, "켜기");
+  opDialog("탭 '" + tname + "' 무인 모드 켜기", body, go);
 }
 async function autoOff(tname) {
   if (!confirm("무인 모드를 끄고 대기 중인 질문을 사용자에게 넘길까요?")) return;
