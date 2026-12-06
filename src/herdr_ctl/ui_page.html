@@ -1837,6 +1837,54 @@ function ocModelPlan(a) {  // a: {value, listed, typing, status, fresh, autoStar
   const pending = a.status === "loading" || (!a.fresh && !a.autoDone);
   return { pending, auto: pending && a.status !== "loading" && !a.autoStarted, warn: !pending, failed: false };
 }
+// claude / agy --effort: unset follows the CLI's own setting
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const EFFORT_HELP = "claude·agy의 추론 노력 수준(--effort)입니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 비우면 그 CLI의 설정을 따릅니다.";
+const AGY_EFFORT_RE = /^(.+)-(low|medium|high|xhigh|max)$/i;
+const AGY_LABEL_EFFORT_RE = /\s*\((low|medium|high|xhigh|max)\)\s*$/i;
+function agyModelGroups(list) {
+  const map = new Map();
+  for (const [id, rawLabel] of list || []) {
+    const m = AGY_EFFORT_RE.exec(id);
+    if (m) {
+      const base = m[1], eff = m[2].toLowerCase();
+      let g = map.get(base);
+      if (!g) {
+        const label = (rawLabel || "").replace(AGY_LABEL_EFFORT_RE, "").trim() || base;
+        g = { base, label, variants: {}, levels: [] };
+        map.set(base, g);
+      }
+      g.variants[eff] = id;
+    } else {
+      let g = map.get(id);
+      if (!g) {
+        g = { base: id, label: rawLabel || id, variants: {}, levels: [] };
+        map.set(id, g);
+      }
+    }
+  }
+  for (const g of map.values()) g.levels = EFFORTS.filter((e) => e in g.variants);
+  return [...map.values()];
+}
+function agyModelState(spec, groups) {
+  const value = spec.model || "";
+  if (!value) return { group: null, base: "", effort: spec.effort || "", known: true, levels: EFFORTS, conflict: false };
+  for (const g of groups) {
+    if (g.base === value) {
+      return { group: g, base: g.base, effort: spec.effort || "", known: true, levels: g.levels, conflict: false };
+    }
+    for (const [eff, vid] of Object.entries(g.variants)) {
+      if (vid === value) {
+        const conflict = !!(spec.effort && spec.effort !== eff);
+        return { group: g, base: g.base, effort: conflict ? spec.effort : eff, known: true, levels: g.levels, conflict };
+      }
+    }
+  }
+  const sm = AGY_EFFORT_RE.exec(value);
+  const suffixEff = sm ? sm[2].toLowerCase() : "";
+  const conflict = !!(suffixEff && spec.effort && spec.effort !== suffixEff);
+  return { group: null, base: "", effort: spec.effort || "", known: false, levels: suffixEff ? [] : EFFORTS, conflict };
+}
 function modelControl(spec, onChange, cx = TAB_CX) {
   const kind = spec.kind || "claude";
   const value = spec.model || "";
@@ -1899,29 +1947,65 @@ function modelControl(spec, onChange, cx = TAB_CX) {
     return h("div", { class: "row" }, provSel, modelSel, st === "loading" ? note : reload);
   }
   if (kind === "agy") {
-    const list = S.models.agy || [];  // [[id, label], ...] from `agy models`
-    const known = list.some(([id]) => id === value);
-    if (!list.length || typing.has(spec) || (value && !known)) {
-      const loading = S.models.agy_status === "loading" && !list.length;
-      const box = textBox("agy 모델 ID (agy models)", list.length > 0);
+    const groups = agyModelGroups(S.models.agy || []);  // grouped by base model from `agy models`
+    const st = agyModelState(spec, groups);
+    if (!groups.length || typing.has(spec) || (value && !st.known)) {
+      const loading = S.models.agy_status === "loading" && !groups.length;
+      const box = textBox("agy 모델 ID (agy models)", groups.length > 0);
       return loading ? h("div", {}, box, h("span", { class: "muted small" }, "모델 목록 불러오는 중…")) : box;
     }
-    return h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
+    return h("select", { "aria-label": "모델", onchange: (e) => {
+        const v = e.target.value;
+        if (v === "__custom") { typing.add(spec); cx.changed(); return; }
+        if (!v) { onChange(undefined); return; }
+        const g = groups.find((x) => x.base === v);
+        if (g) {
+          const eff = st.effort;
+          delete spec.effort;
+          onChange(eff && g.variants[eff] ? g.variants[eff] : g.base);
+        } else {
+          onChange(v);
+        }
+      } },
       h("option", { value: "" }, "(기본)"),
-      list.map(([id, label]) => h("option", { value: id, selected: id === value, title: id }, label ? label + " — " + id : id)),
+      groups.map((g) => h("option", { value: g.base, selected: g.base === st.base, title: g.base }, g.label)),
       h("option", { value: "__custom" }, "직접 입력…"));
   }
   return textBox("모델 (선택)", false);
 }
-// claude --effort: unset follows claude's own setting
-const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const EFFORT_HELP = "claude·agy의 추론 노력 수준(--effort)입니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 비우면 그 CLI의 설정을 따릅니다.";
 // kinds that take --effort
-const hasEffort = (spec) => ["claude", "agy"].includes(spec.kind || "claude");
+function hasEffort(spec) {
+  const k = spec.kind || "claude";
+  if (k === "claude") return true;
+  if (k !== "agy") return false;
+  if (spec.effort) return true;  // keep a configured value visible so it can be cleared or fixed
+  const groups = agyModelGroups(S.models && S.models.agy);
+  return agyModelState(spec, groups).levels.length > 0;
+}
 function effortControl(spec, cx = TAB_CX) {
+  const kind = spec.kind || "claude";
+  if (kind === "agy") {
+    const groups = agyModelGroups(S.models && S.models.agy);
+    const st = agyModelState(spec, groups);
+    const cur = st.effort;
+    return h("select", { "aria-label": "effort", title: EFFORT_HELP, onchange: (e) => {
+        const v = e.target.value;
+        if (v === "__conflict") return;
+        if (st.group && st.group.levels.length) {
+          spec.model = v && st.group.variants[v] ? st.group.variants[v] : st.group.base;
+          delete spec.effort;
+        } else {
+          if (v) spec.effort = v; else delete spec.effort;
+        }
+        cx.changed(); } },
+      h("option", { value: "", selected: !cur }, "(기본: agy 설정)"),
+      st.levels.map((v) => h("option", { value: v, selected: !st.conflict && v === cur }, v)),
+      st.conflict ? h("option", { value: "__conflict", selected: true }, cur + " (모델과 충돌)")
+        : cur && !st.levels.includes(cur) ? h("option", { value: cur, selected: true }, cur + " (지원 안 함)") : null);
+  }
   return h("select", { "aria-label": "effort", title: EFFORT_HELP, onchange: (e) => {
       if (e.target.value) spec.effort = e.target.value; else delete spec.effort; cx.changed(); } },
-    h("option", { value: "" }, "(기본: " + (spec.kind || "claude") + " 설정)"),
+    h("option", { value: "" }, "(기본: " + kind + " 설정)"),
     EFFORTS.map((v) => h("option", { value: v, selected: v === spec.effort }, v)),
     spec.effort && !EFFORTS.includes(spec.effort) ? h("option", { value: spec.effort, selected: true }, spec.effort + " (지원 안 함)") : null);
 }

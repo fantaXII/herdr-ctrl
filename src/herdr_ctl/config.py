@@ -350,6 +350,12 @@ class _Checker:
         elif effort and kind not in ("claude", "agy", None):  # kind unset: the UI reads it as claude
             self.warn(f"{path}.effort", "claude, agy 전용 설정이라 적용되지 않습니다")
             effort = None
+        elif effort and kind == "agy" and model:
+            m_eff = re.search(rf"-({'|'.join(EFFORTS)})$", model, re.I)
+            if m_eff and m_eff.group(1).lower() != effort:
+                self.err(f"{path}.effort",
+                         f"model '{model}'에 이미 effort('{m_eff.group(1).lower()}')가 포함되어 있어 "
+                         f"effort '{effort}'와 충돌합니다 (model을 기본 이름 또는 일치하는 값으로 맞추거나 effort를 비우세요)")
         role_file = self.text(data, "role_file", path)
         if role_file and not self.inside_root(role_file):
             self.err(f"{path}.role_file", f"프로젝트 폴더 안의 경로여야 합니다: {role_file}")

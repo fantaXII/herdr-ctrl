@@ -114,9 +114,22 @@ def test_effort_and_model_are_accepted_and_bad_effort_is_an_error():
         tabs:
           T:
             orchestrator: none
-            agents: { a: { kind: agy, model: gemini-4-neon-high, effort: xhigh } }
+            agents:
+              a: { kind: agy, model: gemini-4-neon, effort: xhigh }
+              b: { kind: agy, model: gemini-4-neon-high, effort: high }
         """)
-    assert not issues and cfg.member("a").effort == "xhigh" and cfg.member("a").model == "gemini-4-neon-high"
+    assert not issues
+    assert cfg.member("a").effort == "xhigh" and cfg.member("a").model == "gemini-4-neon"
+    assert cfg.member("b").effort == "high" and cfg.member("b").model == "gemini-4-neon-high"
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, model: gemini-4-neon-high, effort: low } }
+        """)
+    errs = errors(issues)
+    assert [i.path for i in errs] == ["tabs.T.agents.a.effort"] and "충돌" in errs[0].message
     _, issues = cfg_check("""
         session: s
         tabs:
@@ -479,8 +492,12 @@ def test_injected_opencode_loader_means_no_real_agy():
 from test_duration_fields import FAKE  # noqa: E402
 from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
 
-PAGE_JS = "".join(piece(n) for n in ("PERMS", "permModes", "hasEffort", "kindSelect")) + FAKE + \
-    "const typing = new Set(); const TAB_CX = { changed() {} }; S.models = { kinds: ['claude', 'opencode', 'agy'] }; S.ocMajor = 2;"
+PAGE_JS = "".join(piece(n) for n in (
+    "PERMS", "permModes", "EFFORTS", "EFFORT_HELP", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
+    "agyModelGroups", "agyModelState", "hasEffort", "modelControl", "effortControl", "kindSelect",
+)) + FAKE + \
+    "const typing = new Set(); const TAB_CX = { changed() {} }; " \
+    "S.models = { kinds: ['claude', 'opencode', 'agy'], claude: ['opus', 'sonnet', 'haiku'] }; S.ocMajor = 2;"
 
 
 @needs_node
@@ -522,6 +539,93 @@ def test_switching_away_from_agy_drops_effort_for_kinds_without_it():
 def test_page_has_the_agy_pieces():
     from test_tpl_edit_ui import SRC
     assert 'kind === "agy"' in SRC and "agy_status" in SRC and "hasEffort(" in SRC and "AGY_PERM_HELP" in SRC
+
+
+AGY_MODEL_FIXTURE = [
+    ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+    ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+    ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
+    ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+    ["gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"],
+    ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
+    ["gemini-4-carbon-low", "Gemini 4 Carbon (Low)"],
+    ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+    ["claude-opus-5-5-low", "Claude Opus 5.5 (Low)"],
+    ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
+]
+
+
+@needs_node
+def test_agy_model_groups_and_effort_separation():
+    js = PAGE_JS + f"S.models.agy = {json.dumps(AGY_MODEL_FIXTURE)};" + r"""
+    const groups = agyModelGroups(S.models.agy);
+    const out = { groups: groups.map((g) => ({ base: g.base, label: g.label, levels: g.levels })) };
+
+    // 1. select base model, then effort -> variant ID stored in model, no spec.effort
+    const s1 = { kind: 'agy' };
+    const m1 = modelControl(s1, (v) => { if (v === undefined) delete s1.model; else s1.model = v; });
+    m1.props.onchange({ target: { value: 'gemini-4-neon' } });
+    const e1 = effortControl(s1);
+    e1.props.onchange({ target: { value: 'high' } });
+    out.pick = { ...s1 };
+
+    // 2. pick "(기본: agy 설정)" -> base model ID, no spec.effort
+    const e1b = effortControl(s1);
+    e1b.props.onchange({ target: { value: '' } });
+    out.clearEffort = { ...s1 };
+
+    // 3. switch from neon-low to carbon -> preserves supported 'low'
+    const s2 = { kind: 'agy', model: 'gemini-4-neon-low' };
+    modelControl(s2, (v) => { if (v === undefined) delete s2.model; else s2.model = v; })
+      .props.onchange({ target: { value: 'gemini-4-carbon' } });
+    out.switchKeep = { ...s2 };
+
+    // 4. switch from neon-xhigh to carbon -> drops unsupported 'xhigh'
+    const s3 = { kind: 'agy', model: 'gemini-4-neon-xhigh' };
+    modelControl(s3, (v) => { if (v === undefined) delete s3.model; else s3.model = v; })
+      .props.onchange({ target: { value: 'gemini-4-carbon' } });
+    out.switchDrop = { ...s3 };
+
+    // 5. orchestrator model has no effort; hand-edited effort stays visible until cleared
+    const s4 = { kind: 'agy', model: 'gemini-4-neon-high' };
+    modelControl(s4, (v) => { if (v === undefined) delete s4.model; else s4.model = v; })
+      .props.onchange({ target: { value: 'gemini-pro-orchestrator' } });
+    out.orchAfterSwitch = { ...s4, hasEffort: hasEffort(s4) };
+    const s4bad = { kind: 'agy', model: 'gemini-pro-orchestrator', effort: 'low' };
+    const e4bad = effortControl(s4bad);
+    out.orchBad = { hasEffort: hasEffort(s4bad), opts: e4bad.kids.flat().filter(Boolean).map((k) => [k.props.value, k.textContent, !!k.props.selected]) };
+
+    // 6. conflicting model + effort shows __conflict and resolves when effort is picked
+    const s5 = { kind: 'agy', model: 'gemini-4-neon-high', effort: 'low' };
+    const e5 = effortControl(s5);
+    out.conflictOpts = e5.kids.flat().filter(Boolean).map((k) => [k.props.value, k.textContent, !!k.props.selected]);
+    e5.props.onchange({ target: { value: 'low' } });
+    out.conflictResolved = { ...s5 };
+
+    // 7. claude model/effort controls keep separate fields
+    const sc = { kind: 'claude', model: 'opus', effort: 'high' };
+    effortControl(sc).props.onchange({ target: { value: 'max' } });
+    out.claude = { ...sc, hasEffort: hasEffort(sc) };
+
+    console.log(JSON.stringify(out));
+    """
+    r = node(js)
+    assert r["groups"] == [
+        {"base": "gemini-4-neon", "label": "Gemini 4 Neon", "levels": ["low", "medium", "high", "xhigh"]},
+        {"base": "gemini-4-carbon", "label": "Gemini 4 Carbon", "levels": ["low", "medium", "high"]},
+        {"base": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)", "levels": []},
+        {"base": "claude-opus-5-5", "label": "Claude Opus 5.5", "levels": ["low", "high"]},
+    ]
+    assert r["pick"] == {"kind": "agy", "model": "gemini-4-neon-high"}
+    assert r["clearEffort"] == {"kind": "agy", "model": "gemini-4-neon"}
+    assert r["switchKeep"] == {"kind": "agy", "model": "gemini-4-carbon-low"}
+    assert r["switchDrop"] == {"kind": "agy", "model": "gemini-4-carbon"}
+    assert r["orchAfterSwitch"] == {"kind": "agy", "model": "gemini-pro-orchestrator", "hasEffort": False}
+    assert r["orchBad"]["hasEffort"] is True
+    assert ["low", "low (지원 안 함)", True] in r["orchBad"]["opts"]
+    assert ["__conflict", "low (모델과 충돌)", True] in r["conflictOpts"]
+    assert r["conflictResolved"] == {"kind": "agy", "model": "gemini-4-neon-low"}
+    assert r["claude"] == {"kind": "claude", "model": "opus", "effort": "max", "hasEffort": True}
 
 
 # ------------------------------------------------------------------ B1: the herdr integration of agy is called antigravity-cli
