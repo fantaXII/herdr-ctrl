@@ -57,6 +57,9 @@ def input_has_text(kind: str, screen: str) -> bool:
     """True when the TUI's input box holds text the user typed and did not send (a resume typed now would be appended to
     it and sent along). False for an empty box and whenever the box cannot be found: then nothing is assumed."""
     from .progress import BORDER_RE
+    if kind == "agy":
+        from . import agy
+        return agy.input_has_text(screen)
     lines = screen.splitlines()
     if kind == "opencode":
         # the box is the block of `┃` lines that ends with the `<agent> · <model> <provider>` line; the placeholder is `Ask anything…`
@@ -132,6 +135,10 @@ class OrchResumer:
         if status not in READY:
             return None
         screen = self.h.pane_read(pane, lines=80)
+        if o.kind == "agy":  # agy retries by itself; only an answer no retry changes (quota / usage limit) is told to the user
+            from .agy import screen_limit
+            line = screen_limit(screen)
+            return None if line is None else ("limit", line, screen, None)
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
         return None if hit is None else (hit[0], hit[1], screen, None)
 
@@ -161,6 +168,14 @@ class OrchResumer:
         dig = screen_digest(screen, o.kind or "claude")
         if (ts is not None and ts <= s["consumed_ts"]) or (ts is None and s["consumed_flag"]):
             s["pending"], s["settle"] = None, None  # this very error was already given up on because of user activity: only a NEW one counts
+            return
+        if kind == "limit":
+            if not s["auth_told"]:
+                s["auth_told"] = True
+                from .runner import LLM_LIMIT_MSG
+                ua.audit(self.project, "llm_limit", who, role="orchestrator", reason=reason[:200])
+                self.h.notify("LLM 사용 한도", f"orchestrator '{o.name}': {reason[:160]} — 사용자 확인이 필요합니다")
+                said.append(f"[hctrl watch] orchestrator '{o.name}': {LLM_LIMIT_MSG} ({reason[:100]})")
             return
         if kind == "auth":
             if not s["auth_told"]:

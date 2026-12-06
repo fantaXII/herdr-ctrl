@@ -381,14 +381,20 @@ def _auto_on_lines(project, orch) -> list[str]:
         from .ocadapter import adapter_for
         if adapter_for(project) is None:
             why = "(opencode 버전이 지원되지 않아 확인창을 띄울 수 없음)"
+    elif kind == "agy":
+        why = "(agy에는 hctrl auto on 앞에 확인창을 두는 장치가 없음)"
     elif kind != "claude":
         why = "(claude가 아니라 확인창을 띄울 수 없음)"
     if why is None and orch.permission == "auto":
         why = "(권한이 auto라 확인창 없이 실행되는 우회 형태가 허용될 수 있음)"
     if why is not None:
-        return ["- 이 orchestrator는 `hctrl auto on`이 거부됩니다 " + why + ". "
-                "사용자가 \"무인 모드로 해줘\"라고 하면 `/hctrl:auto`가 아니라 \"UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on approve --for 6h`로 "
-                "켜세요\"라고 안내하세요. 직접 켜려고 시도하거나 다른 형태의 명령으로 우회하지 않습니다."]
+        out = ["- 이 orchestrator는 `hctrl auto on`이 거부됩니다 " + why + ". "
+               "사용자가 \"무인 모드로 해줘\"라고 하면 `/hctrl:auto`가 아니라 \"UI의 탭 화면 [무인 모드 켜기]나 터미널의 `hctrl auto on approve --for 6h`로 "
+               "켜세요\"라고 안내하세요. 직접 켜려고 시도하거나 다른 형태의 명령으로 우회하지 않습니다."]
+        if kind == "agy":
+            out.append("- 승인 화면(`Requesting permission for: …`)이 뜨면 사용자가 처리합니다. 번호 3(`Persist to settings.json`: 규칙을 사용자 설정에 영구 저장)은 "
+                       "고르지 마세요. 다른 쉘 명령은 승인 화면이 뜨고, 파일 쓰기는 거부됩니다. 파일은 작업 agent에게 맡기세요.")
+        return out
     if kind == "opencode":
         from .ocadapter import is_v2
         if is_v2(project):  # 2.x has no /hctrl:auto: the session's ask rule is the confirmation dialog

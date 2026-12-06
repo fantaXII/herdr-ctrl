@@ -31,6 +31,14 @@ AGENT_KINDS = (
 
 READY_STATES = ("idle", "done")
 
+# `herdr integration status` lists integrations under their own names: the same as the agent kind, except for these
+# (compared on herdr 0.9.5: every listed integration is also an `agent start --kind` value but antigravity-cli, whose kind is agy)
+INTEGRATION_NAMES = {"agy": "antigravity-cli"}
+
+
+def integration_name(kind: str) -> str:
+    return INTEGRATION_NAMES.get(kind, kind)
+
 
 # herdr errors that mean a prompt was never delivered: waiting for its result would be pointless.
 # Anything else (agent_prompt_stalled, timeout, cli_failed, a killed `herdr agent prompt`, unknown codes) may

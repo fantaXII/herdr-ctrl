@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 import yaml
 
-from .herdr import AGENT_KINDS
+from .herdr import AGENT_KINDS, integration_name
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 TAB_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$")  # "1", "2" are fine tab ids
@@ -50,6 +50,9 @@ DEFAULT_POLICY = {"answer_timeout": 600.0, "max_answers_per_ask": 30, "deny": []
 # args that collide with what hctrl itself passes (permission flags, injected hook settings)
 # opencode 1.x: --agent / --auto come from primary_agent / permission (2.x: the session, see oc2.py)
 OPENCODE_MANAGED_ARGS = ("--agent", "--auto")
+AGY_WORK_PERMISSIONS = ("edit", "auto", "bypass")  # agy: --mode accept-edits / auto, --dangerously-skip-permissions (agy.py)
+AGY_ORCH_PERMISSIONS = ("readonly", "edit", "auto", "bypass")  # readonly: accept-edits + allow command(hctrl) / deny write_file(*)
+AGY_MANAGED_ARGS = ("--mode", "--settings", "--model", "--effort", "--conversation", "--resume", "-r")
 MANAGED_ARGS = ("--permission-mode", "--allowedTools", "--allowed-tools", "--disallowedTools",
                 "--disallowed-tools", "--settings")
 DEFAULT_ROLES = ["구현", "테스트 작성", "리뷰", "보조"]
@@ -269,12 +272,20 @@ class _Checker:
         else:
             if not self.which(kind):
                 self.warn(f"{path}.kind", f"'{kind}' 실행 파일이 PATH에 없습니다")
-            if self.integrations is not None and self.integrations.get(kind) != "current":
+            if self.integrations is not None and self.integrations.get(integration_name(kind)) != "current":
                 self.warn(f"{path}.kind",
-                          f"herdr '{kind}' 연동이 설치되지 않았습니다 (herdr integration install {kind})")
+                          f"herdr '{integration_name(kind)}' 연동이 설치되지 않았습니다 (herdr integration install {integration_name(kind)})")
         perm = data.get("permission", "readonly" if mtype == "orch" else "edit")
         if perm not in PERMISSIONS:
             self.err(f"{path}.permission", f"'{perm}' 대신 {'/'.join(PERMISSIONS)} 중 하나")
+        elif kind == "agy" and perm not in (AGY_ORCH_PERMISSIONS if mtype == "orch" else AGY_WORK_PERMISSIONS):
+            # agy has no mode that asks for everything: --mode takes accept-edits / auto / plan only
+            ok = AGY_ORCH_PERMISSIONS if mtype == "orch" else AGY_WORK_PERMISSIONS
+            self.err(f"{path}.permission", f"agy에는 '{perm}'에 해당하는 시작 모드가 없습니다. {'/'.join(ok)} 중 하나를 쓰세요 "
+                                           "(edit = 파일 수정은 자동, 그 밖의 명령은 승인 요청)")
+        elif perm == "bypass" and kind == "agy":
+            self.warn(f"{path}.permission", "bypass: agy가 모든 권한 확인을 건너뜁니다 (--dangerously-skip-permissions). "
+                                            "작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행합니다")
         elif perm == "bypass" and mtype == "orch" and kind == "claude":
             # allowed (outside unattended tabs, checked per tab), but it lifts the orchestrator's guard rails
             self.warn(f"{path}.permission", "bypass: orchestrator가 승인 없이 코드를 고치고 명령을 실행합니다. "
@@ -301,6 +312,10 @@ class _Checker:
             elif kind == "opencode" and str(a).split("=", 1)[0] in OPENCODE_MANAGED_ARGS:
                 self.warn(f"{path}.args", f"'{a}'는 hctrl이 primary_agent / permission 값으로 직접 지정하는 옵션이라 "
                                           "충돌합니다. primary_agent / permission 값을 쓰세요")
+            elif kind == "agy" and str(a).split("=", 1)[0] in AGY_MANAGED_ARGS \
+                    and (str(a).split("=", 1)[0] not in ("--model", "--effort") or data.get(str(a).split("=", 1)[0][2:])):
+                self.warn(f"{path}.args", f"'{a}'는 hctrl이 permission / model / effort 값이나 이어가기로 직접 지정하는 옵션이라 "
+                                          "충돌합니다. 해당 값을 쓰세요")
             elif kind == "claude" and str(a).split("=", 1)[0] == "--effort" and data.get("effort"):
                 self.warn(f"{path}.args", f"'{a}'와 effort 값이 겹칩니다. effort 값만 쓰세요")
             elif kind == "claude" and str(a).split("=", 1)[0] in MANAGED_ARGS:
@@ -312,7 +327,7 @@ class _Checker:
             model = None
         if model and kind == "opencode" and "/" not in model:
             self.warn(f"{path}.model", f"opencode 모델은 '제공자/모델' 형식입니다 (현재 '{model}')")
-        if model and kind not in ("claude", "opencode", None) and kind in AGENT_KINDS:
+        if model and kind not in ("claude", "opencode", "agy", None) and kind in AGENT_KINDS:
             self.warn(f"{path}.model", f"'{kind}'의 모델 옵션 매핑을 모릅니다. args로 직접 지정하세요")
         primary = self.text(data, "primary_agent", path)
         if primary is not None and not primary.strip():
@@ -332,8 +347,8 @@ class _Checker:
         if effort and effort not in EFFORTS:
             self.err(f"{path}.effort", f"{' | '.join(EFFORTS)} 중 하나여야 합니다 (현재 '{effort}')")
             effort = None
-        elif effort and kind not in ("claude", None):  # kind unset: the UI reads it as claude
-            self.warn(f"{path}.effort", "claude 전용 설정이라 적용되지 않습니다")
+        elif effort and kind not in ("claude", "agy", None):  # kind unset: the UI reads it as claude
+            self.warn(f"{path}.effort", "claude, agy 전용 설정이라 적용되지 않습니다")
             effort = None
         role_file = self.text(data, "role_file", path)
         if role_file and not self.inside_root(role_file):
@@ -477,7 +492,11 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                 c.err(f"{tpath}.orchestrator.permission",
                       "무인 모드 탭의 orchestrator에는 opencode auto(1.x는 --auto, 2.x는 모두 허용 규칙)를 쓸 수 없습니다 (승인 창이 뜨지 않음)")
             for m in agents:
-                if m.kind and m.kind not in ("claude", "opencode"):  # opencode: depends on its version (hctrl check)
+                if m.kind == "agy":
+                    c.warn(f"{tpath}.agents.{m.name}",
+                           "agy의 무인 자동 응답(질문·승인)은 아직 지원하지 않습니다. 이 agent의 질문/승인은 사용자에게 넘어가고, "
+                           "orchestrator가 대신 답하지 않습니다")
+                elif m.kind and m.kind not in ("claude", "opencode"):  # opencode: depends on its version (hctrl check)
                     c.warn(f"{tpath}.agents.{m.name}",
                            f"'{m.kind}'는 무인 응답을 지원하지 않습니다. 이 agent의 질문/승인은 사용자에게 넘어갑니다")
         policy = dict(DEFAULT_POLICY, deny=[], flood_guard=dict(DEFAULT_FLOOD_GUARD), llm_error_patterns=[])
@@ -766,6 +785,10 @@ def agent_args(m: Member, system_prompt_file: Path | None = None,
     model, agent and permission live in its session (oc2.py), and its TUI refuses -m / --agent."""
     if opencode_v2 and m.kind == "opencode":
         return list(m.args)
+    if m.kind == "agy":
+        from . import agy
+        args = (["--model", m.model] if m.model else []) + (["--effort", m.effort] if m.effort else []) + list(m.args)
+        return args + agy.permission_args(m.permission, m.type)
     args: list[str] = []
     if m.model:
         if m.kind == "claude":

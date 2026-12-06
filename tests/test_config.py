@@ -155,7 +155,7 @@ def test_effort_values_and_kind():
     cfg, issues = check(SAMPLE.replace('role: "구현" }', 'effort: extreme, role: "구현" }'))
     assert any(i.level == "error" and i.path.endswith("x1.effort") for i in issues)
     cfg, issues = check(SAMPLE.replace('role: "테스트" }', 'effort: high, role: "테스트" }'))
-    assert any(i.level == "warning" and i.path.endswith("x2.effort") and "claude 전용" in i.message for i in issues)
+    assert any(i.level == "warning" and i.path.endswith("x2.effort") and "claude, agy 전용" in i.message for i in issues)
     assert "--effort" not in agent_args(cfg.member("x2"))
     cfg, issues = check(SAMPLE.replace('role: "구현" }', 'effort: low, args: ["--effort", "max"], role: "구현" }'))
     assert any(i.path.endswith("x1.args") and "effort" in i.message for i in issues)

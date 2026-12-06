@@ -1,0 +1,665 @@
+"""agy (Google Antigravity CLI) support, step 1: start flags, validation, resume, restore detection, trust screen,
+quota messages, the orchestrator's last typed prompt and input box, the settings page."""
+import json
+import textwrap
+
+import pytest
+
+from conftest import always_found, make_ctx, make_project
+from herdr_ctl import agy
+from herdr_ctl import orchestrator as orch_mod
+from herdr_ctl import orchresume, runner
+from herdr_ctl import unattended as ua
+from herdr_ctl.config import agent_args, check_data
+from herdr_ctl.up import fingerprint, launched_without_hctrl, resume_args, resume_id, up
+from test_llm_progress import erring, run_one, audit_rows  # noqa: F401
+from test_unattended import actx, cli_env  # noqa: F401  (the claude/opencode project of the shared runner fixtures)
+
+CFG = """
+session: agyS
+tabs:
+  T:
+    orchestrator: { kind: agy, model: gemini-4-neon-high, effort: high }
+    agents:
+      a1: { kind: agy, permission: auto, model: claude-sonnet-5-5-low, effort: low }
+      a2: { kind: agy }
+      a3: { kind: agy, permission: bypass }
+      a4: { kind: agy, permission: edit, args: ["--add-dir", "/tmp/x"] }
+"""
+SETTINGS = '{"permissions":{"allow":["command(hctrl)"],"deny":["write_file(*)"]}}'
+
+
+@pytest.fixture
+def agyctx(tmp_path):
+    ctx = make_ctx(make_project(tmp_path, CFG, name="agyP"))
+    return ctx
+
+
+def cfg_check(tab_yaml: str):
+    import yaml
+    return check_data(yaml.safe_load(textwrap.dedent(tab_yaml)), which=always_found)
+
+
+def errors(issues):
+    return [i for i in issues if i.level == "error"]
+
+
+# ------------------------------------------------------------------ start flags
+def test_start_flags_per_permission_model_and_effort(agyctx):
+    m = agyctx.cfg.member
+    assert agent_args(m("a1")) == ["--model", "claude-sonnet-5-5-low", "--effort", "low", "--mode", "auto"]
+    assert agent_args(m("a2")) == ["--mode", "accept-edits"]  # the work agent default is edit
+    assert agent_args(m("a3")) == ["--dangerously-skip-permissions"]
+    assert agent_args(m("a4")) == ["--add-dir", "/tmp/x", "--mode", "accept-edits"]  # the user's args stay, flags last
+
+
+def test_orchestrator_readonly_is_accept_edits_with_the_allow_hctrl_deny_write_settings(agyctx):
+    o = agyctx.cfg.member("T-orch") or next(x for x in agyctx.cfg.tab("T").members if x.type == "orch")
+    assert o.permission == "readonly"
+    args = agent_args(o)
+    assert args == ["--model", "gemini-4-neon-high", "--effort", "high", "--mode", "accept-edits", "--settings", SETTINGS]
+    assert json.loads(args[-1]) == {"permissions": {"allow": ["command(hctrl)"], "deny": ["write_file(*)"]}}
+
+
+@pytest.mark.parametrize("perm,want", [("edit", ["--mode", "accept-edits"]), ("auto", ["--mode", "auto"]),
+                                       ("bypass", ["--dangerously-skip-permissions"])])
+def test_orchestrator_other_permissions_map_like_a_work_agent(perm, want):
+    cfg, issues = cfg_check(f"""
+        session: s
+        tabs:
+          T:
+            orchestrator: {{ kind: agy, permission: {perm} }}
+            agents: {{ a: {{ kind: agy }} }}
+        """)
+    assert not errors(issues)
+    assert agent_args(cfg.tab("T").orchestrator) == want
+
+
+# ------------------------------------------------------------------ validation
+@pytest.mark.parametrize("perm", ["ask", "readonly"])
+def test_work_agent_ask_and_readonly_are_config_errors(perm):
+    _, issues = cfg_check(f"""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: {{ a: {{ kind: agy, permission: {perm} }} }}
+        """)
+    errs = errors(issues)
+    assert len(errs) == 1 and errs[0].path == "tabs.T.agents.a.permission" and "agy" in errs[0].message and "edit/auto/bypass" in errs[0].message
+
+
+def test_orchestrator_ask_is_an_error_but_readonly_is_the_default():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: { kind: agy, permission: ask }
+            agents: { a: { kind: agy } }
+        """)
+    assert [i.path for i in errors(issues)] == ["tabs.T.orchestrator.permission"]
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: { kind: agy }
+            agents: { a: { kind: agy } }
+        """)
+    assert not errors(issues)
+
+
+def test_effort_and_model_are_accepted_and_bad_effort_is_an_error():
+    cfg, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, model: gemini-4-neon-high, effort: xhigh } }
+        """)
+    assert not issues and cfg.member("a").effort == "xhigh" and cfg.member("a").model == "gemini-4-neon-high"
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, effort: huge } }
+        """)
+    assert [i.path for i in errors(issues)] == ["tabs.T.agents.a.effort"]
+
+
+def test_primary_agent_stays_opencode_only():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, primary_agent: build } }
+        """)
+    assert any(i.path.endswith("primary_agent") and "opencode 전용" in i.message for i in issues)
+
+
+def test_args_that_collide_with_flags_hctrl_sets_are_warned():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents:
+              a: { kind: agy, model: m1, args: ["--mode=auto", "--settings", "--model", "--conversation=x"] }
+              b: { kind: agy, args: ["--model", "--effort"] }
+        """)
+    warns = [i for i in issues if i.level == "warning" and i.path.endswith(".args")]
+    assert len([i for i in warns if ".agents.a." in i.path]) == 4  # --mode, --settings, --model (a model is set), --conversation
+    assert not [i for i in warns if ".agents.b." in i.path]  # --model / --effort only collide with a model / effort value
+
+
+def test_dangerous_args_are_still_refused():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, args: ["--dangerously-skip-permissions"] } }
+        """)
+    assert errors(issues)
+
+
+def test_bypass_warns_and_no_model_mapping_warning_for_agy():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: none
+            agents: { a: { kind: agy, permission: bypass, model: gemini-4-neon-high } }
+        """)
+    msgs = " ".join(i.message for i in issues)
+    assert "dangerously-skip-permissions" in msgs and "매핑을 모릅니다" not in msgs
+
+
+def test_unattended_tab_warns_that_agy_answers_are_not_automated():
+    _, issues = cfg_check("""
+        session: s
+        tabs:
+          T:
+            orchestrator: { kind: claude }
+            unattended: questions
+            agents: { a: { kind: agy } }
+        """)
+    w = [i for i in issues if i.level == "warning" and i.path == "tabs.T.agents.a"]
+    assert len(w) == 1 and "agy의 무인 자동 응답" in w[0].message
+
+
+# ------------------------------------------------------------------ resume
+def test_resume_argument_is_one_joined_argument():
+    assert resume_args("agy", "ecdb7f94-161c-464f-9edf-17b610bc4fb0") == ["--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0"]
+    assert resume_args("claude", "abc12345") == ["--resume", "abc12345"]
+    assert resume_args("opencode", "ses_abc12345") == ["--session", "ses_abc12345"]
+
+
+def test_start_continues_the_conversation_and_puts_it_before_the_flags(agyctx):
+    m = agyctx.cfg.member("a2")
+    up(agyctx, start_watch=False)
+    rec = agyctx.state.member("a2")
+    agyctx.h.agents.pop("a2")
+    from herdr_ctl.up import start_agent
+    assert start_agent(agyctx, m, rec["pane_id"], resume="ecdb7f94-161c-464f-9edf-17b610bc4fb0") is None
+    call = [c for c in agyctx.h.calls if c[0] == "agent_start" and c[1] == "a2"][-1]
+    assert call[4] == ("--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0", "--mode", "accept-edits")
+
+
+def test_resume_id_needs_a_conversation_agy_knows(agyctx, tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path / "agyhome"))
+    m = agyctx.cfg.member("a2")
+    cid = "ecdb7f94-161c-464f-9edf-17b610bc4fb0"
+    sess = {"agent": "agy", "id": cid}
+    assert resume_id(agyctx, m, sess) is None  # unknown to agy: a new conversation, not a warning in the pane
+    (tmp_path / "agyhome" / "conversations").mkdir(parents=True)
+    (tmp_path / "agyhome" / "conversations" / f"{cid}.db").write_text("")
+    assert resume_id(agyctx, m, sess) == cid
+    assert resume_id(agyctx, m, {"agent": "claude", "id": cid}) is None  # another kind's record
+
+
+def test_a_missing_session_id_before_the_first_prompt_is_tolerated(agyctx):
+    from herdr_ctl.up import live_session, remember_sessions
+    up(agyctx, start_watch=False)
+    agyctx.h.no_session = {"a2"}
+    assert live_session(agyctx, "a2") is None
+    remember_sessions(agyctx, agyctx.cfg.tab("T"))  # nothing found for a2: no crash, other members are still recorded
+
+
+# ------------------------------------------------------------------ restore by herdr
+def test_agy_started_by_herdr_without_hctrl_flags_is_detected(agyctx):
+    up(agyctx, start_watch=False)
+    for name in ("a1", "a2", "a3", "T-orch"):
+        m = agyctx.cfg.member(name) or next(x for x in agyctx.cfg.tab("T").members if x.type == "orch")
+        assert launched_without_hctrl(agyctx, m, agyctx.state.member(m.name)["pane_id"]) is False, name  # every hctrl start carries one
+    a2 = agyctx.h.agents["a2"]
+    a2.args = ["--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0"]  # what herdr's restore types
+    assert launched_without_hctrl(agyctx, agyctx.cfg.member("a2"), agyctx.state.member("a2")["pane_id"]) is True
+
+
+def test_fingerprint_marks_agy_members_only(agyctx):
+    assert fingerprint(agyctx.project, agyctx.cfg.member("a2"))["agy"] == 1
+    claude = make_ctx(make_project(agyctx.project.root.parent, "session: c\ntabs:\n  T:\n    orchestrator: none\n    agents:\n      c1: { kind: claude }\n", name="clP"))
+    assert "agy" not in fingerprint(claude.project, claude.cfg.member("c1"))
+
+
+# ------------------------------------------------------------------ trust screen
+TRUST = """Accessing workspace:
+
+/tmp/x/agy1
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+"""
+
+
+def test_trust_screen_is_recognised():
+    assert agy.trust_prompt(TRUST)
+    assert not agy.trust_prompt("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)")
+
+
+def test_blocked_start_on_the_trust_screen_tells_what_to_do(agyctx, monkeypatch):
+    agyctx.h.start_status["a2"] = "blocked"
+    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": TRUST)
+    rep = up(agyctx, start_watch=False)
+    why = rep.attention["a2"]
+    assert why.startswith("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요")
+    assert "hctrl restart a2" in why
+
+
+def test_blocked_start_for_another_reason_keeps_the_generic_text(agyctx, monkeypatch):
+    agyctx.h.start_status["a2"] = "blocked"
+    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": "something else")
+    assert up(agyctx, start_watch=False).attention["a2"] == "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+
+
+# ------------------------------------------------------------------ quota / usage limit
+@pytest.mark.parametrize("line", ["You have exhausted your quota on this model.",
+                                  "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+                                  "5-hour usage limit reached"])
+def test_limit_messages_are_their_own_kind(line):
+    assert runner.classify_llm_error("● working\n" + line + "\n> ")[0] == "limit"
+    assert agy.screen_limit("x\n" + line + "\ny") == line
+
+
+def test_a_limit_does_not_hide_other_errors_and_other_errors_stay():
+    assert runner.classify_llm_error("● API Error: 529 Overloaded")[0] == "retry"
+    assert runner.classify_llm_error("● API Error: 401 invalid api key")[0] == "auth"
+    assert runner.classify_llm_error("nothing wrong here") is None
+    assert agy.screen_limit("all fine") is None
+
+
+def test_limit_ends_a_step_at_once_without_resume_and_notifies(actx, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("HC_LLM_RETRY_S", "0.05")
+    monkeypatch.setenv("HC_SETTLE_S", "0")
+    n = erring(actx, line="You have exhausted your quota on this model.", then_ok_on=99)
+    rec = run_one(actx)
+    err = rec["steps"][0]["error"]
+    assert rec["status"] == "failed" and err.startswith("LLM 사용 한도 도달 — 사용자 확인 필요") and "exhausted your quota" in err
+    assert n["k"] == 1 and not rec["steps"][0].get("llm_resumes")  # no resume
+    assert any(r["event"] == "llm_limit" for r in audit_rows(actx))
+    assert [t for t, _ in actx.h.notifications if "LLM 사용 한도" in t]
+
+
+ORCH_BOX = "─" * 40
+
+
+def agy_orch_screen(line):
+    return f"  ○ Thought\n  {line}\n{ORCH_BOX}\n>\n{ORCH_BOX}\n{FOOT_EMPTY}\n"
+
+
+def test_agy_orchestrator_limit_is_announced_once_and_never_resumed(agyctx, monkeypatch):
+    monkeypatch.setenv("HC_LLM_RETRY_S", "10")
+    up(agyctx, start_watch=False)
+    oname = next(x.name for x in agyctx.cfg.tab("T").members if x.type == "orch")
+    agyctx.h._pane(agyctx.h.agents[oname].pane_id).output = agy_orch_screen("5-hour usage limit reached")
+    agyctx.h.agents[oname].status = "idle"
+    r = orchresume.OrchResumer(agyctx.project, agyctx.h)
+    said = []
+    for t in (100, 110, 120, 200):
+        said += r.tick(agyctx, now=t)
+    assert len(said) == 1 and "LLM 사용 한도" in said[0]
+    assert not [p for p in agyctx.h.agents[oname].prompts if p == orchresume.ORCH_RESUME_TEXT]
+    assert [a["event"] for a in audit_rows(agyctx)] == ["llm_limit"]
+    assert len([t for t, _ in agyctx.h.notifications if t == "LLM 사용 한도"]) == 1
+
+
+def test_agy_orchestrator_screen_without_a_limit_is_left_alone(agyctx, monkeypatch):
+    monkeypatch.setenv("HC_LLM_RETRY_S", "10")
+    up(agyctx, start_watch=False)
+    oname = next(x.name for x in agyctx.cfg.tab("T").members if x.type == "orch")
+    agyctx.h._pane(agyctx.h.agents[oname].pane_id).output = agy_orch_screen("● API Error: 529 Overloaded")  # claude's form: agy retries by itself
+    agyctx.h.agents[oname].status = "idle"
+    r = orchresume.OrchResumer(agyctx.project, agyctx.h)
+    assert [r.tick(agyctx, now=t) for t in (100, 110, 120, 200)] == [[], [], [], []]
+    assert not [p for p in agyctx.h.agents[oname].prompts if p == orchresume.ORCH_RESUME_TEXT]  # only the role's first prompt went in
+
+
+# ------------------------------------------------------------------ the orchestrator's last typed prompt
+def row(step, text, source="USER_EXPLICIT", typ="USER_INPUT", at="2026-12-06T07:07:01Z"):
+    return json.dumps({"step_index": step, "source": source, "type": typ, "status": "DONE", "created_at": at,
+                       "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>"})
+
+
+def write_transcript(home, cid, rows):
+    p = home / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    p.parent.mkdir(parents=True)
+    p.write_text("\n".join(rows) + "\n")
+    return p
+
+
+def test_last_user_prompt_skips_hctrl_lines_and_reads_created_at(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path))
+    cid = "17a0d082-d34c-41f2-a24e-07e9911003c1"
+    write_transcript(tmp_path, cid, [
+        row(0, "hello from the user", at="2026-12-06T07:06:09Z"),
+        json.dumps({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-06T07:06:10Z", "content": "hi"}),
+        row(2, "typed by hand", at="2026-12-06T07:07:06Z"),
+        row(3, "[hctrl] program-sent: reply PROG", at="2026-12-06T07:07:30Z"),
+        row(4, "[hctrl] queued", at="2026-12-06T07:07:40Z"),
+        row(5, "not a user step", source="MODEL"),
+    ])
+    from datetime import datetime
+    assert agy.last_user_prompt(cid) == datetime.fromisoformat("2026-12-06T07:07:06+00:00").timestamp()
+
+
+def test_last_user_prompt_none_cases(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path))
+    cid = "17a0d082-d34c-41f2-a24e-07e9911003c1"
+    assert agy.last_user_prompt(cid) is None  # no file
+    write_transcript(tmp_path, cid, [row(0, "[hctrl] only ours")])
+    assert agy.last_user_prompt(cid) is None
+    assert agy.last_user_prompt("../etc/passwd") is None and agy.last_user_prompt("") is None
+
+
+def test_last_user_prompt_reads_only_the_end_of_a_big_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path))
+    monkeypatch.setattr(agy, "TAIL_BYTES", 600)
+    cid = "17a0d082-d34c-41f2-a24e-07e9911003c1"
+    rows = [row(0, "old typed", at="2026-12-06T07:00:00Z")] + [row(i, "[hctrl] x" * 5) for i in range(1, 12)]
+    write_transcript(tmp_path, cid, rows)
+    assert agy.last_user_prompt(cid) is None  # the old typed line is outside the tail that is read
+
+
+def test_orchestrator_last_user_prompt_follows_herdrs_session(agyctx, tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path))
+    up(agyctx, start_watch=False)
+    oname = next(x.name for x in agyctx.cfg.tab("T").members if x.type == "orch")
+    cid = f"fake-{oname}-session"
+    write_transcript(tmp_path, cid, [row(0, "do it", at="2026-12-06T07:06:09Z")])
+    from datetime import datetime
+    assert orch_mod.last_user_prompt(agyctx, oname) == datetime.fromisoformat("2026-12-06T07:06:09+00:00").timestamp()
+
+
+# ------------------------------------------------------------------ the input box
+BOX = "{body}\n" + "─" * 60 + "\n{box}\n" + "─" * 60 + "\n{footer}\n"
+FOOT_EMPTY = "? for shortcuts" + " " * 40 + "accept-edits · Gemini 4 Neon · high"
+FOOT_DRAFT = " " * 60 + "accept-edits · Gemini 4 Neon · high"
+
+
+@pytest.mark.parametrize("box,footer,want", [
+    (">", FOOT_EMPTY, False),
+    ("> ", FOOT_EMPTY, False),
+    ("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", FOOT_EMPTY, False),
+    ("> Plan mode: research & plan only (shift+tab to cycle)", FOOT_EMPTY, False),
+    ("> Accept-edits mode: file edits auto-approved (shift+tab to cycle)", FOOT_EMPTY, False),
+    ("> draft text not sent", FOOT_DRAFT, True),
+    ("> abc", FOOT_DRAFT, True),
+    ("> line1\n  line2", FOOT_DRAFT, True),
+    ("> /he", FOOT_DRAFT, True),
+    ("> typed but footer still shows the hint", FOOT_EMPTY, False),  # `? for shortcuts` means an empty box
+])
+def test_input_has_text_for_agy(box, footer, want):
+    screen = BOX.format(body="  ○ Thought for 5s\n  Hello", box=box, footer=footer)
+    assert agy.input_has_text(screen) is want
+    assert orchresume.input_has_text("agy", screen) is want
+
+
+def test_input_has_text_without_a_box_assumes_nothing():
+    assert agy.input_has_text("no borders here") is False
+    assert agy.input_has_text("") is False
+
+
+# ------------------------------------------------------------------ the orchestrator cannot turn unattended mode on
+def test_agy_orchestrator_is_refused_for_auto_on_but_the_user_is_not(agyctx):
+    tab = agyctx.cfg.tab("T")
+    assert tab.orchestrator.kind == "agy"
+    why = ua.orch_permission_refusal(agyctx, tab, "orch")
+    assert why is not None and "agy" in why and "확인창을 띄울 수 없습니다" in why
+    assert ua.orch_permission_refusal(agyctx, tab, "user") is None
+
+
+def test_agy_orchestrator_rules_point_to_the_ui_and_terminal(agyctx):
+    from herdr_ctl.roles import _auto_on_lines
+    text = "\n".join(_auto_on_lines(agyctx.project, agyctx.cfg.tab("T").orchestrator))
+    assert "`hctrl auto on`이 거부됩니다" in text and "UI의 탭 화면" in text and "터미널" in text
+    assert "/hctrl:auto가 아니라" in text.replace("`", "") or "`/hctrl:auto`가 아니라" in text
+    assert "Persist to settings.json" in text
+
+
+# ------------------------------------------------------------------ the settings page / UI server
+def test_model_list_parsing():
+    out = "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n"
+
+    class R:
+        stdout = out
+    assert agy.list_models(run=lambda *a, **k: R()) == [("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                                                          ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)")]
+
+    def boom(*a, **k):
+        raise OSError("no agy")
+    assert agy.list_models(run=boom) == []
+
+
+def test_ui_server_serves_the_agy_model_list():
+    from herdr_ctl.ui import UIServer
+    srv = UIServer(models=lambda: {}, agents=lambda: [], agy_models=lambda: [("gemini-4-neon-high", "Gemini 4 Neon (High)")])
+    m = srv.models(wait=2.0)
+    assert "agy" in m["kinds"] and m["agy"] == [["gemini-4-neon-high", "Gemini 4 Neon (High)"]] and m["agy_status"] == "ready"
+    failing = UIServer(models=lambda: {}, agents=lambda: [], agy_models=lambda: [])
+    f = failing.models(wait=2.0)
+    assert f["agy"] == [] and f["agy_status"] == "failed"
+    assert failing.models(wait=0)["agy_status"] == "failed"  # a failure is retried only on request (refresh)
+
+
+def test_injected_opencode_loader_means_no_real_agy():
+    from herdr_ctl.ui import UIServer
+    srv = UIServer(models=lambda: {}, agents=lambda: [])
+    assert srv.models(wait=2.0)["agy"] == []
+
+
+# ------------------------------------------------------------------ the settings page (ui_page.html, run in node)
+from test_duration_fields import FAKE  # noqa: E402
+from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
+
+PAGE_JS = "".join(piece(n) for n in ("PERMS", "permModes", "hasEffort", "kindSelect")) + FAKE + \
+    "const typing = new Set(); const TAB_CX = { changed() {} }; S.models = { kinds: ['claude', 'opencode', 'agy'] }; S.ocMajor = 2;"
+
+
+@needs_node
+def test_permission_choices_for_agy_and_the_others():
+    r = node(PAGE_JS + """console.log(JSON.stringify({
+      agent: permModes({kind: 'agy'}), orch: permModes({kind: 'agy'}, true), claude: permModes({kind: 'claude'}),
+      none: permModes({kind: 'gemini'}), effort: [hasEffort({kind: 'agy'}), hasEffort({}), hasEffort({kind: 'opencode'})]}));""")
+    assert r["agent"] == ["edit", "auto", "bypass"] and "ask" not in r["orch"] and r["orch"] == ["readonly", "edit", "auto", "bypass"]
+    assert r["claude"] == ["ask", "edit", "auto", "readonly", "bypass"] and r["none"] == []
+    assert r["effort"] == [True, True, False]
+
+
+def switch(spec, kind, orch):
+    return node(PAGE_JS + f"const spec = {json.dumps(spec)}; const sel = kindSelect(spec, TAB_CX, {str(orch).lower()});"
+                f"sel.props.onchange({{target: {{value: {json.dumps(kind)}}}}}); console.log(JSON.stringify(spec));")
+
+
+@needs_node
+def test_switching_a_work_agent_to_agy_drops_what_does_not_fit():
+    got = switch({"kind": "claude", "model": "opus", "permission": "ask", "effort": "low", "primary_agent": "x"}, "agy", False)
+    assert got == {"kind": "agy", "effort": "low"}  # model of another kind, ask (no agy mode) and primary_agent go; effort stays
+    got = switch({"kind": "claude", "permission": "readonly"}, "agy", False)
+    assert got == {"kind": "agy"}  # a work agent has no readonly on agy
+    assert switch({"kind": "claude", "permission": "bypass"}, "agy", False) == {"kind": "agy", "permission": "bypass"}
+
+
+@needs_node
+def test_switching_an_orchestrator_to_agy_keeps_readonly_and_drops_ask():
+    assert switch({"kind": "claude", "permission": "readonly"}, "agy", True) == {"kind": "agy", "permission": "readonly"}
+    assert switch({"kind": "claude", "permission": "ask"}, "agy", True) == {"kind": "agy"}
+
+
+@needs_node
+def test_switching_away_from_agy_drops_effort_for_kinds_without_it():
+    assert switch({"kind": "agy", "effort": "high", "permission": "edit"}, "opencode", False) == {"kind": "opencode", "permission": "edit"}
+    assert switch({"kind": "agy", "effort": "high"}, "claude", False) == {"kind": "claude", "effort": "high"}
+
+
+def test_page_has_the_agy_pieces():
+    from test_tpl_edit_ui import SRC
+    assert 'kind === "agy"' in SRC and "agy_status" in SRC and "hasEffort(" in SRC and "AGY_PERM_HELP" in SRC
+
+
+# ------------------------------------------------------------------ B1: the herdr integration of agy is called antigravity-cli
+def test_integration_names_only_agy_differs():
+    from herdr_ctl.herdr import AGENT_KINDS, integration_name
+    assert integration_name("agy") == "antigravity-cli"
+    assert all(integration_name(k) == k for k in AGENT_KINDS if k != "agy")
+
+
+def check_with(integrations):
+    import yaml
+    data = yaml.safe_load("session: s\ntabs:\n  T:\n    orchestrator: none\n    agents: { a: { kind: agy } }\n")
+    _, issues = check_data(data, which=always_found, integrations=integrations)
+    return [i for i in issues if "연동" in i.message]
+
+
+def test_installed_antigravity_integration_gives_no_warning():
+    assert check_with({"claude": "current", "antigravity-cli": "current"}) == []
+
+
+def test_missing_integration_names_the_right_install_command():
+    w = check_with({"claude": "current", "antigravity-cli": "not"})
+    assert len(w) == 1 and "herdr integration install antigravity-cli" in w[0].message and "'antigravity-cli'" in w[0].message
+    assert len(check_with({"claude": "current"})) == 1  # not listed at all
+    assert "install agy" not in w[0].message
+
+
+def test_other_kinds_keep_their_own_name():
+    import yaml
+    data = yaml.safe_load("session: s\ntabs:\n  T:\n    orchestrator: none\n    agents: { a: { kind: claude } }\n")
+    _, issues = check_data(data, which=always_found, integrations={"claude": "not"})
+    assert [i for i in issues if "herdr integration install claude" in i.message]
+
+
+# ------------------------------------------------------------------ B2: a trust screen drawn right after a successful start
+@pytest.fixture
+def late_block(agyctx, monkeypatch):
+    """`herdr agent start` succeeds, the CLI then sits blocked on a screen (what real herdr did in j0052)."""
+    monkeypatch.setenv("HC_START_BLOCK_S", "0.4")
+    real = agyctx.h.agent_start
+
+    def start(name, kind, pane_id, args=None, timeout_ms=60000):
+        res = real(name, kind, pane_id, args, timeout_ms)
+        agyctx.h.agents[name].status = "blocked"
+        return res
+    monkeypatch.setattr(agyctx.h, "agent_start", start)
+    return agyctx
+
+
+def test_success_then_trust_screen_leaves_the_trust_attention_and_sends_no_prompt(late_block, monkeypatch):
+    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": TRUST)
+    rep = up(late_block, start_watch=False)
+    for name in ("a1", "a2", "T-orch" if "T-orch" in late_block.h.agents else next(x.name for x in late_block.cfg.tab("T").members if x.type == "orch")):
+        assert rep.attention[name].startswith("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요"), name
+        assert late_block.h.agents[name].prompts == [], name  # the role prompt was not typed into the blocked screen
+    assert late_block.state["attention"]["a2"] == rep.attention["a2"]
+
+
+def test_success_then_another_block_keeps_the_generic_text_and_no_prompt(late_block, monkeypatch):
+    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": "Some other question?")
+    rep = up(late_block, start_watch=False)
+    assert rep.attention["a2"] == "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+    assert late_block.h.agents["a2"].prompts == []
+
+
+def test_an_unblocked_start_still_gets_its_first_prompt(agyctx, monkeypatch):
+    monkeypatch.setenv("HC_START_BLOCK_S", "0.3")
+    rep = up(agyctx, start_watch=False)
+    assert not rep.attention
+    assert len(agyctx.h.agents["a2"].prompts) == 1 and agyctx.h.agents["a2"].prompts[0].startswith("[hctrl]")
+
+
+# ------------------------------------------------------------------ B3: an agy readonly orchestrator cannot write a handoff file
+def test_which_agy_members_cannot_write_a_handoff(agyctx):
+    orch = next(x for x in agyctx.cfg.tab("T").members if x.type == "orch")
+    assert agy.handoff_blocked(orch) and not agy.handoff_blocked(agyctx.cfg.member("a1"))  # a work agent writes freely
+    orch.permission = "edit"
+    assert not agy.handoff_blocked(orch)
+
+
+@pytest.fixture
+def live_agy(agyctx, monkeypatch):
+    from herdr_ctl import watch as watch_mod
+    monkeypatch.setattr(watch_mod, "START_CHECK_S", 0.0)
+    monkeypatch.setenv("HC_START_BLOCK_S", "0")
+    up(agyctx, start_watch=False)
+    for a in agyctx.h.agents.values():
+        a.status = "idle"
+
+    def on_prompt(agent, text):
+        if text == "/exit":
+            agyctx.h.kill_agent(agent.name)
+            return "idle"
+        return "done"
+    agyctx.h.default_on_prompt = on_prompt
+    calls = []
+    monkeypatch.setattr(watch_mod, "collect_handoff", lambda ctx, name, t: calls.append(name) or (_ for _ in ()).throw(AssertionError("asked for a handoff")))
+    agyctx.handoff_calls = calls
+    return agyctx
+
+
+def test_restart_with_handoff_of_an_agy_readonly_orchestrator_starts_without_one_and_says_why(live_agy):
+    from herdr_ctl.watch import restart
+    oname = next(x.name for x in live_agy.cfg.tab("T").members if x.type == "orch")
+    msg = restart(live_agy, oname, handoff=True)  # [f]: a new conversation with a handoff
+    assert msg.startswith(f"{oname}: 재시작 완료") and agy.NO_HANDOFF_NOTICE in msg
+    assert "인수인계 없이 시작합니다" in msg and "같은 대화 이어가기" in msg
+    assert live_agy.handoff_calls == []  # the agent was never asked to write a file
+    assert oname in live_agy.h.agents  # and it runs again
+
+
+def test_no_handoff_restart_and_same_conversation_restart_need_no_notice(live_agy):
+    from herdr_ctl.watch import restart
+    oname = next(x.name for x in live_agy.cfg.tab("T").members if x.type == "orch")
+    assert agy.NO_HANDOFF_NOTICE not in restart(live_agy, oname, handoff=False)
+
+
+def test_a_work_agent_and_a_writable_orchestrator_still_hand_off(live_agy, monkeypatch):
+    from herdr_ctl import watch as watch_mod
+    from herdr_ctl.watch import restart
+    got = []
+
+    def fake_collect(ctx, name, timeout_s):
+        got.append(name)
+        p = ctx.project.handoff_dir / f"{name}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("state\n")
+        return p
+    monkeypatch.setattr(watch_mod, "collect_handoff", fake_collect)
+    msg = restart(live_agy, "a2", handoff=True)
+    assert got == ["a2"] and agy.NO_HANDOFF_NOTICE not in msg
+    orch = next(x for x in live_agy.cfg.tab("T").members if x.type == "orch")
+    orch.permission = "edit"  # accept-edits without the deny rule: it can write the file
+    restart(live_agy, orch.name, handoff=True)
+    assert got == ["a2", orch.name]
+
+
+def test_readonly_settings_still_deny_all_writes():
+    """The measured reason for the restart rule: no allow rule can open one path under `deny write_file(*)`."""
+    assert agy.ORCH_READONLY_SETTINGS["permissions"]["deny"] == ["write_file(*)"]
+    assert all(not r.startswith("write_file") for r in agy.ORCH_READONLY_SETTINGS["permissions"]["allow"])

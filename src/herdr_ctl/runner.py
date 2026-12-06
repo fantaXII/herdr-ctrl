@@ -97,6 +97,9 @@ def is_auth_line(ln: str) -> bool:
 
 
 LLM_AUTH_MSG = "LLM 인증 오류 — 사용자 확인 필요"
+# an answer no retry changes: the quota / usage limit is used up (agy prints these; they stop its own retries too)
+LLM_LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached", re.I)
+LLM_LIMIT_MSG = "LLM 사용 한도 도달 — 사용자 확인 필요"
 LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more) after the last resume, with the agent having worked, starts a new streak
 
 
@@ -114,10 +117,13 @@ def llm_streak_reset_s(interval: float) -> float:
 
 
 def classify_llm_error(screen: str, extra: list[str] | None = None) -> tuple[str, str] | None:
-    """('auth'|'retry', the matching line) when the end of an agent's screen shows an LLM error.
+    """('limit'|'auth'|'retry', the matching line) when the end of an agent's screen shows an LLM error.
     Claude Code's own retries ("Retrying in Ns · attempt k/10") are a working agent, not an error."""
     tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-LLM_TAIL_LINES:]
     tail = [ln for ln in tail if "Retrying in" not in ln]
+    for ln in reversed(tail):
+        if LLM_LIMIT_RE.search(ln):
+            return "limit", ln  # before the rest: retrying cannot help
     for ln in reversed(tail):
         if is_auth_line(ln) and (LLM_ERR_RE.search(ln) or LLM_CONTEXT_RE.search(ln)):
             return "auth", ln
@@ -381,7 +387,7 @@ class Runner:
         hit = self._stuck(step, name, since=0.0)
         if hit is None:
             return (None, None) if self._status(name) != "blocked" else (None, self._blocked_msg(step, name))
-        if hit[0] == "auth":
+        if hit[0] in ("auth", "limit"):
             return None, self._blocked_msg(step, name)
         return hit, None
 
@@ -841,6 +847,11 @@ class Runner:
         if kind == STALE:
             return self._stale_resume(step, name, out, deadline, who, since)
         done = step.setdefault("llm_resumes", [])
+        if kind == "limit":
+            self.no_retry = True
+            ua.audit(self.project, "llm_limit", who, reason=reason[:200])
+            self._notify("LLM 사용 한도", f"agent '{name}': {reason[:160]} — 사용자 확인이 필요합니다")
+            return "final", "failed", f"{LLM_LIMIT_MSG}: {reason[:160]}"
         if kind == "auth":
             self.no_retry = True
             ua.audit(self.project, "llm_auth", who, reason=reason[:200])

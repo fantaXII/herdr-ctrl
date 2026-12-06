@@ -59,7 +59,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask",
+            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask", "agy",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded
@@ -236,6 +236,11 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
     if not rec:
         raise RuntimeError(f"'{name}'의 창이 없습니다 (hctrl up)")
     pane = rec["pane_id"]
+    notice = None
+    if handoff:
+        from . import agy
+        if agy.handoff_blocked(m):  # it could not write the handoff: start without one and say so
+            handoff, notice = False, agy.NO_HANDOFF_NOTICE
     acquire(ctx.project, name, "restart")
     try:
         from .up import adopt_agent
@@ -314,6 +319,8 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         how += " — 이어 갈 대화로 시작하지 못해 새 대화로 시작"
     elif resume and not rid and st is not None:
         how += " — 이어 갈 대화를 찾지 못해 " + ("인수인계로 새로 시작" if handoff_path else "새로 시작")
+    if notice and not rid:
+        how += f" — {notice}"
     if why:
         return f"{name}: 재시작했지만 확인 필요 — {why}"
     return f"{name}: 재시작 완료{how}"

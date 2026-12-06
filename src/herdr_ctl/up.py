@@ -75,6 +75,8 @@ def fingerprint(project: Project, m: Member) -> dict:
         fp["auto"] = 4  # the `hctrl auto on` ask rules (4: one prefix, no --project form; 3 had --project * rules, 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
     if m.type == "orch" and m.kind == "opencode":
         fp["ocask"] = 4  # the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
+    if m.kind == "agy":
+        fp["agy"] = 1  # the flags hctrl builds for agy (agy.permission_args): bump when they change
     if m.primary_agent:
         fp["primary_agent"] = m.primary_agent  # absent when unset (same compatibility rule)
     if m.effort:
@@ -294,7 +296,12 @@ def brief_for(ctx: Ctx, m: Member, handoff: Path | None = None) -> Path:
 
 
 # ------------------------------------------------------------ conversations
-RESUME_ARGS = {"claude": "--resume", "opencode": "--session"}
+RESUME_ARGS = {"claude": "--resume", "opencode": "--session", "agy": "--conversation"}
+RESUME_JOINED = ("agy",)  # the id goes in the same argument: `--conversation=<id>` (the form measured on agy 1.5.25)
+
+
+def resume_args(kind: str, rid: str) -> list[str]:
+    return [f"{RESUME_ARGS[kind]}={rid}"] if kind in RESUME_JOINED else [RESUME_ARGS[kind], rid]
 SESSION_ID_RE = re.compile(r"[0-9A-Za-z_-]{4,128}")
 
 
@@ -350,6 +357,10 @@ def resume_id(ctx: Ctx, m: Member, sess: dict | None) -> str | None:
         from .orchestrator import claude_transcript
         if claude_transcript(sess["id"]) is None:
             return None  # the transcript is gone: a fresh start is all that is left
+    if m.kind == "agy":
+        from . import agy
+        if not agy.conversation_exists(sess["id"]):
+            return None  # agy only warns about a conversation it does not know and starts a new one: say so here instead
     if m.kind == "opencode":
         from .ocadapter import is_v2
         if is_v2(ctx.project):  # 2.x: the conversation lives in the shared service; ask it
@@ -495,6 +506,56 @@ def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) ->
     return sid
 
 
+def _blocked_start_reason(h, m: Member, pane_id: str) -> str:
+    """Why a just-started agent waits for a person: agy's folder-trust screen has its own text."""
+    if m.kind == "agy" and _agy_trust_prompt(h, pane_id):
+        return ("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요 "
+                f"(그 뒤 hctrl restart {m.name}으로 역할을 전달합니다)")
+    return "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+
+
+START_BLOCK_WATCH_S = 3.0  # agy: how long after a successful start to look for a screen that blocks it (trust is drawn a moment later)
+
+
+def start_block_watch_s() -> float:
+    return float(os.environ.get("HC_START_BLOCK_S", START_BLOCK_WATCH_S))
+
+
+def _blocked_after_start(ctx: Ctx, m: Member, pane_id: str) -> str | None:
+    """`herdr agent start` can return success just before the CLI draws a screen that waits for a person (agy: the
+    folder-trust question), and a first prompt typed into it is lost. Returns the attention reason when the agent is
+    `blocked` now (agy: watched for a few seconds, ending early once it has sat idle for a while), else None."""
+    from .herdr import READY_STATES, agent_status
+    deadline = time.time() + (start_block_watch_s() if m.kind == "agy" else 0.0)
+    ready_since = None
+    while True:
+        try:
+            st = agent_status(ctx.h, m.name)
+        except HerdrError:
+            return None
+        if st == "blocked":
+            return _blocked_start_reason(ctx.h, m, pane_id)
+        now = time.time()
+        if st in READY_STATES:
+            ready_since = ready_since or now
+            if now - ready_since >= 1.5:
+                return None
+        else:
+            ready_since = None
+        if now >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def _agy_trust_prompt(h, pane_id: str) -> bool:
+    """The agent CLI sits at agy's "do you trust this folder" screen."""
+    from . import agy
+    try:
+        return agy.trust_prompt(h.pane_read(pane_id, lines=40, source="visible"))
+    except HerdrError:
+        return False
+
+
 def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
                 resume: str | None = None) -> str | None:
     """Start agent `m` in `pane_id` (continuing conversation `resume` when given).
@@ -526,12 +587,12 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         from . import oc2
         args = oc2.launch_args(session_id, args)
     elif resume and m.kind in RESUME_ARGS:
-        args = [RESUME_ARGS[m.kind], resume] + args
+        args = resume_args(m.kind, resume) + args
     try:
         h.agent_start(m.name, m.kind, pane_id, args)
     except HerdrError as e:
         if e.code == "agent_not_ready":
-            reason = "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+            reason = _blocked_start_reason(h, m, pane_id)
         else:
             return f"시작 실패: {e}"
         ctx.state["attention"][m.name] = reason
@@ -552,6 +613,11 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         if m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ:
             from .runner import wait_plugin_ready  # a first prompt typed before opencode loaded its plugins is dropped
             wait_plugin_ready(ctx, m, time.time())
+        reason = _blocked_after_start(ctx, m, pane_id)
+        if reason:  # a person has to answer first: the prompt would be lost on that screen
+            ctx.state["attention"][m.name] = reason
+            ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
+            return reason
         try:
             h.agent_prompt(m.name, prompt, wait=False)
         except HerdrError:
@@ -686,7 +752,8 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
 # on by default) with only the CLI's native resume: `claude --resume <id>` (herdr 0.9.5). The role,
 # permission mode, model and hooks hctrl started it with are gone, and since the agent runs under its
 # name, `up` used to leave it as it was ("이미 실행 중"): bypass came back as the account default (auto).
-HCTRL_LAUNCH_FLAGS = {"claude": ("--append-system-prompt-file", "--permission-mode", "--settings")}
+HCTRL_LAUNCH_FLAGS = {"claude": ("--append-system-prompt-file", "--permission-mode", "--settings"),
+                      "agy": ("--mode", "--dangerously-skip-permissions", "--settings")}  # agy: every hctrl start has one of them
 RESTORE_SETTLE_S = 30.0  # how long a listed agent may take to get its CLI running in its pane
 RESTORE_IDLE_S = 3.0     # how long it must stay idle before it is stopped (it is still loading)
 RESTORE_READY_S = 60.0

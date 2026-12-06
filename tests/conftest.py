@@ -103,6 +103,7 @@ def isolate(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ocadapter, "find_binary", lambda: None)  # the real opencode is slow to ask and not what tests are about
     monkeypatch.chdir(tmp_path)  # never resolve THIS repository's own (live) hctrl project from the cwd
     monkeypatch.setenv("HC_READY_GRACE_S", "0")
+    monkeypatch.setenv("HC_START_BLOCK_S", "0")  # agy: no wait for a screen that blocks right after a start (tests opt in)
     monkeypatch.setenv("HC_STALL_WATCH_S", "0")
     monkeypatch.setenv("HC_STALL_ARRIVED_S", "0")  # opencode: extra wait for a prompt that is on screen (tests opt in)
     for k in ("HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_SESSION", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_BIN_PATH", "HC_ACTOR_PANE", "HC_PROJECT"):

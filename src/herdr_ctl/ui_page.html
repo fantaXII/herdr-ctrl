@@ -1346,9 +1346,9 @@ function editTplMembersView(o, cx) {
     on ? h("div", { class: "acard" },
       row("역할", h("input", { value: orch.goal || "", "aria-label": "역할", placeholder: "한 줄 역할 (goal)", onchange: (e) => {
         const v = e.target.value.trim(); if (v) orch.goal = v; else delete orch.goal; cx.changed(); } })),
-      row("종류", kindSelect(orch, cx)),
+      row("종류", kindSelect(orch, cx, true)),
       row("모델", modelControl(orch, (v) => { if (v === undefined) delete orch.model; else orch.model = v; cx.changed(); }, cx)),
-      (orch.kind || "claude") === "claude" ? row("effort", effortControl(orch, cx)) : null,
+      hasEffort(orch) ? row("effort", effortControl(orch, cx)) : null,
       orch.kind === "opencode" ? row("주 agent", agentControl(orch, cx)) : null,
       row("권한", permSelect(orch, "readonly", PERMS, cx)),
       cx.roleBtn("@orch")) : h("p", { class: "muted small", style: "margin:0" }, "사용 안 함"));
@@ -1898,15 +1898,30 @@ function modelControl(spec, onChange, cx = TAB_CX) {
       providers[prov].map((m) => h("option", { value: m, selected: m === value }, m.slice(prov.length + 1)))) : null;
     return h("div", { class: "row" }, provSel, modelSel, st === "loading" ? note : reload);
   }
+  if (kind === "agy") {
+    const list = S.models.agy || [];  // [[id, label], ...] from `agy models`
+    const known = list.some(([id]) => id === value);
+    if (!list.length || typing.has(spec) || (value && !known)) {
+      const loading = S.models.agy_status === "loading" && !list.length;
+      const box = textBox("agy 모델 ID (agy models)", list.length > 0);
+      return loading ? h("div", {}, box, h("span", { class: "muted small" }, "모델 목록 불러오는 중…")) : box;
+    }
+    return h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
+      h("option", { value: "" }, "(기본)"),
+      list.map(([id, label]) => h("option", { value: id, selected: id === value, title: id }, label ? label + " — " + id : id)),
+      h("option", { value: "__custom" }, "직접 입력…"));
+  }
   return textBox("모델 (선택)", false);
 }
 // claude --effort: unset follows claude's own setting
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const EFFORT_HELP = "claude의 추론 노력 수준(--effort)입니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 비우면 claude 설정을 따릅니다.";
+const EFFORT_HELP = "claude·agy의 추론 노력 수준(--effort)입니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 비우면 그 CLI의 설정을 따릅니다.";
+// kinds that take --effort
+const hasEffort = (spec) => ["claude", "agy"].includes(spec.kind || "claude");
 function effortControl(spec, cx = TAB_CX) {
   return h("select", { "aria-label": "effort", title: EFFORT_HELP, onchange: (e) => {
       if (e.target.value) spec.effort = e.target.value; else delete spec.effort; cx.changed(); } },
-    h("option", { value: "" }, "(기본: claude 설정)"),
+    h("option", { value: "" }, "(기본: " + (spec.kind || "claude") + " 설정)"),
     EFFORTS.map((v) => h("option", { value: v, selected: v === spec.effort }, v)),
     spec.effort && !EFFORTS.includes(spec.effort) ? h("option", { value: spec.effort, selected: true }, spec.effort + " (지원 안 함)") : null);
 }
@@ -1925,7 +1940,7 @@ function agentControl(spec, cx = TAB_CX) {
   return note ? h("div", { class: "row" }, sel, note) : sel;
 }
 // opencode model list: loaded by the server in the background; poll until it settles
-const modelsLoading = (m) => m.opencode_status === "loading" || m.opencode_agents_status === "loading";
+const modelsLoading = (m) => m.opencode_status === "loading" || m.opencode_agents_status === "loading" || m.agy_status === "loading";
 let modelPoll = null;
 function pollModels() {
   if (modelPoll) return;
@@ -1969,12 +1984,12 @@ function setModel(spec, v) {
   if (v === undefined) delete spec.model; else spec.model = v;
   changed();
 }
-function kindSelect(spec, cx = TAB_CX) {
+function kindSelect(spec, cx = TAB_CX, orch = false) {
   return h("select", { "aria-label": "종류", onchange: (e) => {
       spec.kind = e.target.value; delete spec.model; typing.delete(spec);
       if (spec.kind !== "opencode") delete spec.primary_agent;  // opencode-only
-      if (spec.kind !== "claude") delete spec.effort;  // claude-only
-      const ok = permModes(spec);
+      if (!hasEffort(spec)) delete spec.effort;  // claude / agy only
+      const ok = permModes(spec, orch);
       if (spec.permission && !ok.includes(spec.permission)) delete spec.permission;  // modes of the old kind do not apply
       cx.changed(); } },
     S.models.kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
@@ -2092,16 +2107,29 @@ function policySummary(t) {  // non-default values only, for the folded line
 }
 // permission modes a kind takes at start: claude all of them, opencode 2.x too (session permissions), opencode 1.x only
 // auto (--auto); other kinds follow their own config file
-const permModes = (spec) => { const k = spec.kind || "claude"; return k === "claude" || (k === "opencode" && S.ocMajor === 2) ? PERMS : k === "opencode" ? ["auto"] : []; };
-const permKind = (spec) => permModes(spec).length > 0;
+// agy has no mode that asks for everything: a work agent takes edit / auto / bypass, an orchestrator also readonly (accept-edits + allow hctrl, deny file writes)
+function permModes(spec, orch = false) {
+  const k = spec.kind || "claude";
+  if (k === "agy") return orch ? ["readonly", "edit", "auto", "bypass"] : ["edit", "auto", "bypass"];
+  return k === "claude" || (k === "opencode" && S.ocMajor === 2) ? PERMS : k === "opencode" ? ["auto"] : [];
+}
+const permKind = (spec) => permModes(spec, true).length > 0;
+const AGY_PERM_HELP = {
+  readonly: "agy: 쉘은 hctrl 명령만 승인 없이 실행하고, 파일 쓰기는 거부하며, 그 밖의 쉘 명령은 승인 화면을 띄웁니다 (--mode accept-edits + 권한 규칙).",
+  edit: "agy --mode accept-edits: 파일 수정은 자동, 그 밖의 명령 실행은 승인을 요청합니다.",
+  auto: "agy --mode auto: 편집과 안전한 명령은 자동 승인합니다.",
+  bypass: "⚠ agy --dangerously-skip-permissions: 모든 권한 확인을 건너뜁니다. 무인 모드가 꺼진 탭에서만 쓸 수 있습니다.",
+};
 function permHelp(spec, dflt) {
+  if ((spec.kind || "claude") === "agy")
+    return (AGY_PERM_HELP[spec.permission || dflt] || "") + " (agy에는 ask에 해당하는 모드가 없어 고를 수 없습니다.)";
   if ((spec.kind || "claude") === "opencode" && S.ocMajor !== 2)
     return "opencode는 auto(--auto: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있고, 나머지는 opencode 설정 파일의 권한을 따릅니다.";
   return permKind(spec) ? PERM_HELP[spec.permission || dflt]
     : spec.kind + "는 시작 옵션으로 권한을 지정할 수 없어, " + spec.kind + " 설정 파일의 권한을 따릅니다.";
 }
 function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
-  const modes = permModes(spec);
+  const modes = permModes(spec, dflt === "readonly");
   if (!modes.length || modes.length === 1 && spec.kind === "opencode") {
     // nothing (or only auto) to choose; a leftover unsupported value stays visible so it can be cleared
     const oc = spec.kind === "opencode";
@@ -2125,7 +2153,7 @@ function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX) {
       if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
     h("option", { value: "" }, "(기본 " + dflt + ")"),
     // keep an unsupported current value visible so the check error can point at it
-    [...new Set([...perms, ...(spec.permission ? [spec.permission] : [])])].map((p) => h("option", { value: p, selected: p === spec.permission }, p)));
+    [...new Set([...perms.filter((p) => modes.includes(p)), ...(spec.permission ? [spec.permission] : [])])].map((p) => h("option", { value: p, selected: p === spec.permission }, p)));
 }
 
 // ------------------------------------------------------------------ render
@@ -2450,9 +2478,9 @@ function renderOrch(tname, t) {
   const role = t.role_update || "confirm";
   const unatt = t.unattended || "off";
   card.append(h("div", { class: "form" },
-    frow(["종류 / 모델", markFor(opath + ".kind"), markFor(opath + ".model")], [kindSelect(o), modelControl(o, (v) => setModel(o, v))],
+    frow(["종류 / 모델", markFor(opath + ".kind"), markFor(opath + ".model")], [kindSelect(o, TAB_CX, true), modelControl(o, (v) => setModel(o, v))],
       "판단이 중요하므로 큰 모델(opus 등)을 권합니다."),
-    (o.kind || "claude") === "claude" ? frow(["effort", markFor(opath + ".effort")], effortControl(o), EFFORT_HELP) : null,
+    hasEffort(o) ? frow(["effort", markFor(opath + ".effort")], effortControl(o), EFFORT_HELP) : null,
     frow("프로젝트 목표",
       h("input", { value: o.goal || "", placeholder: "예: 로그인/결제 모듈 개발", "aria-label": "프로젝트 목표",
         onchange: (e) => { const v = e.target.value.trim(); if (v) o.goal = v; else delete o.goal; changed(); } }),
@@ -2560,7 +2588,7 @@ function agentCard(name, spec, cx) {
       const v = e.target.value.trim(); if (v) spec.role = v; else delete spec.role; cx.changed(); } }), "role"),
     row("종류", kindSelect(spec, cx), "kind"),
     row("모델", modelControl(spec, (v) => { if (v === undefined) delete spec.model; else spec.model = v; cx.changed(); }, cx), "model"),
-    (spec.kind || "claude") === "claude" ? row("effort", effortControl(spec, cx), "effort") : null,
+    hasEffort(spec) ? row("effort", effortControl(spec, cx), "effort") : null,
     spec.kind === "opencode" ? row("주 agent", agentControl(spec, cx), "primary_agent") : null,
     row("권한", permSelect(spec, "edit", PERMS, cx), "permission"),
     cx.roleBtn(name));

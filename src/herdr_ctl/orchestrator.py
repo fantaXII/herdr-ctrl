@@ -213,6 +213,9 @@ def last_user_prompt(ctx, name: str) -> float | None:
         return None
     if sess.get("agent") == "opencode":
         return opencode_last_user_prompt(str(sess.get("value") or ""))
+    if sess.get("agent") == "agy":
+        from . import agy
+        return agy.last_user_prompt(str(sess.get("value") or ""))
     if sess.get("agent") != "claude":
         return None
     path = claude_transcript(str(sess.get("value") or ""))

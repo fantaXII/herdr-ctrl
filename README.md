@@ -459,11 +459,33 @@ claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이
 
 멈추는 경우는 모두 아무것도 바꾸기 전에 멈춥니다. 탭을 닫은 뒤에 실패하면(예: herdr 오류) 다시 반영할 때 같은 인수인계로 이어서 끝냅니다. 옮기는 동안에는 탭 멤버에게 `hctrl send/run`을 할 수 없습니다. hctrl이 대신 커밋하거나, git에 없는 파일을 지우거나, 충돌을 풀지는 않습니다. worktree 브랜치를 다른 이름으로 바로 바꾸는 것은 지원하지 않습니다(프로젝트 폴더로 옮긴 뒤 다시 worktree로).
 
+### agy (Google Antigravity CLI)
+
+작업 agent와 orchestrator 모두 `kind: agy`를 쓸 수 있습니다 (agy 1.5.25에서 확인). 설치와 연동은 `herdr integration install antigravity-cli`입니다 (`herdr integration status`가 `agy`를 current로 보여야 대화 id가 보고됩니다).
+
+| `permission` | agy 시작 옵션 |
+|---|---|
+| `edit` (작업 agent 기본) | `--mode accept-edits`: 파일 수정은 자동, 그 밖의 명령은 승인 화면 |
+| `auto` | `--mode auto` |
+| `bypass` | `--dangerously-skip-permissions` (모든 확인을 건너뜀) |
+| `readonly` (orchestrator 기본) | `--mode accept-edits --settings '{"permissions":{"allow":["command(hctrl)"],"deny":["write_file(*)"]}}'`: `hctrl` 명령은 승인 없이, 파일 쓰기는 거부, 그 밖의 쉘 명령은 승인 화면 (실측: `hctrl … | cat`처럼 다른 명령이 붙으면 그 부분에서 승인 화면) |
+| `ask` | **설정할 수 없습니다.** agy에는 모든 작업을 묻는 시작 모드가 없어 설정 검사가 오류로 막고, UI 권한 목록에도 나오지 않습니다 (작업 agent의 `readonly`도 같음) |
+
+- `model`은 `agy models`에 나오는 id입니다 (예: `gemini-4-neon-high`, `claude-sonnet-5-5-low`). UI의 모델 목록은 이 명령으로 받고, 실패하면 직접 입력합니다. `effort`는 `--effort`(`low`~`max`)로 전달됩니다. `args`에 `--mode`, `--settings`, `--model`, `--effort`, `--conversation`을 넣으면 hctrl의 값과 충돌한다고 경고합니다.
+- **폴더 신뢰 화면**: 처음 쓰는 폴더(worktree 포함)에서 agy는 "Do you trust the contents of this project?"를 물으며 멈춥니다. hctrl은 이 창을 대신 누르지 않습니다 (사용자 전역 신뢰 목록을 바꾸는 일입니다). `hctrl up`이 "agy가 이 폴더를 신뢰할지 묻고 있습니다 …"라고 알리면 창에서 `Yes, I trust this folder`를 고른 뒤 `hctrl restart <이름>`으로 역할을 전달하세요.
+- **역할**: agy에는 시스템 프롬프트 옵션이 없어서, 시작한 뒤 첫 지시(`[hctrl] … 파일을 읽고 …`)로 전달합니다 (claude와 달리 대화 기록에 남는 일반 메시지입니다).
+- **이어가기**: `hctrl restart`와 탭 다시 열기는 `--conversation=<id>`로 같은 대화를 이어 갑니다. 대화 id는 첫 지시를 보낸 뒤에야 herdr가 알려 주므로, 한 번도 지시하지 않은 agent는 새 대화로 시작합니다. agy가 아는 대화가 아니면(삭제됨) 새로 시작합니다.
+- **orchestrator 재시작**: agy orchestrator(`readonly`)는 파일 쓰기가 막혀 있어 재시작 때 인수인계 파일을 쓸 수 없습니다 (허용 규칙으로 한 파일만 여는 것도 안 됩니다: 거부 규칙이 허용 규칙보다 앞서고, 질문 규칙을 쓰면 승인 화면에서 멈춥니다). 그래서 인수인계를 요청하지 않고 "인수인계 없이 시작합니다 …" 안내와 함께 새 대화로 시작합니다. 대화를 잇고 싶으면 옵션 없는 `hctrl restart <이름>`이나 hc 탭 `[c]`를 쓰세요. 작업 agent와 `edit`/`auto` orchestrator는 평소처럼 인수인계를 합니다.
+- **시작 직후 확인 화면**: agy가 시작되자마자 신뢰 화면에서 멈추면 역할 첫 지시를 보내지 않고 위 안내를 띄웁니다 (시작 뒤 몇 초 동안 상태를 봅니다).
+- **무인 모드**: agy는 아직 지원하지 않습니다. agy 작업 agent의 질문·승인은 사용자에게 남고(설정 검사가 경고), **agy orchestrator는 `hctrl auto on`이 거부됩니다** (`hctrl auto on`에 확인창을 두는 장치가 agy에는 없습니다). 무인 모드는 UI의 탭 화면이나 터미널에서 켜세요. agy orchestrator에게는 승인 화면의 3번(`Persist to settings.json`)을 고르지 말라고 안내됩니다 (사용자 설정에 규칙이 영구 저장됩니다).
+- **LLM 오류**: agy는 일시적 오류를 스스로 재시도합니다. 재시도해도 풀리지 않는 `You have exhausted your quota on this model.`, `prepaid balance is insufficient`, `5-hour usage limit reached`가 화면 끝에 보이면 hctrl은 자동 재개 없이 알림("LLM 사용 한도")을 보내고 그 단계를 실패로 끝냅니다 (다른 kind에도 같은 문구는 같게 적용). agy의 자체 재시도 상태 표시는 아직 없습니다.
+- orchestrator의 입력창에 쓰다 만 글이 있으면 자동 재개가 그 글에 덧붙지 않도록 멈춥니다 (agy 입력창 `> …` 판별, 모드 안내문은 빈 칸으로 봅니다). 사용자의 직접 입력 시각은 agy 대화 기록(`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`)에서 읽으며 `[hctrl]`로 시작하는 입력은 사용자 입력으로 세지 않습니다.
+
 ### 모델 지정
 
-- `model`: agent의 모델을 지정합니다. claude는 `opus`, `sonnet`, `haiku` 또는 전체 모델 ID를 쓰고, opencode는 `제공자/모델` 형식입니다.
+- `model`: agent의 모델을 지정합니다. claude는 `opus`, `sonnet`, `haiku` 또는 전체 모델 ID를 쓰고, opencode는 `제공자/모델` 형식, agy는 `agy models`의 id입니다.
 - `primary_agent` (opencode 전용): opencode의 주 agent를 `--agent`로 지정합니다. 표시 이름(`Sisyphus - ultraworker`)과 키(`sisyphus`) 모두 대소문자 구분 없이 쓸 수 있습니다. OMO가 있으면 Sisyphus 등, 없으면 build/plan이 주 agent입니다. subagent나 없는 이름을 주면 opencode가 경고만 내고 기본 agent로 대체합니다. 설정 화면의 'agent' 목록은 `opencode agent list`(12~20초)를 백그라운드로 받아 하루 동안 저장합니다(↻로 새로 받음). `hctrl check`는 저장된 목록에 없는 이름을 경고합니다(목록이 없으면 검사 생략). claude 등 다른 종류에 쓰면 경고하고 적용하지 않습니다.
-- `effort` (claude 전용): 추론 노력 수준을 `--effort`로 지정합니다. `low`, `medium`, `high`, `xhigh`, `max` 중 하나이고, 비우면 claude 설정을 따릅니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 설정 화면에서는 claude 카드의 모델 아래에서 고릅니다. 바꾸면 재시작해야 적용됩니다(반영 창에서 "재시작"). 다른 값은 오류이고, opencode 등 다른 종류에 쓰면 경고하고 적용하지 않습니다.
+- `effort` (claude, agy): 추론 노력 수준을 `--effort`로 지정합니다. `low`, `medium`, `high`, `xhigh`, `max` 중 하나이고, 비우면 claude 설정을 따릅니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 설정 화면에서는 claude 카드의 모델 아래에서 고릅니다. 바꾸면 재시작해야 적용됩니다(반영 창에서 "재시작"). 다른 값은 오류이고, opencode 등 다른 종류에 쓰면 경고하고 적용하지 않습니다.
 - `args`: 그 밖의 agent 실행 옵션입니다. agent 프로그램에 그대로 전달됩니다.
 
 ### orchestrator와 작업 agent
