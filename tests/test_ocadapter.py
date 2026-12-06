@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from herdr_ctl import cli
+from herdr_ctl import oc2
 from herdr_ctl import ocadapter as oa
 from herdr_ctl import unattended as ua
 from herdr_ctl.orchestrator import Actor
@@ -447,8 +448,9 @@ def test_orchestrator_config_has_ask_rules_command_and_guard_plugin(tmp_path, fa
     cfg = orch_config(ctx)
     plugin = ctx.project.secure_dir / "opencode" / "x-orch-plugin.js"
     assert cfg["plugin"] == [f"file://{plugin}"] and cfg["instructions"]
-    assert cfg["permission"] == {"bash": {"hctrl auto on*": "ask", "hctrl * auto on*": "ask",
-                                          "herdr_ctl auto on*": "ask", "herdr_ctl * auto on*": "ask"}}  # nothing else: the user's own rules stay
+    assert cfg["permission"] == {"bash": {pat: "ask" for pat in oa.OpenCodeV1.ASK_PATTERNS}}  # nothing else: the user's own rules stay
+    assert set(cfg["permission"]["bash"]) == {"hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*",
+                                              "hctrl auto *on*", "hctrl * auto *on*", "herdr_ctl auto *on*", "herdr_ctl * auto *on*"}
     cmd = cfg["command"]["hctrl:auto"]
     t = cmd["template"]
     assert "$ARGUMENTS" in t and "hctrl auto on" in t and "question` 도구" in t and "질문 문장으로" in t
@@ -475,7 +477,8 @@ def test_orchestrator_fingerprint_marker_restarts_it_once(tmp_path, fake_opencod
 
 
 ASK_FORMS = [  # command fragments starting exactly with `hctrl ` / `herdr_ctl `: the ask patterns catch these (dialog)
-    "hctrl auto on approve --for 1h", "hctrl --project /x auto on approve", "cd /tmp && hctrl auto on approve",
+    "hctrl auto on approve --for 1h", "hctrl --project /x auto on approve", "hctrl auto --tab X on approve --for 6h",
+    "herdr_ctl --project /x auto --tab X on answer --answers 5 --steps 5", "cd /tmp && hctrl auto on approve",
     "herdr_ctl auto on approve", "herdr_ctl --project /x auto on answer", "echo hi; hctrl auto on x", "(hctrl auto on x)",
     "echo $(hctrl auto on x)", "true || hctrl auto on x", "hctrl auto on approve &",
 ]
@@ -487,7 +490,7 @@ REFUSED_FORMS = [  # the ask patterns would not match these: with a permissive b
     "  /opt/bin/herdr_ctl auto on approve", "echo ok; python3 -m herdr_ctl.cli auto on",
 ]
 ALLOWED_FORMS = [  # not turning it on
-    "hctrl auto", "hctrl auto off", "hctrl status", "hctrl auto off && hctrl auto", "ls", "echo hctrl:auto",
+    "hctrl auto", "hctrl auto off", "hctrl auto --tab X off", "hctrl status", "hctrl auto --tab X", "hctrl auto off && hctrl auto", "ls", "echo hctrl:auto",
     "echo \"hctrl auto on is a command only the user runs\"", "grep -r 'hctrl auto on' docs", "cat README.md | grep \"auto on\"",
     "printf '%s' \"run hctrl auto on\"", "hctrl auto onboarding", "touch /tmp/x_auto_on.txt",
 ]
@@ -624,3 +627,40 @@ def test_orchestrator_watcher_resumes_on_the_1x_orchestrator_record(tmp_path, fa
     r.tick(ctx, now=200)
     r.tick(ctx, now=211)
     assert ctx.h.agents["x-orch"].prompts == [orchresume.ORCH_RESUME_TEXT]
+
+
+def _wildcard(pattern: str):
+    """opencode's Wildcard.match: `*` any characters, `?` one, anchored at both ends, a trailing ` *` optional."""
+    import re
+    esc = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
+    if esc.endswith(" .*"):
+        esc = esc[:-3] + "( .*)?"
+    return re.compile("^" + esc + "$", re.S)
+
+
+def asks(cmd: str, patterns) -> bool:
+    return any(_wildcard(p).match(cmd) for p in patterns)
+
+
+@pytest.mark.parametrize("patterns", [oa.OpenCodeV1.ASK_PATTERNS, oc2.ASK_PATTERNS], ids=["1.x", "2.x"])
+def test_ask_patterns_cover_options_between_auto_and_on(patterns):
+    for cmd in ("hctrl auto --tab X on approve --for 6h", "herdr_ctl auto --tab X on approve --for 6h",
+                "hctrl --project /x auto --tab X on approve --for 6h", "hctrl auto on approve --for 1h",
+                "hctrl --project /x auto on approve", "herdr_ctl auto on answer", "hctrl auto --tab X --foo on answer"):
+        assert asks(cmd, patterns), cmd
+    for cmd in ("hctrl auto", "hctrl auto off", "hctrl auto --tab X off", "hctrl status", "hctrl send a b",
+                "herdr_ctl auto", "herdr_ctl auto --tab X off", "hctrl --project /x auto off"):
+        assert not asks(cmd, patterns), cmd
+
+
+def test_1x_and_2x_ask_patterns_are_the_same_set():
+    assert set(oa.OpenCodeV1.ASK_PATTERNS) == set(oc2.ASK_PATTERNS)
+    assert len(set(oc2.ASK_PATTERNS)) == len(oc2.ASK_PATTERNS)
+
+
+def test_orchestrator_ask_marker_restarts_a_running_orchestrator_once(tmp_path, fake_opencode):
+    ctx = oo_ctx(tmp_path)
+    fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
+    assert fp["ocask"] == 2
+    ctx.state["applied"]["x-orch"].pop("ocask")  # state written before the new patterns
+    assert {c.name: c.type for c in detect(ctx)} == {"x-orch": "restart"}

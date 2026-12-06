@@ -59,7 +59,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc",
+            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded

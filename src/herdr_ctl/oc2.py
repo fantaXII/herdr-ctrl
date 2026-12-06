@@ -38,7 +38,9 @@ PROTECTED_DEFAULTS = (("skill", "*@sha256:*", "ask"), ("read", "*.env", "ask"), 
                       ("read", "*.env.example", "allow"), ("browser", "*", "deny"), ("skill", "browser", "deny"))
 
 # `hctrl auto on` always asks (same patterns as the 1.x adapter: hctrl is also called with --project <dir> first)
-ASK_PATTERNS = ("hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*")
+# `auto *on*` also asks when options sit between auto and on (`hctrl auto --tab X on approve`); `*` is opencode's wildcard (any characters).
+ASK_PATTERNS = ("hctrl auto on*", "hctrl * auto on*", "herdr_ctl auto on*", "herdr_ctl * auto on*",
+                "hctrl auto *on*", "hctrl * auto *on*", "herdr_ctl auto *on*", "herdr_ctl * auto *on*")
 
 
 class OcError(RuntimeError):
