@@ -884,13 +884,12 @@ HOOK_VERSION = 2  # part of the claude work agents' fingerprint: agents started 
 
 
 # ---- orchestrator side (PLAN 2-4): the confirmation dialog for `hctrl auto on` and the /hctrl:auto command
-# permissions.ask beats --allowedTools 'Bash(hctrl:*)' in every permission mode (probe j0003 P1/P2). The rules are exactly the
-# shapes the CLI lets an orchestrator use: `hctrl auto on ...` and `hctrl --project X|--project=X auto on ...` (the `:*` form is a
-# literal prefix and would not match the --project ones). No rule has a bare `*` before `auto`: that `*` matches any text, so
-# `hctrl send x "... auto on ..."` (an instruction that merely mentions it) would stop at a dialog. Any other shape
-# (`hctrl auto --tab X on approve`, options before `on`) is refused by cmd_auto itself (cli.orch_auto_on_form_ok), so it needs no rule.
-ASK_RULES = ["Bash(hctrl auto on:*)", "Bash(hctrl --project * auto on*)", "Bash(hctrl --project=* auto on*)",
-             "Bash(herdr_ctl auto on:*)", "Bash(herdr_ctl --project * auto on*)", "Bash(herdr_ctl --project=* auto on*)"]
+# permissions.ask beats --allowedTools 'Bash(hctrl:*)' in every permission mode (probe j0003 P1/P2). One literal prefix per command
+# name: `hctrl auto on ...`. No rule has a `*` before `auto` (it matches any text, so `hctrl send x "... auto on ..."`, an instruction
+# that merely mentions it, would stop at a dialog). Every other shape (`hctrl --project P auto on`, `hctrl auto --tab X on approve`) is
+# refused by cmd_auto itself for an orchestrator (cli.orch_auto_on_form_ok), so it needs no rule. A pane finds its project without
+# --project (cli.project_from_pane), so an orchestrator never needs it.
+ASK_RULES = ["Bash(hctrl auto on:*)", "Bash(herdr_ctl auto on:*)"]
 AUTO_COMMAND = """---
 description: 무인 모드를 켭니다 (hctrl auto on). 인자 예: approve 6h, answer 3h, approve 답변 50회 지시 40회
 argument-hint: "[answer|approve] [1h|3h|6h|답변 N회 지시 N회]"

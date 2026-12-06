@@ -248,11 +248,10 @@ class OpenCodeV1(_AdapterBase):
     # as the user's own permission config has it (last matching rule wins; these keys come after the user's)
     # opencode's bash patterns are Wildcard.match: `*` = any characters (also none), `?` = one character, anchored at both ends
     # (a trailing ` *` is optional, so `hctrl auto on *` also matches a bare `hctrl auto on` but not `hctrl auto only`) — no `:*` form
-    # as in Claude Code. Only the shapes the CLI lets an orchestrator use: `hctrl auto on ...`, `hctrl --project X|--project=X auto on ...`.
-    # No bare `*` before `auto`: it matches any text, so `hctrl send x "... auto on ..."` would stop at a dialog. Other shapes
-    # (`hctrl auto --tab X on approve`) are refused by cmd_auto itself (cli.orch_auto_on_form_ok).
-    ASK_PATTERNS = ("hctrl auto on *", "hctrl --project * auto on *", "hctrl --project=* auto on *",
-                    "herdr_ctl auto on *", "herdr_ctl --project * auto on *", "herdr_ctl --project=* auto on *")
+    # as in Claude Code. One prefix per command name: `hctrl auto on ...`. No `*` before `auto`: it matches any text, so
+    # `hctrl send x "... auto on ..."` would stop at a dialog. Other shapes (`hctrl --project P auto on`, `hctrl auto --tab X on
+    # approve`) are refused by cmd_auto itself (cli.orch_auto_on_form_ok).
+    ASK_PATTERNS = ("hctrl auto on *", "herdr_ctl auto on *")
 
     def orch_plugin_path(self, project: Project, m) -> Path:
         return self.dir(project) / f"{m.name}-plugin.js"
@@ -650,8 +649,8 @@ export default {
 # the orchestrator's plugin (1.x): it answers no questions, it only keeps `hctrl auto on` behind the user.
 # A model cannot run /hctrl:auto by itself (opencode has no tool for commands), but oh-my-openagent's `skill` tool
 # tries: any non-bash tool call naming hctrl:auto is refused. For bash: the confirmation dialog comes from the ask
-# patterns `hctrl auto on *` / `hctrl --project * auto on *` / `hctrl --project=* auto on *` (command fragments starting exactly
-# with `hctrl ` or `herdr_ctl `; other shapes, e.g. options between auto and on, are refused by the CLI itself).
+# patterns `hctrl auto on *` / `herdr_ctl auto on *` (command fragments starting exactly with `hctrl ` or `herdr_ctl `; every other
+# shape, e.g. `--project P` before auto or options between auto and on, is refused by the CLI itself, and by this plugin).
 # Whatever else would run `auto on` (/usr/bin/hctrl, python3 -m herdr_ctl.cli, env X=1 hctrl, sh -c "…") would not match
 # them, and with a permissive bash default would run without any dialog, so the plugin refuses those under every
 # permission. Under --auto (every dialog answered by opencode itself) all forms are refused. `hctrl auto`,
@@ -676,7 +675,7 @@ const AUTO_ON = /(^|[\s\/])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/; 
 const AUTO_ON_QUOTED = /(^|[\s\/(`])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;  // inside quotes, `$(` and ` start a command
 const INTERP = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "xargs", "exec", "python", "python3",
   "node", "bun", "perl", "ruby", "php", "lua", "env", "nohup", "time", "command", "builtin", "sudo", "su", "timeout", "watch"]);
-const ASK_FORM = /^(hctrl|herdr_ctl)\s+(--project(?:\s+|=)\S+\s+)*auto\s+on\b/;  // the shapes the ask patterns cover (= cli.orch_auto_on_form_ok)
+const ASK_FORM = /^(hctrl|herdr_ctl)\s+auto\s+on\b/;  // the shapes the ask patterns cover (= cli.orch_auto_on_form_ok)
 const MENTION_OK = new Set(["hctrl", "herdr_ctl", "echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "less", "head", "tail", "man", "which", "type", "ls", "diff", "wc"]);
 
 // split into command fragments: at unquoted ; & | newline ( ) ` and $( ; keep what was quoted apart from the rest

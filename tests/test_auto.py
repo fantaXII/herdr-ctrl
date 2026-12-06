@@ -351,6 +351,7 @@ def test_text_question_wait_ends_when_mode_goes_off(actx, monkeypatch):
 # ------------------------------------------------------------- 2-3 hctrl auto
 def as_orch(ctx, monkeypatch, name="x-orch"):
     monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member(name)["pane_id"])
+    monkeypatch.setenv("HC_PROJECT", str(ctx.project.root))  # a pane's hctrl carries no --project (an orchestrator's `auto on` may not)
 
 
 def test_auto_status_on_off_by_the_user(cli_env, capsys):
@@ -478,7 +479,7 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     settings = args[args.index("--settings") + 1]
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
     assert json.loads(open(settings).read()) == {"permissions": {"ask": ua.ASK_RULES}}
-    assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and "Bash(hctrl --project * auto on*)" in ua.ASK_RULES  # `--project X` form too
+    assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and len(ua.ASK_RULES) == 2  # one prefix per command name
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
     assert plugin == ctx.project.secure_dir / "plugin"
     assert json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["name"] == "hctrl"
@@ -492,9 +493,9 @@ def test_orchestrator_fingerprint_marker_restarts_older_state_once(tmp_path):
     ctx = make(tmp_path, "off")
     from herdr_ctl.up import fingerprint
     fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
-    assert fp["auto"] == 3  # 3: the ask rules are only the shapes the CLI accepts (2 was wider)
+    assert fp["auto"] == 4  # 4: one prefix `hctrl auto on` (3 also had --project rules, 2 was wider)
     from herdr_ctl.watch import detect
-    for old in (None, 1, 2):  # state from before the marker, and from the earlier rule sets: one restart each
+    for old in (None, 1, 2, 3):  # state from before the marker, and from the earlier rule sets: one restart each
         ctx.state["applied"]["x-orch"].pop("auto", None)
         if old:
             ctx.state["applied"]["x-orch"]["auto"] = old
@@ -693,7 +694,8 @@ def test_opencode_orchestrator_cannot_turn_it_on_but_can_turn_it_off_and_look(tm
     # through the command, as the orchestrator's window
     monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member("x-orch")["pane_id"])
     monkeypatch.setenv("HERDR_SESSION", "projOC")
-    argv = ["--project", str(ctx.project.root), "auto"]
+    monkeypatch.setenv("HC_PROJECT", str(ctx.project.root))  # no --project in the orchestrator's `auto on`
+    argv = ["auto"]
     assert cli.main(argv) == 0 and "무인 모드 approve" in capsys.readouterr().out  # status
     assert cli.main(argv + ["on", "answer", "--for", "1h"]) == 1 and "확인창을 띄울 수 없어" in capsys.readouterr().err
     assert ua.read_mode(ctx.project, "X")["mode"] == "approve"  # untouched by the refused call

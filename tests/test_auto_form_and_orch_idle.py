@@ -12,7 +12,17 @@ from herdr_ctl import unattended as ua
 from herdr_ctl.orchestrator import LimitExceeded, _budget_path, _ledger_path, _orch_minutes, enforce, start_ask
 from herdr_ctl.state import read_json, write_json
 from test_auto import as_orch, tab
-from test_unattended import AGENT_X1, ORCH_X, actx, cli_env, hctrl  # noqa: F401
+from test_unattended import AGENT_X1, ORCH_X, actx, cli_env  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def project_from_env(cli_env, monkeypatch):
+    """The commands below carry no --project (an orchestrator must not use it for `auto on`); the project comes from HC_PROJECT."""
+    monkeypatch.setenv("HC_PROJECT", str(cli_env.project.root))
+
+
+def hctrl(ctx, *args):
+    return cli.main(list(args))
 
 
 def audit_events(ctx):
@@ -60,25 +70,30 @@ def test_orchestrator_auto_on_in_the_documented_shape_passes(cli_env, monkeypatc
 
 
 @pytest.mark.parametrize("pre", [["--project", "{root}"], ["--project={root}"]])
-def test_global_project_option_before_auto_is_skipped(cli_env, monkeypatch, pre):
+def test_orchestrator_may_not_put_project_before_auto(cli_env, monkeypatch, capsys, pre):
     as_orch(cli_env, monkeypatch)
+    root = str(cli_env.project.root)
+    assert cli.main([*[p.format(root=root) for p in pre], "auto", "on", "approve", "--for", "6h"]) == 1
+    err = capsys.readouterr().err
+    assert "--project 없이" in err and "/hctrl:auto" in err
+    assert mode_off(cli_env)
+    ev = [e for e in audit_events(cli_env) if e["event"] == "auto_on_refused"]
+    assert len(ev) == 1 and ev[0]["reason"] == "form"
+
+
+@pytest.mark.parametrize("pre", [["--project", "{root}"], ["--project={root}"]])
+def test_the_user_may_still_use_project_before_auto(cli_env, pre):
     root = str(cli_env.project.root)
     assert cli.main([*[p.format(root=root) for p in pre], "auto", "on", "approve"]) == 0
     assert not mode_off(cli_env)
 
 
-def test_project_option_does_not_excuse_a_wrong_order(cli_env, monkeypatch):
-    as_orch(cli_env, monkeypatch)
-    assert cli.main(["--project", str(cli_env.project.root), "auto", "--tab", "X", "on", "approve"]) == 1
-    assert mode_off(cli_env)
-
-
 def test_orch_auto_on_form_ok_unit():
     ok = cli.orch_auto_on_form_ok
-    assert ok(["auto", "on", "approve"]) and ok(["--project", "P", "auto", "on", "answer", "--for", "1h"])
-    assert ok(["--project=P", "auto", "on", "approve"])
+    assert ok(["auto", "on", "approve"]) and ok(["auto", "on", "answer", "--for", "1h"])
+    assert not ok(["--project", "P", "auto", "on", "answer", "--for", "1h"]) and not ok(["--project=P", "auto", "on", "approve"])
     assert not ok(["auto", "--tab", "X", "on", "approve"]) and not ok(["auto", "on"]) and not ok([])
-    assert not ok(["--tab", "X", "auto", "on", "approve"])  # only --project is skipped
+    assert not ok(["--tab", "X", "auto", "on", "approve"])  # nothing may come before `auto`
     assert not ok(["auto", "off"]) and not ok(["status", "auto", "on", "approve"])
 
 
@@ -98,7 +113,7 @@ def test_orchestrator_may_still_read_and_turn_off_in_any_order(cli_env, monkeypa
 
 # ------------------------------------------------------------------ name of the program
 def real_cli(monkeypatch, ctx, argv0, *args):
-    monkeypatch.setattr(sys, "argv", [argv0, "--project", str(ctx.project.root), *args])
+    monkeypatch.setattr(sys, "argv", [argv0, *args])
     return cli.main()
 
 
@@ -136,11 +151,10 @@ def asked(command: str) -> bool:
 
 
 @pytest.mark.parametrize("command", [
-    "hctrl auto on approve --for 6h", "hctrl auto on approve --tab X --for 6h",
-    "hctrl --project /p auto on answer", "hctrl --project=/p auto on answer",
-    "herdr_ctl auto on approve --for 6h", "herdr_ctl --project /p auto on answer", "herdr_ctl --project=/p auto on answer",
+    "hctrl auto on approve --for 6h", "hctrl auto on approve --tab X --for 6h", "hctrl auto on answer --answers 5 --steps 5",
+    "herdr_ctl auto on approve --for 6h", "herdr_ctl auto on answer",
 ])
-def test_ask_rules_match_the_shapes_the_cli_accepts(command):
+def test_ask_rules_match_the_shape_the_cli_accepts(command):
     assert asked(command)
 
 
@@ -149,6 +163,8 @@ def test_ask_rules_match_the_shapes_the_cli_accepts(command):
     "herdr_ctl send x \"... auto on ...\"", "hctrl run dev3 --detach", "hctrl ask X \"auto on\"",
     "hctrl auto --tab X on approve --for 6h",  # mixed order: no rule, the CLI refuses it for an orchestrator (test_orch_*)
     "hctrl auto --for 6h on approve", "hctrl --project /p auto --tab X on approve",
+    "hctrl --project /p auto on approve", "hctrl --project=/p auto on approve",  # no rule: the CLI refuses these for an orchestrator
+    "hctrl --project /p send x \"… auto on …\"", "hctrl send x \"… auto on …\"", "hctrl auto only",
 ])
 def test_ask_rules_do_not_catch_mentions_or_mixed_order(command):
     assert not asked(command)
@@ -163,9 +179,7 @@ def test_ask_rules_leave_status_and_off_alone(command):
 
 
 def test_the_original_rules_are_kept():
-    for r in ("Bash(hctrl auto on:*)", "Bash(herdr_ctl auto on:*)"):
-        assert r in ua.ASK_RULES
-    assert not [r for r in ua.ASK_RULES if r.startswith("Bash(hctrl * ") or r.startswith("Bash(herdr_ctl * ")]  # no bare `*` before auto
+    assert ua.ASK_RULES == ["Bash(hctrl auto on:*)", "Bash(herdr_ctl auto on:*)"]  # one prefix per command name, no `*` anywhere
 
 
 # ------------------------------------------------------------------ idle ledger

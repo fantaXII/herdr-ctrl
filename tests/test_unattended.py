@@ -587,6 +587,8 @@ def cli_env(actx, monkeypatch):
 
 
 def hctrl(ctx, *args):
+    if os.environ.get("HC_PROJECT") == str(ctx.project.root):  # acting from a pane (as_orch): no --project, like the real thing
+        return cli.main(list(args))
     return cli.main(["--project", str(ctx.project.root), *args])
 
 

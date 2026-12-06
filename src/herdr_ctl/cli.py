@@ -35,14 +35,35 @@ def tty() -> bool:
 
 
 # ------------------------------------------------------------- context
+def project_from_pane() -> Project | None:
+    """The project of the herdr pane we run in, from the private pane registry (orchestrator.register_panes; read only).
+    A worktree tab lives under ~/.herdr/worktrees/…, outside the project, where find_project(cwd) finds nothing."""
+    from .orchestrator import pane_identity, registered_member
+    ident = pane_identity()
+    if ident is None or not ident[0]:
+        return None
+    entry = registered_member(ident[0], ident[1])
+    root = entry.get("root") if entry else None
+    return find_project(Path(root)) if root else None
+
+
+def locate_project(path: str | None = None) -> Project | None:
+    """The one lookup order: --project, HC_PROJECT, the current folder (registered path or .herdr-flow/config.yaml above it),
+    then the registered pane we run in. An explicit path that is no project is not replaced by a guess."""
+    root = path or os.environ.get("HC_PROJECT")
+    if root:
+        return find_project(Path(root))
+    return find_project() or project_from_pane()
+
+
 def resolve_project(path: str | None) -> Project:
     root = path or os.environ.get("HC_PROJECT")
     if root:
-        p = find_project(Path(root))
+        p = locate_project(path)
         if p is None:
             raise Fail(f"{root}에서 프로젝트를 찾을 수 없습니다")
         return p
-    p = find_project()
+    p = locate_project()
     if p is None:
         raise Fail("현재 위치에서 프로젝트를 찾을 수 없습니다. 프로젝트 폴더에서 실행하거나 hctrl --add / hctrl init을 먼저 하세요")
     return p
@@ -511,8 +532,7 @@ def delete_tab(ctx, args, name: str) -> int:
 
 
 def _template_project(args, need: bool = False):
-    root = getattr(args, "project", None) or os.environ.get("HC_PROJECT")
-    p = find_project(Path(root)) if root else find_project()
+    p = locate_project(getattr(args, "project", None))
     if p is None and need:
         raise Fail("project 범위는 프로젝트 안에서 쓸 수 있습니다 (프로젝트 폴더에서 실행하거나 --project 경로를 주세요)")
     return p
@@ -810,22 +830,14 @@ def _auto_tab(ctx, actor, name: str | None):
 
 HCTRL_NAMES = ("hctrl", "herdr_ctl")  # what install.sh / pip entry points create; the ask rules match these command names
 ORCH_AUTO_ON_FORM = ("orchestrator는 `hctrl auto on <answer|approve> [--tab T] (--for … | --answers N --steps N)` 형태로만 "
-                     "무인 모드를 켤 수 있습니다 (다른 형태는 확인창을 거치지 않습니다). 사용자에게 /hctrl:auto 를 안내하세요")
+                     "무인 모드를 켤 수 있습니다 (--project 없이 쓰세요. 다른 형태는 확인창을 거치지 않습니다). 사용자에게 /hctrl:auto 를 안내하세요")
 
 
 def orch_auto_on_form_ok(raw: list[str]) -> bool:
-    """`[--project X | --project=X] auto on <mode> ...`: the only shape the Claude Code ask rules (unattended.ASK_RULES) see
-    as `auto on`, so the only one that reaches the confirmation dialog. argparse takes options in any order, the rules do not."""
-    i = 0
-    while i < len(raw):
-        if raw[i] == "--project":
-            i += 2
-        elif raw[i].startswith("--project="):
-            i += 1
-        else:
-            break
-    rest = raw[i:]
-    return len(rest) >= 3 and rest[0] == "auto" and rest[1] == "on" and not rest[2].startswith("-")
+    """`auto on <mode> ...`, nothing before `auto` (not even --project: a pane finds its project by itself, project_from_pane):
+    the only shape the ask rules (unattended.ASK_RULES, one prefix `hctrl auto on`) see as `auto on`, so the only one that reaches the
+    confirmation dialog. argparse takes options in any order, the rules do not."""
+    return len(raw) >= 3 and raw[0] == "auto" and raw[1] == "on" and not raw[2].startswith("-")
 
 
 def _check_orch_auto_on_form(ctx, actor, args) -> None:

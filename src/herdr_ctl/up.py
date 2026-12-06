@@ -72,9 +72,9 @@ def fingerprint(project: Project, m: Member) -> dict:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
     if m.type == "orch" and m.kind == "claude":
-        fp["auto"] = 3  # the `hctrl auto on` ask rules (3: only the shapes the CLI accepts; 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
+        fp["auto"] = 4  # the `hctrl auto on` ask rules (4: one prefix, no --project form; 3 had --project * rules, 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
     if m.type == "orch" and m.kind == "opencode":
-        fp["ocask"] = 3  # the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (3: only the shapes the CLI accepts; absent in older state: one restart)
+        fp["ocask"] = 4  # the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
     if m.primary_agent:
         fp["primary_agent"] = m.primary_agent  # absent when unset (same compatibility rule)
     if m.effort:
