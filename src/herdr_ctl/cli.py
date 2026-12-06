@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_oc-hook", "_oc2-bridge", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
+               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
 
 class Fail(Exception):
@@ -889,6 +889,22 @@ def cmd_auto(args) -> int:
     return 0
 
 
+def cmd_agy_hook(args) -> int:
+    """agy unattended mode (agyresp): the common request on stdin, the same judgement as the claude hook (unattended.run_hook);
+    prints the hook's JSON answer or nothing (= the person decides)."""
+    from . import unattended as ua
+    try:
+        payload = sys.stdin.read()
+        ctx = load_ctx(args)
+        out = ua.run_hook(ctx, args.agent, payload, kinds=("agy",))
+    except Exception as e:  # noqa: BLE001 - nothing printed: the dialog stays for the person
+        print(f"hctrl _agy-hook: {e}", file=sys.stderr)
+        return 0
+    if out:
+        print(out)
+    return 0
+
+
 def cmd_oc_hook(args) -> int:
     """opencode plugin entry (adapter 1.x): prints the JSON the plugin acts on; "{}" = leave it to the user."""
     from . import ocadapter
@@ -1338,6 +1354,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("agent")
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
+    s = sub.add_parser("_agy-hook")
+    s.add_argument("agent")
     sub.add_parser("_oc2-bridge")
     s = sub.add_parser("_worker")
     s.add_argument("id")
@@ -1350,7 +1368,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
 
 

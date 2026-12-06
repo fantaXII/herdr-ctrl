@@ -15,7 +15,7 @@ from typing import Callable
 import yaml
 
 from .config import check_file, format_issues
-from . import llmwait, orchresume
+from . import agyresp, llmwait, orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import State, acquire, digest, read_json, release, write_json
@@ -1162,6 +1162,8 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
     orch_llm_at = -1e9  # orchestrators' LLM-error auto-resume (orchresume): looked at every HC_ORCH_LLM_S
     orch_llm = None
     bridge_at = -1e9  # opencode 2.x unattended mode: the project's bridge process is looked after every BRIDGE_CHECK_S
+    agy_at = -1e9  # agy unattended mode: approval / question dialogs on agy agents' screens (agyresp), every HC_AGY_RESP_S
+    agy_resp = None
     while iterations is None or n < iterations:
         n += 1
         if keys is not None:
@@ -1198,6 +1200,17 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                     ensure_bridge(Ctx(project, cfg_, h, State(project)))
             except Exception as e:  # noqa: BLE001 - never stop watching for it
                 log_line(project, f"[hctrl watch] opencode 2.x bridge 점검 실패: {e}")
+        if time.monotonic() - agy_at >= agyresp.check_interval_s():
+            agy_at = time.monotonic()
+            try:
+                cfg_, _ = check_file(project.config_path)
+                if cfg_ is not None:
+                    if agy_resp is None:
+                        agy_resp = agyresp.AgyResponder(project, h)
+                    for line in agy_resp.tick(Ctx(project, cfg_, h, State(project))):
+                        say(project, line)
+            except Exception as e:  # noqa: BLE001 - never stop watching for it
+                log_line(project, f"[hctrl watch] agy 무인 응답 점검 실패: {e}")
         if time.monotonic() - orch_llm_at >= orchresume.check_interval_s():
             orch_llm_at = time.monotonic()
             try:

@@ -512,7 +512,7 @@ def unattended_capable(ctx, m) -> bool:
     adapter and whose plugin is installed for this start."""
     if m is None or m.type != "agent":
         return False
-    if m.kind == "claude":
+    if m.kind in ("claude", "agy"):  # agy: the hc tab answers its dialogs through the screen (agyresp)
         return True
     if m.kind == "opencode":
         ad = adapter_for(ctx.project)

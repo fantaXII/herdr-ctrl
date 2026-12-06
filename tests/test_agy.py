@@ -176,17 +176,17 @@ def test_bypass_warns_and_no_model_mapping_warning_for_agy():
     assert "dangerously-skip-permissions" in msgs and "매핑을 모릅니다" not in msgs
 
 
-def test_unattended_tab_warns_that_agy_answers_are_not_automated():
+def test_unattended_tab_no_longer_warns_about_agy_and_still_warns_about_other_kinds():
     _, issues = cfg_check("""
         session: s
         tabs:
           T:
             orchestrator: { kind: claude }
             unattended: questions
-            agents: { a: { kind: agy } }
+            agents: { a: { kind: agy }, g: { kind: gemini } }
         """)
-    w = [i for i in issues if i.level == "warning" and i.path == "tabs.T.agents.a"]
-    assert len(w) == 1 and "agy의 무인 자동 응답" in w[0].message
+    w = {i.path for i in issues if i.level == "warning" and "무인 응답" in i.message}
+    assert "tabs.T.agents.g" in w and "tabs.T.agents.a" not in w  # agy answers through its screen (agyresp)
 
 
 # ------------------------------------------------------------------ resume

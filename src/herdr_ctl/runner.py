@@ -592,12 +592,27 @@ class Runner:
         """agent_status, tolerating a few transient herdr errors while polling."""
         for attempt in range(3):
             try:
-                return agent_status(self.h, name)
+                st = agent_status(self.h, name)
+                if st in READY_STATES and self._agy_dialog(name):
+                    return "blocked"  # herdr shows agy's file approval dialogs as idle: the screen says better
+                return st
             except HerdrError:
                 if attempt == 2:
                     raise
                 time.sleep(0.5)
         return None
+
+    def _agy_dialog(self, name: str) -> bool:
+        """An agy agent whose screen shows an approval / question dialog (herdr does not always report those as blocked)."""
+        m = self.ctx.cfg.member(name)
+        pane = (self.ctx.state.member(name) or {}).get("pane_id")
+        if m is None or m.kind != "agy" or not pane:
+            return False
+        from . import agy
+        try:
+            return agy.parse_dialog(self.h.pane_read(pane, lines=60)) is not None
+        except HerdrError:
+            return False
 
     def _settle(self, name: str, out: Path, deadline: float) -> bool | None:
         """The turn looked finished but {out} is missing. herdr matches the FIRST idle/done after

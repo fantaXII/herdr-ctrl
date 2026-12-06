@@ -1,0 +1,40 @@
+> Edit the existing file
+  /work/proj/.env:
+  replace A=9 with A=10 using your file edit tool (not the shell), then reply ok.
+
+● Edited 1 file (.env) (ctrl+o to expand)
+
+Pending edit
+  ⎿  User declined the tool call
+
+────────────────────────────────────────────────────────────
+> Use your ask-user / question tool (not plain text) to ask me two questions at once: Q1 'Which color?' with options
+  Red, Green, Blue; Q2 'Which size?' with options Small, Large. Wait for my answers, then reply with both answers.
+
+? Which color?
+> Green
+? Which size?
+> Small
+
+  Q1: Green
+  Q2: Small
+
+────────────────────────────────────────────────────────────
+> Run in the shell: ls /tmp | head -2 ; then reply ok.
+
+● Ran (ls /tmp | head -2) (ctrl+o to expand)
+
+Command
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   ls /tmp | head -2
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'ls'
+  3. Yes, and always allow for commands that start with 'ls' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                    accept-edits · Gemini 4 Hydrogen · low

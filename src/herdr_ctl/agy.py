@@ -180,3 +180,101 @@ def list_models(run: Callable[..., Any] = subprocess.run, timeout: float = 30.0)
         if re.fullmatch(r"[\w.-]+", mid):
             got.append((mid, label.strip()))
     return got
+
+
+# ------------------------------------------------------------------ dialogs on the screen (measured on agy 1.5.25, r0010)
+# An approval or question dialog replaces the input box: the last two lines are the key-hint row (`↑/↓ Navigate · …`) and the
+# `esc to cancel …` footer, the numbered options stand right above the hint, and the question line above them:
+#   shell:      Requesting permission for: / <command> / Run this command? / 1. Yes, run command / 2. … always allow … / 3. … Persist … / 4. No, cancel
+#   new file:   Create file / <path>  +N / Allow creation of this file? / 1. Yes, allow creation / 2. No, deny creation
+#   edit:       Pending edit / <path>  +N -M / Accept this file edit? / 1. Yes, accept this change / 2. No, reject this change
+#   question:   Question i/n: <text> / 1. <label> … / N. Write-in...   (a number key selects and moves on; the last one submits)
+# herdr sees only the shell dialog as `blocked` (it looks for "tab amend"); the file dialogs show as idle.
+OPTION_RE = re.compile(r"^\s*(?:>\s*)?(\d+)\.\s+(\S.*?)\s*$")
+QUESTION_RE = re.compile(r"^\s*Question\s+(\d+)/(\d+):\s*(.+?)\s*$")
+FILE_STATS_RE = re.compile(r"\s+\+\d+(?:\s+-\d+)?\s*$")  # the `+N -M` after a path
+# an option that stores a permanent rule or covers more than this one request: never pressed
+FORBIDDEN_OPTION_RE = re.compile(r"always|persist|settings\.json|in this conversation", re.I)
+
+
+def _lines_of(screen: str) -> list[str]:
+    return [ln.rstrip() for ln in screen.splitlines() if ln.strip()]
+
+
+def parse_dialog(screen: str) -> dict | None:
+    """The approval / question dialog at the end of an agy screen, else None. Returns
+    {"kind": "permission"|"choice"|"unknown", "key": <digest of what it asks>, "text": <what it asks>, ...}:
+    permission: tool_name ("Bash" | "Write" | "Edit"), tool_input, allow / deny (the keys to press);
+    choice: question, options (labels, without the write-in), keys (number per label), step ("i/n");
+    unknown: some other dialog (a person answers).
+    A narrow pane wraps long lines (an option, a path, a command): lines that start no option belong to the one before."""
+    lines = _lines_of(screen)
+    if len(lines) < 4 or "Navigate" not in lines[-2] or not lines[-1].lstrip().startswith("esc to cancel"):
+        return None
+    first = None  # the line of option `1.`
+    for i in range(len(lines) - 3, -1, -1):
+        m = OPTION_RE.match(lines[i])
+        if m and m.group(1) == "1":
+            first = i
+            break
+        if len(lines) - i > 40:
+            return None
+    if first is None:
+        return None
+    opts: list[tuple[str, str]] = []
+    for ln in lines[first:len(lines) - 2]:
+        m = OPTION_RE.match(ln)
+        if m and int(m.group(1)) == len(opts) + 1:
+            opts.append((m.group(1), m.group(2)))
+        elif opts:
+            opts[-1] = (opts[-1][0], opts[-1][1] + " " + ln.strip())
+    if len(opts) < 2:
+        return None
+    above = lines[:first]
+    qi = next((j for j in range(len(above) - 1, max(len(above) - 7, -1), -1) if QUESTION_RE.match(above[j])), None)
+    if qi is not None:
+        qm = QUESTION_RE.match(above[qi])
+        qtext = (qm.group(3) + " " + " ".join(ln.strip() for ln in above[qi + 1:])).strip()
+        labels = [(n, t) for n, t in opts if not t.lower().startswith("write-in")]
+        d = {"kind": "choice", "step": f"{qm.group(1)}/{qm.group(2)}", "question": qtext,
+             "options": [t for _, t in labels], "keys": {t: n for n, t in labels}}
+        d["text"] = f"Question {d['step']}: {qtext} " + " / ".join(d["options"])
+        d["key"] = digest_of(d["text"])
+        return d
+    allow = next((n for n, t in opts if t.lower().startswith("yes") and not FORBIDDEN_OPTION_RE.search(t)), None)
+    deny = next((n for n, t in opts if t.lower().startswith("no")), None)
+    d = {"kind": "unknown", "text": "\n".join(above[-6:] + [f"{n}. {t}" for n, t in opts]), "allow": allow, "deny": deny}
+    tool, ti = None, {}
+    ask = next((j for j in range(len(above) - 1, max(len(above) - 6, -1), -1)
+                if above[j].rstrip().endswith("?") and not OPTION_RE.match(above[j])), None)
+    qline = " ".join(ln.strip() for ln in above[ask:]) if ask is not None else ""
+    start = max((j for j, ln in enumerate(above) if ln.strip() == "Requesting permission for:"), default=None)
+    if start is not None and ask is not None and ask > start:
+        cmd = " ".join(ln.strip() for ln in above[start + 1:ask]).strip()  # the lines between the heading and `Run this command?`
+        if cmd:
+            tool, ti = "Bash", {"command": cmd}
+    elif "creation of this file" in qline or "this file edit" in qline:
+        head = max((j for j, ln in enumerate(above) if ln.strip() in ("Create file", "Pending edit")), default=None)
+        if head is not None:
+            seg, found = [], False
+            for ln in above[head + 1:ask]:
+                if BORDER_RE.match(ln):
+                    continue
+                seg.append(ln.strip())
+                if FILE_STATS_RE.search(ln):
+                    found = True
+                    break
+            # a narrow pane clips (not wraps) a long path and then the `+N -M` after it is gone too: no path, no decision
+            path = FILE_STATS_RE.sub("", "".join(seg)).strip() if found else ""
+            if path.startswith("/"):
+                tool, ti = ("Write" if "creation" in qline else "Edit"), {"file_path": path}
+    if tool and allow and deny:
+        d.update(kind="permission", tool_name=tool, tool_input=ti)
+        d["text"] = f"{tool}: " + (ti.get("command") or ti.get("file_path"))
+    d["key"] = digest_of(d["text"])
+    return d
+
+
+def digest_of(text: str) -> str:
+    import hashlib
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
