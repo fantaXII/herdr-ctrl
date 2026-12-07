@@ -1,8 +1,10 @@
 """Auto-resume of a tab's ORCHESTRATOR after an LLM error (the work agents are the runner's job: runner._llm_recover).
 
 The hc tab's watcher calls `OrchResumer.tick` about every HC_ORCH_LLM_S (5s) seconds. One tick never sleeps: a detected
-error becomes a pending resume that fires once llm_retry_interval has passed with the orchestrator still idle/done and its
-screen unchanged (a change = the user is at it, or it started working: cancel). Same llm_retry_max / consecutive-count
+error becomes a pending resume that fires once llm_retry_interval has passed with the orchestrator still idle/done and,
+for claude, its screen unchanged (a change = the user is at it, or it started working: cancel). opencode errors are told
+apart by their record, so its screen is not compared (herdr's state_change_seq and the input box are). Every place that
+decides not to resume leaves an `llm_skip` line in answers.jsonl, once per reason. Same llm_retry_max / consecutive-count
 rules as the runner (llm_streak_reset_s). An authentication error is only announced, once.
 
 What counts as an error on a claude orchestrator's screen: its answers may quote 'too many requests', '429' or 'rate limit',
@@ -14,6 +16,7 @@ llm_error_patterns; a quote inside an answer paragraph never begins a block with
 paragraph means the agent went on."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -25,6 +28,8 @@ ORCH_CHECK_S = 5.0
 ORCH_RESUME_TEXT = "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요."
 READY = ("idle", "done")
 _MARKERS = "●⎿"
+STATUS_LAG_S = 15.0  # herdr may still say `working` after the error was recorded
+LOOKBACK_S = 600.0  # a restarted watcher still sees the recent error of an orchestrator that is stopped on it
 
 
 def check_interval_s() -> float:
@@ -85,6 +90,33 @@ class OrchResumer:
         self.t0 = time.time()
         self.st: dict[str, dict] = {}
 
+    def _skip(self, s: dict, who: dict, reason: str, ts: float | None = None, status: str | None = None, **extra) -> None:
+        """Audit why nothing is resumed; the same reason again is silent until the agent's state changes."""
+        from . import unattended as ua
+        key = (reason, ts, status)
+        if s.get("skip") != key:
+            s["skip"] = key
+            ua.audit(self.project, "llm_skip", who, role="orchestrator", reason=reason, status=status, error_ts=ts, **extra)
+
+    def _handled_ts(self, name: str) -> float:
+        """The newest error record an earlier watcher resumed or gave up on (from the audit log): not to be taken up again."""
+        from . import unattended as ua
+        newest = 0.0
+        try:
+            lines = ua.audit_path(self.project).read_text().splitlines()
+        except OSError:
+            return newest
+        for line in lines:
+            if '"consumed_ts"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+                if e.get("agent") == name and e.get("role") == "orchestrator":
+                    newest = max(newest, float(e["consumed_ts"]))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+        return newest
+
     def tick(self, ctx, now: float | None = None) -> list[str]:
         """Look at every open tab's orchestrator once. Returns the lines to show (also audited/notified)."""
         now = time.time() if now is None else now
@@ -99,12 +131,18 @@ class OrchResumer:
                 continue
             a = live.get(o.name)
             if a is None:
+                s = self.st.get(o.name) or {}
+                if s.get("pending") or s.get("settle"):
+                    self._skip(s, {"agent": o.name, "tab": tab.name}, "agent_missing")
                 self.st.pop(o.name, None)
                 llmwait.clear(self.project, o.name, llmwait.HCTRL)
                 continue
             try:
                 self._one(ctx, tab, o, a, now, said)
-            except HerdrError:
+            except HerdrError as e:
+                if o.name in self.st:
+                    self._skip(self.st[o.name], {"agent": o.name, "tab": tab.name}, "herdr_error",
+                               status=a.get("agent_status"), detail=str(e)[:200])
                 continue
             finally:  # display only: the shared wait entry lives exactly as long as a pending resume does
                 if (self.st.get(o.name) or {}).get("pending") is None:
@@ -142,30 +180,84 @@ class OrchResumer:
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
         return None if hit is None else (hit[0], hit[1], screen, None)
 
+    def _why_none(self, ctx, o, a, status, s) -> tuple[str, float | None, dict] | None:
+        """(reason, record ts, extra) when `_hit` found nothing although there is something it declined, else None
+        (no error at all is not a skip)."""
+        if not ((ctx.state.member(o.name) or {}).get("pane_id") or a.get("pane_id")):
+            return "no_pane", None, {}
+        if o.kind != "opencode":
+            return None
+        from .ocadapter import adapter_for, read_json
+        ad = adapter_for(ctx.project)
+        if ad is None:
+            return "no_adapter", None, {}
+        since = s["since"]
+        hit = ad.llm_status(ctx.project, o.name, since)
+        if hit is not None:  # a resumable error, but this state is not touched
+            ts = ad.last_error_ts(ctx.project, o.name, since) if hasattr(ad, "last_error_ts") else None
+            if ts is not None and ts <= s["consumed_ts"]:
+                return None
+            return ("approval_wait" if status == "blocked" else "status"), ts, {"error": hit[1][:200]}
+        if not hasattr(ad, "llm_path"):
+            return None
+        rec = read_json(ad.llm_path(ctx.project, o.name))
+        events = [e for e in (rec.get("events") if isinstance(rec, dict) else None) or [] if isinstance(e, dict)]
+        errors = [i for i, e in enumerate(events) if e.get("type") == "error" and e.get("ts", 0) >= since]
+        if not errors or events[errors[-1]].get("ts", 0) <= s["consumed_ts"]:
+            return None
+
+        def text(e):
+            return f"{e.get('name') or 'error'} {e.get('statusCode') or ''} {e.get('message') or ''}".strip()[:200]
+        last = events[errors[-1]]
+        ts = last.get("ts", 0)
+        if "abort" not in str(last.get("name") or "").lower():
+            return "not_retryable", ts, {"error": text(last)}
+        # not resumed: it cannot be told from the user's own Esc. What came before it is only written down.
+        before = [e for e in events[:errors[-1]] if e.get("type") in ("error", "retry")
+                  and "abort" not in str(e.get("name") or "").lower() and ts - e.get("ts", 0) <= LOOKBACK_S]
+        return "aborted", ts, {"error": text(last), **({"previous": text(before[-1])} if before else {})}
+
     def _one(self, ctx, tab, o, a, now, said):
         from .progress import screen_digest
         from . import unattended as ua
         from .runner import llm_interval, llm_streak_reset_s
-        s = self.st.setdefault(o.name, {"since": self.t0, "streak": 0, "last": None, "worked": False, "pending": None,
-                                        "gave_up": False, "auth_told": False,
-                                        "consumed_ts": 0.0, "consumed_flag": False})
         status = a.get("agent_status")
+        s = self.st.get(o.name)
+        if s is None:  # opencode may stay `blocked` after an LLM error (llm_blocked answers only when nothing is open)
+            back = status in READY or (status == "blocked" and o.kind == "opencode")
+            s = self.st[o.name] = {"since": self.t0 - (LOOKBACK_S if back else 0), "streak": 0, "last": None,
+                                   "worked": False, "pending": None, "gave_up": False, "auth_told": False,
+                                   "consumed_ts": self._handled_ts(o.name), "consumed_flag": False}
         who = {"agent": o.name, "tab": tab.name}
         if status == "working":  # it is going: the error (if any) is over, a pending resume is moot
+            w = s["pending"] or s.get("settle")
             self._consume(s)  # someone else got it going
+            if s.get("status") != "working":
+                s["skip"] = None
+            s["status"] = status
+            if w:
+                self._skip(s, who, "working", w["ts"], status, **self._consumed(w))
             s["consumed_flag"] = False  # a turn ran after that error: whatever claude's screen shows next is a NEW error (consumed_ts stays: opencode tells errors apart by ts)
             s["settle"] = None  # (our own resume cleared `pending` when it was sent)
             s["pending"], s["gave_up"], s["auth_told"] = None, False, False
             if s["last"] is not None:
                 s["worked"] = True
-            s["since"] = now
+            s["since"] = now - STATUS_LAG_S
             return
+        s["status"] = status
         hit = self._hit(ctx, tab, o, a, status, s)
         if hit is None:
+            why = self._why_none(ctx, o, a, status, s)
+            w = s["pending"] or s.get("settle")
+            if why:
+                self._skip(s, who, why[0], why[1], status, **why[2])
+            elif w:
+                self._skip(s, who, "error_gone", w["ts"], status)
             s["pending"], s["settle"], s["consumed_flag"] = None, None, False  # nothing (any more) to resume; the next error is a new one
             return
         kind, reason, screen, ts = hit
-        dig = screen_digest(screen, o.kind or "claude")
+        # opencode: the record says which error this is, and its screen moves on its own, so it is not compared
+        dig = None if o.kind == "opencode" else screen_digest(screen, o.kind or "claude")
         if (ts is not None and ts <= s["consumed_ts"]) or (ts is None and s["consumed_flag"]):
             s["pending"], s["settle"] = None, None  # this very error was already given up on because of user activity: only a NEW one counts
             return
@@ -194,6 +286,7 @@ class OrchResumer:
             if w is not None and seq is not None and w.get("seq") is not None and w["seq"] != seq:
                 self._consume(s, w)
                 s["pending"], s["settle"] = None, None
+                self._skip(s, who, "state_changed", w["ts"], status, **self._consumed(w))
                 return
         if p is None or (ts is not None and p["ts"] is not None and ts > p["ts"]):
             # A new error. The screen of an agent that has just stopped still settles for a few seconds (measured: it
@@ -208,6 +301,7 @@ class OrchResumer:
         if p["digest"] != dig or p["reason"] != reason:  # the screen moved while we waited: the user is at it
             self._consume(s)
             s["pending"] = None
+            self._skip(s, who, "screen_changed", p["ts"], status, **self._consumed(p))
             return
         if now - p["at"] < interval:
             self._show_wait(o, s, p, interval, tab.policy["llm_retry_max"])
@@ -215,20 +309,25 @@ class OrchResumer:
         if input_has_text(o.kind or "claude", screen):  # a draft the user did not send: our text would be appended to it
             self._consume(s)
             s["pending"] = None
+            self._skip(s, who, "input_draft", p["ts"], status, **self._consumed(p))
             return
         if s["last"] is not None and s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval):
             s["streak"] = 0  # it got going after the last resume: this is a new error, count from 0
         limit = tab.policy["llm_retry_max"]
         if s["streak"] >= limit:
+            self._consume(s)  # `since` reaches back a little: this record must not be taken up again
             s["gave_up"], s["pending"] = True, None
-            ua.audit(self.project, "llm_giveup", who, role="orchestrator", reason=reason[:200], n=s["streak"])
+            ua.audit(self.project, "llm_giveup", who, role="orchestrator", reason=reason[:200], n=s["streak"], **self._consumed(p))
             self.h.notify("LLM 오류 반복", f"orchestrator '{o.name}': 자동 재개 {s['streak']}회 연속 후에도 {reason[:160]}")
             said.append(f"[hctrl watch] orchestrator '{o.name}': LLM 오류 반복 — 자동 재개 {s['streak']}회 연속 후에도 그대로라 멈춥니다 ({reason[:100]})")
             return
         self._send(ctx, o, a, status)
+        if p["ts"] is not None:  # handled: `since` reaches back a little, the same record must not be resumed twice
+            s["consumed_ts"] = max(s["consumed_ts"], p["ts"])
+        s["skip"] = None
         s["streak"] += 1
         s["last"], s["worked"], s["pending"], s["since"] = now, False, None, now
-        ua.audit(self.project, "llm_retry", who, role="orchestrator", n=s["streak"], streak=s["streak"], reason=reason[:200], wait_s=interval)
+        ua.audit(self.project, "llm_retry", who, role="orchestrator", n=s["streak"], streak=s["streak"], reason=reason[:200], wait_s=interval, **self._consumed(p))
         said.append(f"[hctrl watch] orchestrator '{o.name}': LLM 오류로 멈춰 이어서 하라고 지시했습니다 "
                     f"({s['streak']}/{limit}회, {interval:g}초 대기): {reason[:100]}")
 
@@ -244,6 +343,11 @@ class OrchResumer:
         if streak == 0 and not p.get("told"):
             p["told"] = True
             self.h.notify(f"hctrl: {o.name} LLM 오류 — {interval:g}초 후 재시도", p["reason"][:200])
+
+    @staticmethod
+    def _consumed(p: dict) -> dict:
+        """The audit field a later watcher reads back (_handled_ts)."""
+        return {} if p.get("ts") is None else {"consumed_ts": p["ts"]}
 
     @staticmethod
     def _consume(s: dict, p: dict | None = None) -> None:

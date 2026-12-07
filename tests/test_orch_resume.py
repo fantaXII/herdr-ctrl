@@ -1,6 +1,7 @@
 """(B) orchestrator LLM-error auto-resume (orchresume.OrchResumer), driven tick by tick with a fake clock."""
 import json
 import textwrap
+import time
 
 import pytest
 
@@ -274,13 +275,16 @@ def test_opencode_blocked_by_the_error_is_typed_but_an_approval_wait_is_ignored(
 
 def test_opencode_short_normal_turn_after_the_error_is_not_resumed_by_the_old_record(oc):
     """1.x: the user answers during our wait and the 3 s turn falls between two ticks (no `working` seen). The old
-    record is still the newest one; the changed screen consumed it, so it never fires -- until a newer record arrives."""
+    record is still the newest one; herdr's status-change counter consumed it, so it never fires -- until a newer record arrives."""
     ctx, rec = oc
+    box = {"n": 1}
+    with_seq(ctx, box)
     r = O.OrchResumer(ctx.project, ctx.h)
     rec["status"], rec["ts"] = ("retry", "APIError 429 too many requests"), 1000.0
     show(ctx, "┃  too many requests\n", status="idle")
     run(ctx, r, 100, 103)  # settled: pending
     show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n", status="idle")  # the user's message and its answer
+    box["n"] = 3
     assert run(ctx, r, 105, 120, 300) == [] and not resumed(ctx)
     rec["ts"] = 3000.0  # a NEW error record
     show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n┃  too many requests (again)\n", status="idle")
@@ -366,3 +370,123 @@ def test_activity_before_the_wait_even_started_is_also_old_news(lv):
     run(lv, r, 100)  # first sighting only
     box["n"] = 3
     assert run(lv, r, 104, 130, 300) == [] and not resumed(lv)
+
+
+# ---------------------------------------------------- late status, restarted watcher, why nothing was resumed
+def skips(ctx):
+    return [a for a in audit_rows(ctx) if a["event"] == "llm_skip"]
+
+
+@pytest.fixture
+def real(tmp_path, monkeypatch):
+    """opencode orchestrator with a real adapter's record reading; returns (ctx, write(*events))."""
+    monkeypatch.setenv("HC_LLM_RETRY_S", "10")
+    ctx = make_ctx(make_project(tmp_path, SAMPLE.replace("orchestrator: { kind: claude, model: opus, goal: \"로그인 모듈\" }",
+                                                         "orchestrator: { kind: opencode, model: anthropic/claude-sonnet-5-5 }")))
+    up(ctx, start_watch=False)
+    for a in ctx.h.agents.values():
+        a.status = "idle"
+    ad = ocadapter.OpenCodeV1()
+    monkeypatch.setattr(ocadapter, "adapter_for", lambda project: ad)
+
+    def write(*events):
+        ocadapter.write_json(ad.llm_path(ctx.project, ORCH), {"events": list(events)})
+    return ctx, write
+
+
+def err(ts, name="APIError", code=429, message="too many requests"):
+    return {"ts": ts, "type": "error", "name": name, "message": message, "statusCode": code, "isRetryable": code == 429}
+
+
+def test_an_error_recorded_while_the_status_still_said_working_is_resumed(real):
+    ctx, write = real
+    t = time.time()
+    r = O.OrchResumer(ctx.project, ctx.h)
+    write(err(t + 100))
+    ctx.h.agents[ORCH].status = "working"
+    run(ctx, r, t + 105, t + 110)  # herdr is 10s late
+    ctx.h.agents[ORCH].status = "idle"
+    run(ctx, r, t + 115, t + 126)
+    assert len(resumed(ctx)) == 1
+    ctx.h.agents[ORCH].status = "working"
+    run(ctx, r, t + 128)  # the resumed turn: the window reaches back over the handled record
+    ctx.h.agents[ORCH].status = "idle"
+    run(ctx, r, t + 140, t + 160)
+    assert len(resumed(ctx)) == 1
+
+
+def test_opencode_resumes_although_the_screen_keeps_changing(oc):
+    ctx, rec = oc
+    r = O.OrchResumer(ctx.project, ctx.h)
+    rec["status"], rec["ts"] = ("retry", "APIError 429"), 1000.0
+    for t in (100, 104, 111):
+        show(ctx, f"┃  화면 {t}\n", status="idle")
+        run(ctx, r, t)
+    assert len(resumed(ctx)) == 1
+
+
+def test_aborted_is_not_resumed_and_is_logged_once_with_the_error_before_it(real):
+    ctx, write = real
+    t = time.time()
+    write(err(t - 30), err(t - 20, "MessageAbortedError", None, "aborted"))
+    r = O.OrchResumer(ctx.project, ctx.h)
+    assert run(ctx, r, t, t + 11, t + 30, t + 60) == [] and not resumed(ctx)
+    row, = skips(ctx)
+    assert row["reason"] == "aborted" and row["agent"] == ORCH and "429" in row["previous"]
+
+
+def test_a_restarted_watcher_takes_up_a_recent_error_but_not_a_handled_one(real):
+    ctx, write = real
+    t = time.time()
+    write(err(t - 120))
+    run(ctx, O.OrchResumer(ctx.project, ctx.h), t, t + 11)
+    assert len(resumed(ctx)) == 1
+    run(ctx, O.OrchResumer(ctx.project, ctx.h), t + 20, t + 31)  # restarted again: already resumed
+    assert len(resumed(ctx)) == 1
+
+
+@pytest.mark.parametrize("age,status", [(700, "idle"), (700, "blocked"), (120, "unknown")])
+def test_the_lookback_is_ten_minutes_and_for_stopped_orchestrators_only(real, age, status):
+    ctx, write = real
+    t = time.time()
+    write(err(t - age))
+    ctx.h.agents[ORCH].status = status
+    run(ctx, O.OrchResumer(ctx.project, ctx.h), t, t + 11)
+    assert not resumed(ctx) and not [c for c in ctx.h.calls if c[0] == "typed_prompt"]
+
+
+@pytest.mark.parametrize("screen,typed", [("error", 1), ("Allow once   Allow always   Reject", 0)])
+def test_a_restarted_watcher_takes_up_the_error_a_blocked_orchestrator_stopped_on(real, screen, typed):
+    ctx, write = real
+    t = time.time()
+    write(err(t - 120))
+    show(ctx, screen, status="blocked")
+    run(ctx, O.OrchResumer(ctx.project, ctx.h), t, t + 11)
+    assert len([c for c in ctx.h.calls if c[0] == "typed_prompt"]) == typed  # never over an open request
+
+
+def test_skip_reasons_are_logged_once_per_state(lv):
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL.replace("❯ ", "❯ 쓰던 글"))
+    run(lv, r, 100, 111, 120, 130, 200)
+    assert [a["reason"] for a in skips(lv)] == ["input_draft"]
+    lv.h.agents[ORCH].status = "working"
+    run(lv, r, 210, 215)
+    show(lv, ERR + TAIL)
+    run(lv, r, 220, 224)
+    lv.h.agents[ORCH].status = "working"
+    run(lv, r, 226, 228, 230)
+    assert [a["reason"] for a in skips(lv)] == ["input_draft", "working"]
+
+
+def test_approval_wait_and_not_retryable_are_logged(real):
+    ctx, write = real
+    t = time.time()
+    r = O.OrchResumer(ctx.project, ctx.h)
+    write(err(t + 1))
+    show(ctx, "Allow once   Allow always   Reject", status="blocked")
+    run(ctx, r, t + 5, t + 10, t + 15)
+    write(err(t + 20, code=400, message="bad request"))
+    show(ctx, "", status="idle")
+    run(ctx, r, t + 25, t + 30)
+    assert [a["reason"] for a in skips(ctx)] == ["approval_wait", "not_retryable"] and not resumed(ctx)
