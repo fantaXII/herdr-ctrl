@@ -86,7 +86,7 @@ class FakeUI:
     def __init__(self, busy=False, asked=False):
         self.busy, self.restart_requested = busy, asked
 
-    def in_use(self):
+    def editing(self):
         return self.busy
 
 
@@ -176,14 +176,24 @@ def test_state_reports_version_status(session_ui):
     assert st == 200 and res["update"]["version"] == __version__ and res["update"]["state"] is None
 
 
-def test_page_in_use_until_idle(session_ui, monkeypatch):
+def test_open_page_without_edits_does_not_hold_restart(session_ui):
     c = Client(session_ui)
     c.login()
     st, res = c.json("GET", "/api/ping")
     assert (st, res["ok"], res["version"]) == (200, True, __version__) and res["update"]["version"] == __version__
-    assert session_ui.in_use()
-    session_ui.last_seen -= 1000
-    assert not session_ui.in_use()
+    assert not session_ui.editing()  # open but nothing unsaved: the watcher may restart (the page reloads)
+
+
+def test_page_with_unsaved_edits_holds_restart_until_saved_or_idle(session_ui):
+    c = Client(session_ui)
+    c.login()
+    c.json("GET", "/api/ping?unsaved=1")
+    assert session_ui.editing()
+    c.json("GET", "/api/ping")  # saved (or discarded): the next ping says so
+    assert not session_ui.editing()
+    c.json("GET", "/api/ping?unsaved=1")
+    session_ui.last_seen -= 1000  # page closed with edits: stop waiting once it is idle
+    assert not session_ui.editing()
 
 
 def test_restart_request_only_in_session_mode(session_ui, tmp_path):

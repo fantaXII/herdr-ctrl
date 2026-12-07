@@ -226,5 +226,5 @@ def run_update(check_only: bool = False, fetch: Fetch = _fetch, target: Path | N
         tmp.unlink(missing_ok=True)
     out(f"✔ 업데이트 완료: v{current} → {tag}")
     out("  설정(config.yaml, 프로젝트 목록, 상태)은 그대로입니다. "
-        "실행 중인 herdr 세션의 _hc 탭은 설정 UI를 쓰고 있지 않으면 곧 새 버전으로 다시 시작합니다.")
+        "실행 중인 herdr 세션의 _hc 탭은 곧 새 버전으로 다시 시작합니다 (설정 UI에 저장 안 된 변경이 있으면 저장한 뒤).")
     return 0

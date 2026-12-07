@@ -181,7 +181,8 @@ class UIServer:
         self._integrations: dict | None = None
         self._integrations_at = 0.0  # monotonic time of the last `herdr integration status`
         self._tokens: dict[str, float] = {}  # one-time link token -> expiry (monotonic)
-        self.last_seen = time.monotonic()  # last link or API call: an open page pings (see in_use)
+        self.last_seen = time.monotonic()  # last link or API call: an open page pings (see editing)
+        self.unsaved = False  # the open page's last ping said it holds edits not saved yet (see editing)
         self.restart_requested = False  # session mode: the page asked the _hc watcher to restart
         # cookie value; a restarted _hc watcher passes the old one (with the old port) so an open page
         # keeps working across the restart
@@ -219,9 +220,11 @@ class UIServer:
         url = f"http://127.0.0.1:{self.port}/?t={token}"
         return url + (f"&p={quote(project, safe='')}" if project else "")
 
-    def in_use(self) -> bool:
-        """A page was open recently (it pings every PING_S while open, even in a background tab)."""
-        return time.monotonic() - self.last_seen < IDLE_S
+    def editing(self) -> bool:
+        """An open page holds unsaved edits (its pings, every PING_S even in a background tab, say so).
+        Only then does the _hc watcher put off a restart: a page without edits just reloads into the
+        new version on the same address."""
+        return self.unsaved and time.monotonic() - self.last_seen < IDLE_S
 
     def redeem(self, token: str) -> bool:
         with self._lock:
@@ -528,6 +531,7 @@ class UIServer:
                     "version": __version__, "update": update.status()}
         if parts == ["ping"] and method == "GET":
             from . import __version__, update
+            self.unsaved = (body or {}).get("unsaved") == "1"
             # the page reloads when the server got newer; "update" lets an open page show a version that
             # was installed after it loaded ("installed" state: restart applies it)
             return {"ok": True, "version": __version__, "update": update.status()}

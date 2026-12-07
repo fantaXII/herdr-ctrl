@@ -431,7 +431,7 @@ function updateBody(msg) {
   } else if (u.state === "installed") {
     title = vv(u.installed) + "이(가) 설치되었습니다";
     body = [h("p", {}, S.mode === "session"
-      ? "이 설정 창을 닫으면 _hc 탭이 자동으로 새 버전으로 다시 시작합니다. 지금 적용하면 새 버전의 설정 창이 새로 열립니다."
+      ? "저장하지 않은 변경을 저장하거나 버리면 _hc 탭이 자동으로 새 버전으로 다시 시작하고, 이 창도 새 버전으로 다시 열립니다. 지금 적용하면 바로 바뀝니다."
       : "hctrl을 다시 실행하면 새 버전이 적용됩니다.")];
     actions = [close, S.mode === "session" ? h("button", { class: "primary", onclick: (e) => restartNow(e.target) }, "지금 적용") : null];
   } else {
@@ -465,12 +465,13 @@ async function restartNow(btn) {
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); toast("복사했습니다: " + t); } catch (e) { toast(t); }
 }
-// tell the server this page is open: the _hc watcher waits for it to close before restarting.
+// tell the server this page is open and whether it holds unsaved edits: only then does the _hc watcher
+// put off a restart.
 // After a restart the server is back on this address as a newer version: reload into it.
 let newerTold = false;
 async function ping() {
   try {
-    const r = await api("GET", "/api/ping");
+    const r = await api("GET", "/api/ping" + (unsaved() ? "?unsaved=1" : ""));
     if (r.update) renderUpdate(r.update);  // an install done while this page is open shows up as "설치됨 · 적용 대기"
     if (!S.serverVersion || !r.version || r.version === S.serverVersion) return;
     if (!unsaved()) { location.reload(); return; }

@@ -1072,7 +1072,7 @@ class Menu:
         new = update.disk_version()
         if new and new != __version__:
             # A newer hctrl is installed: pressing [s] must open that version's UI, not the old process's page.
-            # Pressing it is an explicit choice, so it wins over the "UI in use" deferral in _upgrade();
+            # Pressing it is an explicit choice, so it wins over the "unsaved edits" deferral in _upgrade();
             # cmd_watch re-execs and resumes the same port/cookie, so an already open page keeps working.
             raise Reexec(new, reopen_ui=True, announce=True)
         if self.ui is None:  # one server per watch process; each press mints a fresh one-time link
@@ -1138,8 +1138,8 @@ class Reexec(Exception):
 
 
 def _upgrade(menu: Menu | None, told: str | None) -> str | None:
-    """Raise Reexec when the installed hctrl differs from this process and the settings UI is not in
-    use (an open page may hold unsaved edits). Returns the version already reported as deferred."""
+    """Raise Reexec when the installed hctrl differs from this process, unless an open settings page
+    holds unsaved edits. Returns the version already reported as deferred."""
     from . import __version__, update
     ui = menu.ui if menu else None
     new = update.disk_version()
@@ -1147,9 +1147,10 @@ def _upgrade(menu: Menu | None, told: str | None) -> str | None:
         raise Reexec(new or __version__, reopen_ui=True)
     if not new or new == __version__:
         return told
-    if ui is not None and ui.in_use():
+    if ui is not None and ui.editing():
         if told != new:
-            print(f"[hctrl watch] 새 버전 v{new} 설치됨 — 설정 UI를 쓰는 중이라 닫은 뒤 자동으로 전환합니다",
+            print(f"[hctrl watch] 새 버전 v{new} 설치됨 — 설정 UI에 저장 안 된 변경이 있어, 저장하거나 닫은 뒤 "
+                  "자동으로 전환합니다",
                   flush=True)
         return new
     raise Reexec(new)

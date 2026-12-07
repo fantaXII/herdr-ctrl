@@ -138,14 +138,14 @@ def test_open_browser_detaches_stdin(monkeypatch):
 class _BusyUI:
     port, secret = 4321, "s3cret"
 
-    def in_use(self):
+    def editing(self):
         return True
 
     def stop(self):
         pass
 
 
-def test_settings_restarts_into_installed_newer_version_even_when_ui_in_use(project, monkeypatch):
+def test_settings_restarts_into_installed_newer_version_even_when_ui_has_unsaved_edits(project, monkeypatch):
     # an old settings server (in use) must not be reused once a newer hctrl is installed on disk
     from herdr_ctl import update
     monkeypatch.setattr(update, "disk_version", lambda: "99.0.0")
