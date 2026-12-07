@@ -1175,12 +1175,14 @@ def cmd_changes(args) -> int:
 
 def cmd_restart(args) -> int:
     """Default: continue the same conversation (reloads settings, skills, MCP). --fresh: a new one with a
-    handoff file; --no-handoff: a new one without."""
-    from .watch import restart
+    handoff file; --no-handoff: a new one without. --stop-holder: stop the run/job holding the agent's lock first."""
+    from .watch import busy_message, holder_run, restart, stop_holder
     ctx = load_ctx(args)
     actor = current_actor(ctx)
     resume = not (args.fresh or args.no_handoff)
     if args.tab:
+        if args.stop_holder:
+            raise Fail("--stop-holder는 agent 하나를 재시작할 때만 쓸 수 있습니다 (hctrl restart <agent> --stop-holder)")
         from .tabops import restart_tab
         guard(ctx, actor, "restart")  # a whole tab (orchestrator included): the user only
         from .watch import log_line
@@ -1202,7 +1204,21 @@ def cmd_restart(args) -> int:
         if pend:
             raise ScopeError(f"'{args.name}'의 설정이 적용 대기 중입니다 ({pend[0].detail}). orchestrator는 설정 변경을 "
                              "반영하는 재시작을 할 수 없습니다. 사용자가 hctrl changes로 반영하세요")
-    print(restart(ctx, args.name, handoff=not args.no_handoff, resume=resume))
+    again = lambda: restart(ctx, args.name, handoff=not args.no_handoff, resume=resume)  # noqa: E731
+    try:
+        print(again())
+        return 0
+    except LockBusy as e:
+        if not args.stop_holder:
+            raise Fail(busy_message(e)) from e
+        rid = holder_run(e.holder)
+        if rid is None:
+            raise Fail(f"{e}. 작업(run/job)이 아니라서 중단하지 않습니다. 끝난 뒤 다시 재시작하세요") from e
+        from .runner import load_run
+        guard(ctx, actor, "stop", sorted({s["agent"] or s["shell"] for s in load_run(ctx.project, rid)["steps"]}))
+        print(f"{rid} 작업을 중단합니다 ('{args.name}'의 잠금)", flush=True)
+        stop_holder(ctx, e)
+    print(again())
     return 0
 
 
@@ -1349,6 +1365,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tab", help="탭 전체 (작업 agent 먼저, orchestrator 마지막)")
     s.add_argument("--fresh", action="store_true", help="새 대화로 시작 (인수인계 파일 전달)")
     s.add_argument("--no-handoff", action="store_true", help="새 대화로 시작 (인수인계 없이)")
+    s.add_argument("--stop-holder", action="store_true", help="작업(run/job)이 agent를 잡고 있으면 중단한 뒤 재시작")
     s = sub.add_parser("watch", help="설정 변경 감시 (_hc 탭에서 자동 실행)")
     s.add_argument("--interval", type=float, default=2.0)
     s = sub.add_parser("auto", help="무인 모드 보기/켜기/끄기: auto | auto on <answer|approve> (--for 6h | --answers N --steps N) | auto off")

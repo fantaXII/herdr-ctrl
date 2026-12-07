@@ -370,7 +370,7 @@ def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
 def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True) -> list[str]:
     """Restart every agent of a tab: work agents first, the orchestrator last."""
     from .state import LockBusy
-    from .watch import restart
+    from .watch import busy_message, restart
     tab = _tab(ctx, name)
     order = [m for m in tab.agents] + ([tab.orchestrator] if tab.orchestrator else [])
     out = []
@@ -380,6 +380,8 @@ def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True) 
             continue
         try:
             out.append(restart(ctx, m.name, handoff=handoff, resume=resume))
-        except (RuntimeError, KeyError, HerdrError, LockBusy) as e:
+        except LockBusy as e:
+            out.append(f"{m.name}: ✘ {busy_message(e)}")
+        except (RuntimeError, KeyError, HerdrError) as e:
             out.append(f"{m.name}: ✘ {e}")
     return out

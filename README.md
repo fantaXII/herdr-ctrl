@@ -581,7 +581,10 @@ hctrl restart x1             # 같은 대화로 이어서 (기본)
 hctrl restart x1 --fresh     # 인수인계 파일을 남기고 새 대화로
 hctrl restart x1 --no-handoff  # 인수인계 없이 새 대화로 (LLM 오류·context 한도로 대화가 망가졌을 때)
 hctrl restart --tab X        # 탭 X 전체 (작업 agent 먼저, orchestrator 마지막)
+hctrl restart x1 --stop-holder  # x1을 잡고 있는 작업(run/job)을 중단한 뒤 재시작
 ```
+
+- **`agent 'x1' is locked by j0046`**: 작업(run/job)은 단계가 끝날 때까지 agent를 잠그므로 그동안은 재시작이 실패합니다. `--stop-holder`를 주면 그 작업을 `hctrl stop`처럼 중단하고(flow라면 **flow 전체**), 잠금이 풀리길 최대 10초 기다린 뒤 재시작합니다. 잠근 쪽이 다른 재시작·역할 알림·창 이동이면 중단하지 않고 거절합니다. agent 하나를 재시작할 때만 쓸 수 있고(`--tab`과 함께 못 씀), orchestrator는 자기 탭 안의 작업만 중단할 수 있습니다. `_hc` 탭 `[r]`이 이 잠금 때문에 실패하면 `[s] 작업 중단 후 재시작`이 나옵니다.
 
 - **대화가 망가졌을 때**(LLM 오류, context 한도를 넘어 compact도 안 될 때): 같은 대화로 이어서 시작하면 같은 상태로 돌아가고, `--fresh`는 그 agent에게 인수인계를 쓰게 해서 역시 실패합니다. `--no-handoff`(`_hc` 탭 `[r]` → `[n]`)로 새 대화를 시작하세요. 이어 갈 대화를 불러오다 agent가 바로 종료되면 hctrl이 새 대화로 다시 시작하고 그렇게 알려 줍니다. 시작 직후 agent가 사라지면 "재시작 완료" 대신 실패로 알립니다.
 - **창에서 직접 다시 띄운 agent**: agent를 종료하고 그 창에서 `opencode`/`claude`를 손으로 다시 실행하면 herdr는 그것을 이름 없는 agent로 봅니다. hctrl은 그 창의 같은 종류 agent에 이름을 다시 붙여(`send`·`ask`·`restart`·`up`·`status` 때) 원래 agent로 다룹니다. orchestrator도 `hctrl restart <agent>`로 자기 탭 agent를 다시 시작할 수 있습니다(`hctrl up`은 사용자 전용).

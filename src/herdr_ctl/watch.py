@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from .config import check_file, format_issues
 from . import agyresp, llmwait, orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
-from .state import State, acquire, digest, read_json, release, write_json
+from .state import LockBusy, State, acquire, digest, lock_holder, read_json, release, write_json
 from .up import (
     Ctx,
     deliver_pending_brief,
@@ -231,6 +232,36 @@ def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
             raise _missing(name, hp, turned)
         hp.write_text(previous)  # the agent kept its earlier handoff as current
     return hp
+
+
+STOP_HOLDER_WAIT_S = 10.0  # `restart --stop-holder`: how long the stopped run's lock may take to go
+
+
+def holder_run(holder: dict | None) -> str | None:
+    """The run/job id holding an agent lock; None for any other holder (restart, role-apply, relocate): not to be stopped."""
+    owner = str((holder or {}).get("owner") or "")
+    return owner if re.fullmatch(r"[rj]\d{4,}", owner) else None
+
+
+def busy_message(e: LockBusy) -> str:
+    rid = holder_run(e.holder)
+    if rid is None:
+        return str(e)
+    return f"{e}. 작업 {rid}을(를) 중단하고 재시작하려면: hctrl restart {e.name} --stop-holder"
+
+
+def stop_holder(ctx: Ctx, e: LockBusy) -> str:
+    """Stop the run that holds the lock and wait for the lock to go. Returns the run id."""
+    from .runner import stop
+    rid = holder_run(e.holder)
+    stop(ctx, rid)
+    deadline = _now() + STOP_HOLDER_WAIT_S
+    while (lock_holder(ctx.project, e.name) or {}).get("owner") == rid:
+        if _now() >= deadline:
+            raise RuntimeError(f"{rid}을(를) 중단했지만 '{e.name}'의 잠금이 {STOP_HOLDER_WAIT_S:g}초 안에 풀리지 않았습니다. "
+                               "hctrl status로 확인한 뒤 다시 재시작하세요")
+        _sleep(0.2)
+    return rid
 
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
@@ -1005,7 +1036,20 @@ class Menu:
         if how is None:
             return
         flag = {"f": ["--fresh"], "n": ["--no-handoff"]}.get(how, [])
-        self._hctrl("restart", *target, *flag)
+        if self._hctrl("restart", *target, *flag) not in (0, 130):
+            self._offer_stop_holder(names if target[0] == "--tab" else target, flag)
+
+    def _offer_stop_holder(self, names: list[str], flag: list[str]) -> None:
+        """A restart failed: for agents a run/job still holds, offer to stop that work and restart them."""
+        held = {n: holder_run(lock_holder(self.project, n)) for n in names}
+        held = {n: rid for n, rid in held.items() if rid}
+        if not held:
+            return
+        what = ", ".join(f"{n} ← {rid}" for n, rid in held.items())
+        if self._choose(f"작업이 잠금을 잡고 있습니다 ({what})  [s] 작업 중단 후 재시작  [Enter] 취소 > ", "s") is None:
+            return
+        for n in held:
+            self._hctrl("restart", n, "--stop-holder", *flag)
 
     def _pick_restart_target(self, tab: str, names: list[str]) -> list[str] | None:
         """[a] whole tab or an agent by its number in the list (never by typed name: no typos). Up to 9 agents: one key.
