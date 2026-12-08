@@ -106,9 +106,11 @@ def test_server_env_strips_claude_markers(monkeypatch):
 
 def test_pane_agent_env_and_shell_name_read_proc(monkeypatch):
     """The environment the agent CLI was started with, and the shell's name while a command runs."""
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                             env={"OPENCODE_CONFIG": "/s/a=b.json"})
+    child = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(30)"],
+                             env={"OPENCODE_CONFIG": "/s/a=b.json"}, stdout=subprocess.PIPE)
     try:
+        # Popen returns while the exec may still be setting up: /proc/<pid>/environ reads empty for a moment
+        assert child.stdout.readline() == b"\n"
         h = Herdr.__new__(Herdr)
         info = {"shell_pid": os.getpid(), "foreground_processes": [{"pid": child.pid, "name": "opencode"}]}
         monkeypatch.setattr(h, "call", lambda *a, **k: {"process_info": info}, raising=False)
@@ -119,4 +121,4 @@ def test_pane_agent_env_and_shell_name_read_proc(monkeypatch):
         assert h.pane_agent_env("p", "opencode") is None
     finally:
         child.kill()
-        child.wait()
+        child.communicate()  # reaps it and closes the pipe
