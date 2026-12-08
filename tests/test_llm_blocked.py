@@ -106,6 +106,18 @@ def run_one(ctx):
     return execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
 
 
+def waited_for_approval(ctx, monkeypatch):
+    """Run the step into an approval wait it never leaves: the job waits (not final) until the step's time limit."""
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    monkeypatch.setenv("HC_HOOK_GRACE_S", "0.05")
+    ctx.cfg.flows["one"].steps[0].timeout_s = 0.5
+    before = len(ctx.h.notifications)
+    rec = run_one(ctx)
+    assert rec["status"] == "timeout" and "승인 대기" in rec["steps"][0]["error"] and "LLM" not in rec["steps"][0]["error"]
+    assert any("승인 대기" in str(n) for n in ctx.h.notifications[before:])
+    return rec
+
+
 def typed(ctx):
     return [c for c in ctx.h.calls if c[0] == "typed_prompt"]
 
@@ -175,8 +187,7 @@ def test_open_permission_keeps_the_approval_wait_two_x(tmp_path, monkeypatch, fa
     ctx, svc = make(tmp_path, monkeypatch, fake_opencode, 2, "off")
     svc.permissions = [{"id": "per_1", "sessionID": "ses_o1", "action": "shell", "resources": ["ls"]}]
     n = failing(ctx, svc, then_ok_on=99)
-    rec = run_one(ctx)
-    assert rec["status"] == "blocked" and "승인 대기" in rec["steps"][0]["error"] and "LLM" not in rec["steps"][0]["error"]
+    rec = waited_for_approval(ctx, monkeypatch)
     assert n["k"] == 1 and not typed(ctx) and not rec["steps"][0].get("llm_resumes")
     svc.permissions, svc.forms = [], [{"id": "frm_1", "sessionID": "ses_o1", "metadata": {"kind": "question"}}]
     rec = run_one(ctx)  # an open question counts the same
@@ -191,8 +202,8 @@ def test_open_dialog_on_screen_keeps_the_approval_wait_one_x(tmp_path, monkeypat
         ctx.h._pane(agent.pane_id).output += "  △ Permission required\n  Allow once   Allow always   Reject\n"
         return "blocked"
     ctx.h.on_prompt["o1"] = cb
-    rec = run_one(ctx)
-    assert rec["status"] == "blocked" and "승인 대기" in rec["steps"][0]["error"] and not typed(ctx)
+    waited_for_approval(ctx, monkeypatch)
+    assert not typed(ctx)
 
 
 def test_open_hook_question_keeps_the_approval_wait_one_x(tmp_path, monkeypatch, fake_opencode):
@@ -209,8 +220,8 @@ def test_not_certain_keeps_the_old_behaviour(tmp_path, monkeypatch, fake_opencod
     ctx, svc = make(tmp_path, monkeypatch, fake_opencode, 2, "off")
     failing(ctx, svc, then_ok_on=99)
     svc.outcome, svc.time = "succeeded", {"busy": 5, "idle": 2}  # the last run did not fail, and the session is running
-    rec = run_one(ctx)
-    assert rec["status"] == "blocked" and "승인 대기" in rec["steps"][0]["error"] and not typed(ctx)
+    waited_for_approval(ctx, monkeypatch)
+    assert not typed(ctx)
     svc.outcome, svc.time = "failed", {"busy": 1, "idle": 2}
     svc.httpd.shutdown()  # the service does not answer
     svc.httpd.server_close()

@@ -13,10 +13,11 @@ from herdr_ctl import unattended as ua
 from herdr_ctl.config import agent_args, check_data
 from herdr_ctl.orchestrator import Actor, LimitExceeded, ScopeError, start_ask
 from herdr_ctl.roles import render_agent_brief, render_orchestrator_rules
-from herdr_ctl.runner import QUESTION, create_job, create_run, execute, load_run, prepare_resume, stop, wait
+from herdr_ctl.runner import QUESTION, create_job, create_run, execute, load_run, prepare_resume, stop, summary, wait
+from herdr_ctl.state import acquire, lock_holder
 from herdr_ctl.up import fingerprint, up
 from herdr_ctl.watch import detect
-from conftest import OUT_RE, make_ctx, make_project
+from conftest import OUT_RE, make_ctx, make_project, writes_out
 
 CFG = """
 session: projU
@@ -560,11 +561,118 @@ def test_blocked_wait_respects_step_timeout(actx):
     assert rec["status"] == "timeout"
 
 
-def test_blocked_in_off_tab_is_final(tmp_path):
-    ctx = make(tmp_path, "off")
-    ctx.h.on_prompt["x1"] = lambda a, t: "blocked"
-    rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
-    assert rec["status"] == "blocked"
+@pytest.fixture
+def off(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    monkeypatch.setenv("HC_HOOK_GRACE_S", "0.05")
+    return make(tmp_path, "off")
+
+
+DIALOG = "● 작업 중\n" + "─" * 30 + "\n Bash command\n   rm -rf build\n Do you want to proceed?\n ❯ 1. Yes\n"
+
+
+def blocks_at_dialog(ctx, then=lambda out: None):
+    """The agent stops at an approval dialog; `then(out)` runs in the background (what the user does)."""
+    def cb(agent, text):
+        ctx.h._pane(agent.pane_id).output = DIALOG
+        out = Path(OUT_RE.search(text).group(1))
+        in_thread(lambda: then(out))
+        return "blocked"
+    return cb
+
+
+def test_blocked_in_off_tab_waits_with_the_lock_and_collects_the_result(off):
+    rec = create_run(off.project, off.cfg.flows["one"])
+    seen = {}
+
+    def user(out):
+        until(lambda: load_run(off.project, rec["id"])["steps"][0].get("approval_wait"))
+        cur = load_run(off.project, rec["id"])
+        seen.update(status=cur["status"], lock=lock_holder(off.project, "x1"), lines="\n".join(summary(cur)))
+        waits = []
+        wait(off.project, rec["id"], timeout_s=0.1, poll=0.02, on_approval=lambda *a: waits.append(a))
+        seen["waits"] = waits
+        out.write_text("결과\n")
+        off.h.agents["x1"].status = "idle"
+    off.h.on_prompt["x1"] = blocks_at_dialog(off, user)
+    rec = execute(off, rec)
+    assert rec["status"] == "done", rec
+    assert seen["status"] == "running" and seen["lock"] and "승인 대기, 사용자 처리 필요: Bash command / rm -rf build" in seen["lines"]
+    assert len(seen["waits"]) == 1 and seen["waits"][0][0] == "x1"
+    told = [body for _, body in off.h.notifications if "승인 대기 중입니다" in body]
+    assert len(told) == 1 and "x1" in told[0] and "rm -rf build" in told[0]
+    assert not rec["steps"][0].get("approval_wait") and lock_holder(off.project, "x1") is None
+
+
+def test_blocked_in_off_tab_times_out_with_the_step(off):
+    off.h.on_prompt["x1"] = blocks_at_dialog(off)
+    rec = execute(off, create_job(off.project, "x1", "작업", 0.5))
+    assert rec["status"] == "timeout" and lock_holder(off.project, "x1") is None
+
+
+def test_stop_ends_an_approval_wait_in_an_off_tab(off):
+    rec = create_run(off.project, off.cfg.flows["one"])
+
+    def user(out):
+        until(lambda: load_run(off.project, rec["id"])["steps"][0].get("approval_wait"))
+        stop(off, rec["id"])
+    off.h.on_prompt["x1"] = blocks_at_dialog(off, user)
+    rec = execute(off, rec)
+    assert rec["status"] == "stopped" and lock_holder(off.project, "x1") is None
+
+
+def test_a_dialog_opening_before_the_prompt_goes_in_is_waited_out_then_sent(off):
+    real, calls = off.h.agent_prompt, []
+
+    def prompt(target, text, wait=True, timeout_ms=None):
+        calls.append(target)
+        if len(calls) == 1:
+            off.h.agents["x1"].status = "blocked"
+            threading.Timer(0.3, lambda: setattr(off.h.agents["x1"], "status", "idle")).start()
+        return real(target, text, wait=wait, timeout_ms=timeout_ms)
+    off.h.agent_prompt = prompt
+    off.h.default_on_prompt = writes_out()
+    rec = execute(off, create_job(off.project, "x1", "작업", 10))
+    assert rec["status"] == "done", rec
+    assert len(calls) == 2 and len(off.h.agents["x1"].prompts) == 1  # refused once, delivered once
+
+
+def test_a_prompt_never_delivered_does_not_count_as_sent_when_the_wait_times_out(off):
+    real = off.h.agent_prompt
+
+    def prompt(target, text, wait=True, timeout_ms=None):
+        off.h.agents["x1"].status = "blocked"
+        return real(target, text, wait=wait, timeout_ms=timeout_ms)
+    off.h.agent_prompt = prompt
+    rec = execute(off, create_job(off.project, "x1", "작업", 0.3))
+    assert rec["status"] == "blocked" and "지시를 보내지 못했습니다" in rec["steps"][0]["error"]
+    assert not off.h.agents["x1"].prompts
+
+
+def test_resume_waits_for_the_agent_holding_its_lock(off):
+    off.h.on_prompt["x1"] = blocks_at_dialog(off)
+    rec = execute(off, create_job(off.project, "x1", "작업", 0.3))
+    out = Path(rec["steps"][0]["out"])
+    holds = []
+
+    def answers(target, **kw):
+        holds.append(lock_holder(off.project, "x1"))
+        out.write_text("결과\n")
+        return {"agent": {"agent_status": "idle"}}
+    off.h.agent_wait = answers
+    rec = execute(off, prepare_resume(off.project, rec["id"]), resume=True)
+    assert rec["status"] == "done" and holds[0] and lock_holder(off.project, "x1") is None
+
+
+def test_resume_of_an_agent_another_job_holds_sends_nothing(off):
+    off.h.on_prompt["x1"] = blocks_at_dialog(off)
+    rec = execute(off, create_job(off.project, "x1", "작업", 0.3))
+    acquire(off.project, "x1", "other-job")
+    sent = len(off.h.agents["x1"].prompts)
+    for _ in range(2):  # the status stays `timeout`: a second resume does not re-send either
+        rec = execute(off, prepare_resume(off.project, rec["id"]), resume=True)
+        assert rec["status"] == "timeout" and "잠금 사용 중" in rec["steps"][0]["error"]
+    assert len(off.h.agents["x1"].prompts) == sent
 
 
 def test_stop_during_question(actx):
@@ -621,9 +729,9 @@ def test_wait_ignores_already_answered_question(actx):
     save_run(actx.project, rec)
     assert wait(actx.project, rec["id"], timeout_s=0.5, poll=0.05)["status"] == QUESTION
     ua.answer(actx, USER, q["id"], "답")
-    t0 = time.time()
+    t0 = time.monotonic()
     wait(actx.project, rec["id"], timeout_s=0.5, poll=0.05)  # keeps waiting: answer not consumed yet
-    assert time.time() - t0 >= 0.45
+    assert time.monotonic() - t0 >= 0.45
 
 
 def test_cli_wait_exit_code_on_question(cli_env, capsys):

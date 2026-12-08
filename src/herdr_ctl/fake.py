@@ -182,8 +182,9 @@ class FakeHerdr:
                 return {"matched_line": line, "pane_id": pane_id}
         raise HerdrError("timeout", f"no match for {regex}")
 
-    def pane_read(self, pane_id, lines=80, source="recent-unwrapped"):
-        return "\n".join(self._pane(pane_id).output.splitlines()[-lines:])
+    def pane_read(self, pane_id, lines=80, source="recent-unwrapped", ansi=False):
+        text = "\n".join(self._pane(pane_id).output.splitlines()[-lines:])
+        return text if ansi else re.sub(r"\x1b\[[0-9;]*m", "", text)
 
     def pane_zoom(self, pane_id):
         p = self._pane(pane_id)

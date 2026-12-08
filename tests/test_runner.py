@@ -84,7 +84,13 @@ def test_timeout_is_not_resent(ready):
     assert len(ready.h.agents["x1"].prompts) == 1  # no automatic re-send
 
 
+def short_first_step(ctx):
+    """An approval wait ends with the step's time limit: keep that short."""
+    ctx.cfg.flows["build-review-x"].steps[0].timeout_s = 0.5
+
+
 def test_blocked_then_resume_without_resend(ready):
+    short_first_step(ready)
     out_holder = {}
 
     def blocks(agent, text):
@@ -93,7 +99,7 @@ def test_blocked_then_resume_without_resend(ready):
         return "blocked"
     ready.h.on_prompt["x1"] = blocks
     rec = run_flow(ready)
-    assert rec["status"] == "blocked" and rec["steps"][0]["status"] == "blocked"
+    assert rec["status"] == "timeout" and rec["steps"][0]["status"] == "timeout"
     # user approves in the pane; the agent finishes its turn and writes the file
     Path(out_holder["out"]).write_text("done after approval")
     ready.h.agents["x1"].status = "idle"
@@ -105,6 +111,7 @@ def test_blocked_then_resume_without_resend(ready):
 
 
 def test_resume_without_output_requires_resend(ready):
+    short_first_step(ready)
     ready.h.on_prompt["x1"] = lambda a, t: "blocked"
     rec = run_flow(ready)
     ready.h.agents["x1"].status = "idle"

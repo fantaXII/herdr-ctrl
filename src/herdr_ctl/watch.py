@@ -103,6 +103,10 @@ def notify_role(ctx: Ctx, name: str) -> str:
     st = agent_status(ctx.h, name)
     if st not in READY_STATES:
         raise RuntimeError(f"'{name}' 상태가 {st}라 지금은 알릴 수 없습니다")
+    if orchresume.draft_in_pane(ctx.h, (ctx.state.member(name) or {}).get("pane_id"), m.kind):
+        why = f"'{name}' 입력창에 보내지 않은 글이 있어 알리지 않았습니다. 보내거나 지운 뒤 hctrl role {name} --apply"
+        ctx.h.notify("hctrl: 역할 변경 알림 보류", why)
+        raise RuntimeError(why)
     acquire(ctx.project, name, "role-apply")
     try:
         ctx.h.agent_prompt(name, f"[hctrl] 역할이 변경됐습니다. {brief} 파일을 다시 읽고 새 역할을 따르세요. "
@@ -210,6 +214,10 @@ def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
     (or RuntimeError) when no file came."""
     hp = (ctx.project.handoff_dir / f"{name}.md").resolve()
     ctx.project.handoff_dir.mkdir(parents=True, exist_ok=True)
+    m = ctx.cfg.member(name)
+    if orchresume.draft_in_pane(ctx.h, (ctx.state.member(name) or {}).get("pane_id"), m.kind if m else None):
+        raise RuntimeError(f"'{name}' 입력창에 보내지 않은 글이 있어 인수인계를 요청하지 않았습니다. 보내거나 지운 뒤 다시 하거나 "
+                           f"hctrl restart {name} --no-handoff (글은 지워집니다)")
     # an earlier handoff of this agent: it may answer "already written, nothing changed"
     previous = hp.read_text() if hp.exists() else ""
     hp.unlink(missing_ok=True)
@@ -336,7 +344,7 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if st is not None:
             from .runner import wait_ready_grace
             wait_ready_grace(ctx, name)  # just started: /exit and ctrl+c would be dropped
-            _stop_agent(ctx, name, pane, typed=stuck)
+            _stop_agent(ctx, name, pane, typed=stuck, kind=m.kind)
         elif not ctx.h.pane_shell_idle(pane):
             _stop_stray_agent(ctx, pane)  # an agent CLI herdr lost track of (or started by hand)
         if not ctx.h.pane_shell_idle(pane):
@@ -387,24 +395,27 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
     return f"{name}: 재시작 완료{how}"
 
 
-def _stop_agent(ctx: Ctx, name: str, pane: str, typed: bool = False) -> None:
-    """typed: the agent is stuck `blocked`, so /exit goes into its window (unless a draft sits there: Ctrl+C then)."""
+def _stop_agent(ctx: Ctx, name: str, pane: str, typed: bool = False, kind: str | None = None) -> None:
+    """typed: the agent is stuck `blocked`, so /exit goes into its window. With a draft in the input box nothing is typed
+    ("/exit" would be appended to it and the whole sent as an instruction): Ctrl+C clears the box and quits."""
     h = ctx.h
-    try:
-        if not typed:
-            h.agent_prompt(name, "/exit", wait=False)
-        elif not orchresume.input_has_text("opencode", h.pane_read(pane, lines=80, source="visible")):
-            h.pane_send_text(pane, "/exit")
-            h.pane_send_keys(pane, "Enter")
-    except HerdrError:
-        pass
-    if _wait_shell(ctx, pane, 15):
-        return
-    if _wait_exit_hooks(ctx, pane):
-        return
+    draft = orchresume.draft_in_pane(h, pane, kind)
+    if not draft:
+        try:
+            if not typed:
+                h.agent_prompt(name, "/exit", wait=False)
+            else:
+                h.pane_send_text(pane, "/exit")
+                h.pane_send_keys(pane, "Enter")
+        except HerdrError:
+            pass
+        if _wait_shell(ctx, pane, 15):
+            return
+        if _wait_exit_hooks(ctx, pane):
+            return
     for _ in range(2):
         _ctrl_c_burst(ctx, pane)
-        if _wait_shell(ctx, pane, 5):
+        if _wait_shell(ctx, pane, 5) or (draft and _wait_exit_hooks(ctx, pane)):
             return
 
 
@@ -477,8 +488,10 @@ def _tell_orchestrator(ctx: Ctx, m, text: str) -> None:
     if not tab or not tab.orchestrator or tab.orchestrator.name == m.name:
         return
     oname = tab.orchestrator.name
+    pane = (ctx.state.member(oname) or {}).get("pane_id")
     try:
-        if agent_status(ctx.h, oname) in READY_STATES:
+        if agent_status(ctx.h, oname) in READY_STATES \
+                and not orchresume.draft_in_pane(ctx.h, pane, tab.orchestrator.kind):
             ctx.h.agent_prompt(oname, text, wait=False)
             return
     except HerdrError:

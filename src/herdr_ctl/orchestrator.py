@@ -493,6 +493,9 @@ def ask(ctx, tab_name: str, text: str) -> None:
         raise RuntimeError(f"orchestrator '{name}'가 승인 대기 중입니다. 화면에서 먼저 처리하세요")
     if st not in ("idle", "done"):
         raise RuntimeError(f"orchestrator '{name}'가 작업 중({st})입니다. 끝난 뒤 다시 지시하세요")
+    from .orchresume import draft_in_pane
+    if draft_in_pane(ctx.h, (ctx.state.member(name) or {}).get("pane_id"), tab.orchestrator.kind):
+        raise RuntimeError(f"orchestrator '{name}'의 입력창에 보내지 않은 글이 있습니다. 화면에서 보내거나 지운 뒤 다시 지시하세요")
     start_ask(ctx, tab)
     pb = pending_brief_path(ctx, name)
     if pb:

@@ -354,12 +354,14 @@ def test_runner_treats_a_blocked_opencode_agent_as_a_question_wait(tmp_path, fak
     assert rec["status"] == "done", rec
 
 
-def test_runner_without_a_plugin_keeps_blocked_final(tmp_path, fake_opencode):
+def test_runner_without_a_plugin_waits_for_the_user_at_the_dialog(tmp_path, fake_opencode, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
     fake_opencode("3.0.0")
     ctx = live(tmp_path)
     ctx.h.on_prompt["o1"] = lambda a, t: "blocked"
+    ctx.cfg.flows["one"].steps[0].timeout_s = 0.5
     rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
-    assert rec["status"] == "blocked" and "승인 대기" in rec["steps"][0]["error"]
+    assert rec["status"] == "timeout" and "승인 대기" in rec["steps"][0]["error"]
 
 
 # ------------------------------------------------- LLM errors: the plugin's record first, then the screen

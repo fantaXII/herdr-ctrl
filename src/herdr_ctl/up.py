@@ -589,7 +589,7 @@ def deliver_pending_brief(ctx: Ctx, m: Member) -> bool:
     except HerdrError:
         screen = ""
     from . import orchresume
-    if orchresume.input_has_text(m.kind or "", screen):
+    if orchresume.draft_in_pane(ctx.h, pane_id, m.kind):
         return False
     if m.kind == "agy":
         from . import agy

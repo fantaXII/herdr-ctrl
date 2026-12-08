@@ -86,6 +86,37 @@ def claude_screen_error(screen: str, extra: list[str] | None = None) -> tuple[st
     return None
 
 
+ESCAPE_RE = re.compile(r"\x1b\[([0-9;]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b.")
+
+
+def _dim_after(params: str, dim: bool) -> bool:
+    codes = iter([int(c or 0) for c in params.split(";")])
+    for c in codes:
+        if c in (38, 48, 58):  # a colour: its arguments (`2;r;g;b`, `5;n`) are not attributes
+            for _ in range({2: 3, 5: 1}.get(next(codes, None), 0)):
+                next(codes, None)
+        elif c == 2:
+            dim = True
+        elif c in (0, 22):
+            dim = False
+    return dim
+
+
+def without_dim(screen: str) -> str:
+    """The text of an ANSI screen without what is drawn dim (SGR 2). Claude Code (2.1.339, measured) draws its placeholder
+    and its suggestion for the next instruction that way inside an empty input box; what the user typed is not dim."""
+    out, dim, pos = [], False, 0
+    for m in [*ESCAPE_RE.finditer(screen), None]:
+        part = screen[pos:m.start() if m else len(screen)]
+        out.append("\n" * part.count("\n") if dim else part)
+        if m is None:
+            break
+        pos = m.end()
+        if m.group(1) is not None:
+            dim = _dim_after(m.group(1), dim)
+    return "".join(out).replace("\r", "")
+
+
 def input_has_text(kind: str, screen: str) -> bool:
     """True when the TUI's input box holds text the user typed and did not send (a resume typed now would be appended to
     it and sent along). False for an empty box and whenever the box cannot be found: then nothing is assumed."""
@@ -105,11 +136,27 @@ def input_has_text(kind: str, screen: str) -> bool:
             i -= 1
         joined = " ".join(t for t in text if t)
         return bool(joined) and not joined.startswith("Ask anything")
+    if "\x1b" in screen:
+        lines = without_dim(screen).splitlines()
     borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
     if len(borders) < 2:
         return False
     box = " ".join(ln.strip() for ln in lines[borders[-2] + 1:borders[-1]]).lstrip("❯>").strip()  # `❯ Try "fix lint errors"` is the placeholder
     return bool(box) and not box.startswith('Try "')
+
+
+def draft_in_pane(h, pane_id: str | None, kind: str | None) -> bool:
+    """input_has_text of a pane's screen now: text sent to it would be appended to what is there and sent along (opencode
+    2.x puts an instruction the user stopped with Esc back in its box). False when the screen cannot be read."""
+    if not pane_id:
+        return False
+    kind = kind or "claude"
+    extra = {"ansi": True} if kind == "claude" else {}  # dim text in claude's box is a suggestion, not a draft
+    try:
+        screen = h.pane_read(pane_id, lines=80, source="visible", **extra)
+    except HerdrError:
+        return False
+    return input_has_text(kind, screen)
 
 
 def claude_turn_ended(session_id: str, since: float) -> bool:
@@ -409,7 +456,8 @@ class OrchResumer:
         if now - p["at"] < interval:
             self._show_wait(o, s, p, interval, limit, count, what)
             return
-        if input_has_text(o.kind or "claude", screen):  # a draft the user did not send: our text would be appended to it
+        pane = (ctx.state.member(o.name) or {}).get("pane_id") or a.get("pane_id")
+        if draft_in_pane(self.h, pane, o.kind):  # a draft the user did not send: our text would be appended to it
             self._consume(s)
             s["pending"] = None
             self._skip(s, who, "input_draft", p["ts"], status, **self._consumed(p))

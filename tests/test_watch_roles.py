@@ -305,7 +305,7 @@ def test_orchestrator_resume_and_stop_are_scoped(cli_env, monkeypatch):
     ctx = cli_env
     from herdr_ctl.runner import create_job, execute
     ctx.h.on_prompt["y1"] = lambda a, t: "blocked"
-    rec = execute(ctx, create_job(ctx.project, "y1", "hi", None))
+    rec = execute(ctx, create_job(ctx.project, "y1", "hi", 0.5))  # an approval wait ends with the time limit
     monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member("x-orch")["pane_id"])
     assert hctrl(ctx, "resume", rec["id"]) == 1
     assert hctrl(ctx, "stop", rec["id"]) == 1

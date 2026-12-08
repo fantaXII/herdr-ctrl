@@ -197,6 +197,7 @@ hctrl                           # = herdr_ctl
 - 창을 닫아도 세션은 유지됩니다. 다음에 `hctrl`을 실행하면 하던 화면 그대로 이어집니다.
 - 컴퓨터를 다시 켠 뒤처럼 herdr 서버가 새로 뜨면, herdr가 claude agent를 직접 같은 대화로 다시 띄웁니다(herdr 설정 `[session] resume_agents_on_restore`, 기본 켜짐). 이때는 hctrl이 넘기던 권한 모드(`bypass` 등)·역할·모델·훅이 빠진 채 계정 기본값으로 실행되므로, `hctrl`(또는 `hctrl up`)이 이런 agent를 찾아 **같은 대화를 유지한 채** hctrl 설정으로 다시 시작합니다(`a1 (hctrl 설정 다시 적용, 대화 유지)`). 작업 중인 agent는 멈추지 않고 알려 주기만 하니, 끝난 뒤 `hctrl restart <이름>`으로 다시 시작하세요.
   - opencode 1.x도 같습니다. herdr는 **새 쉘**에서 `opencode --session <id>`만 실행하므로 역할과 hctrl plugin(LLM 오류 기록, 자동 재개)이 빠집니다. hctrl은 실행 중인 opencode의 환경변수 `OPENCODE_CONFIG`로 이를 알아보고 다시 시작합니다. 환경변수를 읽을 수 없거나 POSIX 계열이 아닌 쉘이면 건드리지 않습니다. opencode 2.x는 설정이 대화(세션)에 있어 대상이 아닙니다.
+  - herdr가 복원하거나 컴퓨터를 다시 켠 뒤에는 **`hctrl`(또는 `hctrl up`)을 실행해야** LLM 오류 자동 재개와 무인 모드가 다시 동작합니다. herdr는 agent만 되살리고 hctrl의 `_hc` 탭(`hctrl watch`)과 bridge는 띄우지 않습니다.
 
 ### 프로젝트 등록
 
@@ -734,7 +735,7 @@ orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번
 
 | 상황 | 동작 | 대응 |
 |---|---|---|
-| agent가 승인을 요청함 (`blocked`) | 실행이 멈추고 herdr 알림이 뜸 | 해당 창에서 직접 승인한 뒤 `hctrl resume <run-id>` |
+| agent가 승인을 요청함 (`blocked`) | 실행과 agent 잠금을 **유지한 채 기다리고**, herdr 알림(누가 무엇을 기다리는지)을 한 번 보냄. `hctrl wait`는 `승인 대기(사용자 처리 필요)`를 보여 주고 계속 기다림 | 해당 창에서 직접 처리하면 그대로 이어짐. 단계 시간 제한을 넘기면 `timeout`(그 뒤 처리하고 `hctrl resume <run-id>`) |
 | opencode agent가 `blocked`인데 화면에 대화상자가 없음 (`hctrl status`: `blocked (멈춤: 열린 요청 없음)`) | 승인 대기가 아니라 멈춘 상태로 보고 hctrl이 창 입력으로 자동 재개(최대 3회). 안 풀리면 `failed` | 창에서 아무 글자나 입력하거나 `hctrl restart <agent>` |
 | 쉘 명령 실패 | `on_fail` 설정에 따라 계속하거나 중단 | 로그 확인 후 `hctrl resume <run-id>` |
 | 시간 초과 | 실행이 멈춤. 프롬프트를 자동으로 재전송하지 **않음** | `hctrl status`로 상태 확인 |
@@ -928,7 +929,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - 기다림이 끝나는 경우: 사람이 화면에서 처리함, 무인 구간 종료(`auto off`, 시간·횟수, 폭주), orchestrator가 확인한 뒤 답 없이 idle/done이 되어 1분 경과, 훅 프로세스 자체 timeout(최대 구간 24시간 + 여유). 끝나면 권한·선택 질문은 대화상자를 직접 처리하고, 텍스트 질문은 실행이 `blocked`로 멈추므로 `hctrl answer`로 답한 뒤 `hctrl resume <id>`를 실행하세요.
 - 무인 모드가 처음부터 off인 탭의 텍스트 질문(사용자가 답하는 경우)은 기존처럼 `answer_timeout` 뒤 `blocked`로 멈춥니다.
 - 화면에서 사람이 먼저 대화상자에 답해도 됩니다. 그러면 그 질문은 만료됩니다.
-- hctrl이 처리하지 않는 승인 요청(예: `answer` 모드의 명령 실행 승인, 사용자에게 넘긴 요청)이 생기면, 실행은 끝나지 않고 알림을 띄운 채 기다립니다. 화면에서 직접 승인하면 그대로 이어집니다. 무인 모드가 off인 탭은 지금처럼 `blocked`로 멈추며, `hctrl resume`으로 이어갑니다.
+- hctrl이 처리하지 않는 승인 요청(예: `answer` 모드의 명령 실행 승인, 사용자에게 넘긴 요청)이 생기면, 실행은 끝나지 않고 알림을 띄운 채 기다립니다. 화면에서 직접 승인하면 그대로 이어집니다. 무인 모드가 off인 탭도 같습니다(승인 대기 시간은 단계의 시간 제한에 포함됩니다). 단계를 시작할 때 이미 승인 대기 중인 agent에는 지시를 보내지 않고 `blocked`로 끝냅니다.
 
 ### 진행 신호 (느림과 멈춤 구분)
 
@@ -962,6 +963,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
     ```
 - **orchestrator도 대상**입니다. `_hc` 탭(`hctrl watch`)이 약 5초마다 각 탭의 orchestrator를 보고, idle/done(opencode는 LLM 오류로 `blocked`인 경우 포함) 상태에서 LLM 오류가 보이면 `llm_retry_interval`만큼 기다린 뒤 "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요."를 입력합니다. 기다리는 동안 orchestrator가 일을 시작하거나 상태가 바뀌면(claude는 화면이 바뀌어도: 사용자가 입력 중이거나 새 메시지를 보냄) 그 오류에 대한 재개를 **포기**합니다. opencode는 화면이 스스로 바뀌기도 해서 화면은 비교하지 않고 herdr의 상태 변경 횟수와 입력창만 봅니다. 입력창에 미전송 글이 있으면 그 오류의 재개도 하지 않습니다(재개 문구가 글 뒤에 붙어 전송되지 않도록). 같은 오류는 다시 보지 않고, 새 오류일 때만 다시 기다립니다(opencode: 더 늦은 시각의 오류 기록, claude: 오류 줄이 한 번 사라졌다가 다시 나타남). `llm_retry_max`는 작업 agent와 같습니다. 연속 횟수는 **마지막 재개 뒤에 턴이 정상 종료됐으면** 바로 0부터 다시 셉니다(재개가 성공한 직후 5분 안에 새 오류가 나도 새 오류로 봅니다). claude는 대화 기록에서 글이 있는 `stop_reason: end_turn` 응답을, opencode는 1.x plugin·2.x bridge가 남기는 `done` 기록을 봅니다(API 오류, 사용자의 중단, 생각만 하고 끝난 턴은 정상 종료가 아닙니다). 정상 종료를 확인할 수 없을 때는 작업 agent의 규칙(다시 일한 뒤 max(5분, 간격×2) 이상)을 따릅니다. 인증 오류는 알림만 한 번 보냅니다. 상한에 닿으면 알림을 한 번 보내고, 오류가 사라질 때(다시 working이 될 때)까지 더 시도하지 않습니다. 재개는 `_hc` 탭 로그와 `answers.jsonl`(`llm_retry`/`llm_giveup`/`llm_auth`, `role: orchestrator`)에 남습니다. 오류를 보고도 재개하지 않으면 이유가 `llm_skip`(`reason`: `working`, `state_changed`, `screen_changed`, `input_draft`, `error_gone`, `aborted`, `not_retryable`, `approval_wait`, `status`, `agent_missing`, `no_pane`, `no_adapter`, `herdr_error`)으로 남고, 같은 이유는 상태가 바뀌기 전까지 한 번만 적습니다.
   - claude orchestrator는 답변 본문이 "429", "rate limit", "too many requests" 같은 문구를 인용할 수 있어서, 화면 맨 아래(입력창 위)의 **마지막 블록이 `API Error`로 시작할 때만** 오류로 봅니다(회사 고유 문구는 `llm_error_patterns`가 그 블록의 시작과 일치할 때). 답변 문단 안의 인용은 무시합니다. opencode는 adapter의 오류 기록(`statusCode`, `isRetryable`)만 믿고 화면 문구는 보지 않습니다. 이 기록은 1.x는 orchestrator의 plugin이, 2.x는 bridge가 남기며(작업 agent와 같은 `<이름>-llm.json`), orchestrator의 권한·질문 처리는 기록과 무관하게 그대로입니다. 승인·질문을 기다리는 `blocked`는 건드리지 않습니다. 마지막 기록이 중단(`MessageAbortedError`)이면 사람이 Esc로 멈춘 것과 구분할 수 없어 재개하지 않습니다(`llm_skip`의 `previous`에 그 앞 오류를 적습니다). `hctrl watch`를 시작할 때 idle/done이거나 LLM 오류로 `blocked`인 opencode orchestrator는 시작 전 10분 안의 오류 기록까지 봅니다(이미 재개했거나 포기한 오류는 제외).
+- hctrl은 **입력창에 보내지 않은 글이 있으면 그 창에 입력하지 않습니다**(합쳐져 하나의 지시로 전송됩니다. opencode 2.x는 Esc로 멈춘 지시를 입력창에 되돌립니다). orchestrator에게 보내는 알림(재시작 등)은 herdr 알림으로 대신하고, 역할 변경 알림과 `hctrl ask`는 이유를 알리고 멈춥니다(글을 보내거나 지운 뒤 다시). `hctrl restart`는 `/exit`를 입력하는 대신 Ctrl+C로 종료하며, 그 글은 지워집니다. `hctrl run`/`send`의 지시와 `restart --fresh`의 인수인계 요청도 보내지 않고 실패로 알립니다. claude 입력창의 흐린 안내문·다음 지시 제안은 글로 보지 않습니다.
 - orchestrator에게는 "`hctrl wait`가 timeout이면 `hctrl status`로 판단하고, working이 오래 지속되면 사용자에게 보고하며, 재전송은 하지 않는다"고 안내되어 있습니다.
 
 ### opencode 2.x에서의 차이
@@ -974,7 +976,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 - **서비스가 다시 뜰 때**: 연결이 끊기면 1~30초 간격으로 다시 접속하고 `service.json`을 다시 읽습니다. 서비스를 `opencode service stop/start` 해도 몇 초 안에 다시 붙고, 그 사이에 생긴 요청은 재접속 때 읽어 처리합니다.
 - **orchestrator의 `hctrl auto on`**: 1.x의 `/hctrl:auto` 명령과 guard plugin은 2.x에 없습니다. 세션의 `hctrl auto on *` ask 규칙이 확인창을 띄우고, orchestrator 지침은 `hctrl auto on approve --for 6h`를 **한 번만** 직접 실행하라고 안내합니다. `permission`이 `readonly`/`edit`/`ask`이면 `hctrl …` 형태가 아닌 우회 명령(`/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 등)도 일반 명령 승인 대상이라 확인창이 뜹니다. orchestrator 권한이 `auto`/`bypass`이면 `hctrl auto on`이 거부됩니다(1.x와 같음).
 - **작업 agent 권한**: 무인 모드 탭에서 `auto`와 `bypass`(= 모든 요청 허용 규칙)는 승인 창이 뜨지 않아 오류입니다. `ask`/`edit`가 맞습니다.
-- **LLM 오류**: bridge가 `session.execution.failed`/`session.step.failed`/`session.retry.scheduled`/`session.execution.interrupted`(사용자가 멈춘 것)/`session.execution.succeeded`(orchestrator의 정상 종료 `done`, 또는 생각만 하고 끝난 턴)를 `<state home>/<프로젝트>/opencode/<agent>-llm.json`에 기록하고, 자동 재개(2-8)는 이 기록(오류 종류, 상태 코드)을 먼저 봅니다. 인증 오류(401/403)는 재개하지 않고 알립니다. 사용자가 작업을 중단(Esc)한 기록(`aborted`)은 재개 대상이 아닙니다. herdr는 LLM 오류가 난 2.x agent를 `blocked`로 보여 주고(2.4.3 live에서 확인) 다음 입력이 들어올 때까지 그대로 둡니다. hctrl은 서비스의 세션(`outcome`이 `failed`, 열린 권한·질문 목록이 비어 있음)과 오류 기록으로 이를 승인 대기와 구분해, 위 표의 "LLM 오류로 멈춘 것"으로 자동 재개합니다. `hctrl status`에는 `blocked (LLM 오류)`로 표시됩니다. opencode 자체 재시도(5xx는 약 85초, 10회 안팎)가 끝난 뒤에야 이 상태가 됩니다.
+- **LLM 오류**: bridge가 `session.execution.failed`/`session.step.failed`/`session.retry.scheduled`/`session.execution.interrupted`(사용자가 멈춘 것)/`session.execution.succeeded`(orchestrator의 정상 종료 `done`, 또는 생각만 하고 끝난 턴)를 `<state home>/<프로젝트>/opencode/<agent>-llm.json`에 기록하고, 자동 재개(2-8)는 이 기록(오류 종류, 상태 코드)을 먼저 봅니다. 인증 오류(401/403)는 재개하지 않고 알립니다. 사용자가 작업을 중단(Esc)한 기록(`aborted`)은 재개 대상이 아닙니다. herdr는 LLM 오류가 난 2.x agent를 `blocked`로 보여 주고(2.4.3 live에서 확인) 다음 입력이 들어올 때까지 그대로 둡니다. hctrl은 서비스의 세션(`outcome`이 `failed`, 열린 권한·질문 목록이 비어 있음)과 오류 기록으로 이를 승인 대기와 구분해, 위 표의 "LLM 오류로 멈춘 것"으로 자동 재개합니다. `hctrl status`에는 `blocked (LLM 오류)`로 표시됩니다. opencode 자체 재시도(5xx는 약 85초, 10회 안팎)가 끝난 뒤에야 이 상태가 됩니다. bridge가 없던 동안(예: 재부팅 뒤 `hctrl`을 실행하기 전) 실패한 턴은 bridge가 접속할 때 서비스의 대화에서 읽어 **실패한 시각으로** 기록합니다. 따라서 자동 재개는 다른 오류와 같이 최근 10분 안의 실패에만 적용됩니다.
 - **진행 신호**: 진행 없음 감지는 2.x 화면의 애니메이션(점자 스피너 `⠙ Thinking…`, 맨 아래 `⬝⬝⬝⬝ esc interrupt …` 줄의 토큰·비용 표시)을 뺀 화면 변화를 봅니다.
 - **로그**: `<state home>/<프로젝트>/opencode/oc2-bridge.log`(시작·종료, 응답 결과 `응답 once`/`응답 답변`/`사람이 먼저 처리했습니다`, 연결 오류). state home은 보통 `~/.local/state/herdr_ctl`입니다.
 

@@ -294,6 +294,19 @@ def _nonempty(p: Path) -> bool:
     return p.exists() and p.read_text(errors="replace").strip() != ""
 
 
+def dialog_summary(screen: str) -> str:
+    """The first lines of the approval dialog at the end of an agent screen: opencode's `Permission required` block, else
+    what stands under the last horizontal line (claude, agy). Empty when neither is there."""
+    from .progress import BORDER_RE
+    lines = [ln.strip().strip("┃│").strip() for ln in screen.splitlines()]
+    start = next((i for i in range(len(lines) - 1, -1, -1) if "Permission required" in lines[i]), None)
+    if start is None:
+        start = next((i + 1 for i in range(len(lines) - 1, -1, -1) if BORDER_RE.match(lines[i])), None)
+    if start is None:
+        return ""
+    return " / ".join([ln for ln in lines[start:] if ln][:3])[:160]
+
+
 def _is_question_file(out: Path) -> bool:
     lines = [ln for ln in out.read_text(errors="replace").splitlines() if ln.strip()]
     return bool(lines) and ua.QUESTION_HEAD_RE.match(lines[0]) is not None
@@ -462,6 +475,18 @@ class Runner:
         return (f"agent '{name}'가 LLM 오류로 멈춰 있습니다 (승인 대기가 아닙니다): {hit[1][:120]}. "
                 f"화면에서 이어 가거나 hctrl restart {name}")
 
+    def _draft_refusal(self, name: str, ready_only: bool = False) -> tuple[str, str] | None:
+        """The (status, error) when the agent's input box holds unsent text: typing now would send both as one."""
+        from .orchresume import draft_in_pane
+        m = self.ctx.cfg.member(name)
+        if not draft_in_pane(self.h, (self.ctx.state.member(name) or {}).get("pane_id"), m.kind if m else None):
+            return None
+        if ready_only and self._status(name) not in READY_STATES:
+            return None  # a dialog is no input box: herdr refuses the prompt and the approval wait takes over
+        self.no_retry = True
+        return "failed", (f"agent '{name}'의 입력창에 보내지 않은 글이 있어 지시를 보내지 않았습니다. 창에서 보내거나 지운 뒤 "
+                          f"hctrl resume {self.rec['id']} --resend")
+
     def _type_prompt(self, name: str, text: str, out: Path, timeout_ms: int, step: dict):
         """`herdr agent prompt` refuses a `blocked` agent. One whose block is an LLM error (nothing is waiting for an
         answer) takes the text typed into its TUI (measured live on 2.4.3): type it, wait until it leaves `blocked` (or a
@@ -469,6 +494,9 @@ class Runner:
         pane = (self.ctx.state.member(name) or {}).get("pane_id")
         if not pane:
             return False, ("failed", f"agent '{name}'의 창을 찾지 못했습니다")
+        refused = self._draft_refusal(name)
+        if refused:
+            return False, refused
         typed_at = time.time()
         try:
             self.h.pane_send_text(pane, text)
@@ -503,6 +531,9 @@ class Runner:
         refuses a `blocked` agent."""
         if typed and step is not None:
             return self._type_prompt(name, text, out, timeout_ms, step)
+        refused = self._draft_refusal(name, ready_only=True)
+        if refused:
+            return False, refused
         try:
             res = self.h.agent_prompt(name, text, wait=True, timeout_ms=timeout_ms)
         except HerdrError as e:
@@ -510,7 +541,18 @@ class Runner:
                 if step is not None and (self._llm_blocked(step, name, llm_since) is not None
                                          or self._stale_blocked(name, wait=False)):
                     return self._type_prompt(name, text, out, timeout_ms, step)
-                return True, None
+                if step is None or resent:
+                    return True, None
+                # an approval dialog opened before the text could go in: nothing was delivered, so wait for the user
+                # to answer it and then send (once)
+                end = time.time() + timeout_ms / 1000.0
+                res = self._await_hook(step, name, end)
+                if res is LLM_BLOCKED:
+                    return True, None
+                if res is not None:  # `blocked`, not `timeout`: a caller must not take the text for delivered
+                    return False, ("blocked", f"agent '{name}'가 승인 대기 중이라 지시를 보내지 못했습니다 ({res[1]})")
+                left = int(max(1.0, end - time.time()) * 1000)
+                return self._prompt(name, text, out, left, resent=True, step=step, llm_since=llm_since)
             if e.code == "timeout":
                 return False, ("timeout", "시간 초과 (프롬프트는 전달됐을 수 있어 재전송하지 않습니다)")
             if e.code == "agent_prompt_stalled":
@@ -549,16 +591,26 @@ class Runner:
         tab = self.ctx.cfg.tab_of(name)
         return ua.effective_mode(self.ctx, tab) if tab else "off"
 
+    def _dialog_summary(self, name: str) -> str:
+        """What the approval dialog on screen asks about, for the notification (best effort, may be empty)."""
+        pane = (self.ctx.state.member(name) or {}).get("pane_id")
+        if not pane:
+            return ""
+        try:
+            screen = self.h.pane_read(pane, lines=60, source="visible")
+        except HerdrError:
+            return ""
+        return dialog_summary(screen)
+
     def _await_hook(self, step: dict, name: str, deadline: float):
-        """Agent is blocked in an unattended tab. Wait while it stays blocked: as `question` when
-        our PermissionRequest hook registered one, otherwise (a dialog the hook does not handle,
-        or a hook that is slow to start) after a grace period tell the user once and keep waiting
-        for them to answer on screen. Returns None once the agent leaves `blocked`, else the final
-        (status, error). Tabs without unattended mode keep the old behaviour: blocked is final."""
-        m = self.ctx.cfg.member(name)
+        """Agent is blocked. Keep the job and its lock and wait while it stays blocked: as `question` when
+        our PermissionRequest hook registered one, otherwise (a tab without unattended mode, a dialog the hook does not
+        handle, or a hook that is slow to start) after a grace period tell the user once (`approval_wait` on the step)
+        and keep waiting for them to answer on screen; that wait counts against the step's time limit. Returns None
+        once the agent leaves `blocked`, else the final (status, error)."""
         from .ocadapter import unattended_capable
-        if self._tab_mode(name) == "off" or not unattended_capable(self.ctx, m):
-            return "blocked", f"agent '{name}'가 승인 대기 중입니다"
+        m = self.ctx.cfg.member(name)
+        handled = self._tab_mode(name) != "off" and unattended_capable(self.ctx, m)
         grace_end = time.time() + ua.hook_grace_s()
         told = False
         next_llm = time.time() + LLM_BLOCKED_CHECK_S
@@ -579,7 +631,9 @@ class Runner:
                     if not q.get("run"):
                         ua.update(self.project, q["id"], lambda c: c.update(run=self.rec["id"], step=step["index"]))
                     self._set_question(step, q["id"])
+                    self._set_approval_wait(step, None)
                     grace_end = time.time() + ua.hook_grace_s()  # a follow-up request may come
+                    told = False
                 else:
                     self._set_question(step, None)
                     if time.time() >= next_llm:  # an LLM error after an answer shows as the same `blocked`
@@ -595,12 +649,25 @@ class Runner:
                             return LLM_BLOCKED
                     if time.time() >= grace_end and not told:
                         told = True
-                        self._notify("승인 대기", f"agent '{name}': hctrl이 처리하지 않는 승인 요청입니다. 화면에서 직접 처리하세요")
+                        what = self._dialog_summary(name)
+                        why = "hctrl이 처리하지 않는 승인 요청입니다" if handled else "승인 대기 중입니다"
+                        self._set_approval_wait(step, what or name)
+                        self._notify("승인 대기", f"agent '{name}': {why}. 화면에서 직접 처리하세요" + (f" — {what}" if what else ""))
                 if time.time() > deadline + (self._q_wait - w0):
                     return "timeout", "시간 초과 (질문/승인 대기 중)"
                 time.sleep(ua.poll_s())
         finally:
             self._set_question(step, None)
+            self._set_approval_wait(step, None)
+
+    def _set_approval_wait(self, step: dict, what: str | None) -> None:
+        """Show (to `hctrl wait` / status) that the step waits for a person at an approval dialog; the job goes on."""
+        if step.get("approval_wait") != what:
+            if what is None:
+                step.pop("approval_wait", None)
+            else:
+                step["approval_wait"] = what
+            self._save()
 
     def _status(self, name: str) -> str | None:
         """agent_status, tolerating a few transient herdr errors while polling."""
@@ -1227,6 +1294,21 @@ class Runner:
                 q = None
         if q and q["kind"] == "text" and q["status"] in ua.OPEN:
             return self._resume_text_question(step, name, out, q)
+        try:  # nothing else may be sent to the agent while its earlier turn is being waited for
+            self._lock(name)
+        except LockBusy as e:
+            if _nonempty(out):
+                step["status"], step["error"] = "ok", None
+            else:  # the status stays as it was: a later resume must not send the instruction again
+                step["error"] = f"잠금 사용 중: {e}"
+            self._save()
+            return step["status"]
+        try:
+            return self._settle_locked(step, name, out)
+        finally:
+            self._unlock(name)
+
+    def _settle_locked(self, step: dict, name: str, out: Path) -> str:
         try:
             res = self.h.agent_wait(name, timeout_ms=int((step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S) * 1000))
             st = (res.get("agent") or {}).get("agent_status")
@@ -1234,24 +1316,14 @@ class Runner:
             step["error"] = f"agent가 아직 끝나지 않았습니다: {e}"
             self._save()
             return "timeout"
-        if st == "blocked" and (self._tab_mode(name) != "off" or self._stuck(step, name) is not None):
+        if st == "blocked":  # still (or again) at a dialog: wait it out like a running step
+            step["status"], step["error"] = "running", None
+            self._save()
             deadline = time.time() + (step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S)
-            try:
-                self._lock(name)
-            except LockBusy as e:
-                step["status"], step["error"] = "failed", f"잠금 사용 중: {e}"
-                self._save()
-                return "failed"
-            try:
-                status, err = self._finish_turn(step, name, out, True, deadline)
-            finally:
-                self._unlock(name)
+            status, err = self._finish_turn(step, name, out, True, deadline)
             step["status"], step["error"] = status, err
             self._save()
             return status
-        if st == "blocked":
-            step["status"], step["error"] = "blocked", self._blocked_msg(step, name).replace("승인 대기 중입니다", "여전히 승인 대기 중입니다")
-            return "blocked"
         if _nonempty(out):
             step["status"], step["error"] = "ok", None
             self._save()
@@ -1315,10 +1387,18 @@ def prepare_resume(project: Project, run_id: str) -> dict:
 
 
 def wait(project: Project, run_id: str, timeout_s: float | None = None, poll: float = 1.0,
-         stop_on_question: bool = True) -> dict:
+         stop_on_question: bool = True, on_approval=None) -> dict:
+    """Until the run ends (or asks a question). An approval wait does not end it: `on_approval(agent, what)` is called
+    once each time one starts."""
     deadline = None if timeout_s is None else time.time() + timeout_s
+    told = None
     while True:
         rec = load_run(project, run_id)
+        cur = rec["steps"][min(rec.get("current", 0), len(rec["steps"]) - 1)] if rec.get("steps") else {}
+        waiting = cur.get("approval_wait") if rec["status"] not in TERMINAL else None
+        if on_approval and waiting and waiting != told:
+            on_approval(cur.get("agent"), waiting)
+        told = waiting
         if rec["status"] in TERMINAL or (stop_on_question and rec["status"] == QUESTION
                                          and _question_pending(project, rec)):
             return rec
@@ -1408,6 +1488,8 @@ def summary(rec: dict) -> list[str]:
             line += f" exit {s['exit_code']}"
         if s.get("out"):
             line += f"  {Path(s['out']).name}"
+        if s.get("approval_wait") and rec["status"] not in TERMINAL:
+            line += f"  (승인 대기, 사용자 처리 필요: {s['approval_wait']})"
         if s.get("bg_wait"):
             line += f"  (백그라운드 작업 대기 중: {s['bg_wait']})"
         if s.get("llm_resumes"):

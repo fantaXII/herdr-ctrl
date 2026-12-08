@@ -268,9 +268,10 @@ class Herdr:
             raise HerdrError("cli_failed", (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}")
         return proc.stdout
 
-    def pane_read(self, pane_id: str, lines: int = 80, source: str = "recent-unwrapped") -> str:
-        # `read` prints plain text, not JSON (herdr 0.9.1)
-        return self._raw("pane", "read", pane_id, "--source", source, "--lines", str(lines))
+    def pane_read(self, pane_id: str, lines: int = 80, source: str = "recent-unwrapped", ansi: bool = False) -> str:
+        # `read` prints plain text, not JSON (herdr 0.9.1); `ansi` keeps the colour/dim escape sequences
+        return self._raw("pane", "read", pane_id, "--source", source, "--lines", str(lines),
+                         *(["--format", "ansi"] if ansi else []))
 
     def pane_zoom(self, pane_id: str) -> dict:
         return self.call("pane", "zoom", pane_id, "--toggle")

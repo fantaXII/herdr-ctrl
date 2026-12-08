@@ -41,6 +41,8 @@ class FakeStream:
         self.replies: list[tuple[str, str, object]] = []
         self.reply_status = 204
         self.pending = {"permission": {}, "form": {}}  # session -> [items] for the (re)connect hydration
+        self.sessions: dict = {}  # session -> info (its last turn's outcome)
+        self.messages: dict = {}  # session -> [messages]
         me = self
 
         class H(BaseHTTPRequestHandler):
@@ -76,10 +78,16 @@ class FakeStream:
                             self.wfile.write(b"data: " + json.dumps(item).encode() + b"\n\n")
                             self.wfile.flush()
                     return
-                for kind in ("permission", "form"):
-                    if path.endswith("/" + kind):
-                        sid = path.split("/")[3]
-                        body = json.dumps({"data": me.pending[kind].get(sid, [])}).encode()
+                parts = path.split("/")[3:]
+                found = None
+                if parts and parts[1:] == ["message"]:
+                    found = me.messages.get(parts[0], [])
+                elif len(parts) == 1 and parts[0] in me.sessions:
+                    found = me.sessions[parts[0]]
+                elif len(parts) == 2 and parts[1] in ("permission", "form"):
+                    found = me.pending[parts[1]].get(parts[0], [])
+                if found is not None:
+                        body = json.dumps({"data": found}).encode()
                         self.send_response(200)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
@@ -428,6 +436,49 @@ def test_llm_failures_are_recorded_for_the_auto_resume(env):
     drive(env, [{"type": "session.execution.failed",
                  "data": {"sessionID": "ses_w1", "error": {"type": "AuthError", "message": "bad key", "status": 401}}}])
     assert ad.llm_status(env.project, "w1", 0)[0] == "auth"
+
+
+def failed_turn(env, sid, at, error=None, after=()):
+    """A conversation whose last turn failed at `at` (the shape measured on 2.4.6: an `idle` message ends each turn)."""
+    error = error or {"type": "provider.rate-limit", "message": "too many", "status": 429}
+    env.sessions[sid] = {"id": sid, "outcome": "failed"}
+    env.messages[sid] = [{"type": "user", "time": {"created": int((at - 3) * 1000)}},
+                         {"type": "idle", "outcome": "failed", "error": error, "time": {"created": int(at * 1000)}}, *after]
+
+
+def events_of(env, name):
+    path = oa.OpenCodeV2().llm_path(env.project, name)
+    return json.loads(path.read_text())["events"] if path.exists() else []
+
+
+def test_a_failure_nothing_listened_to_is_recorded_on_connect_with_its_own_time(env):
+    at = time.time() - 120
+    failed_turn(env, "ses_w1", at)
+    drive(env, [])
+    drive(env, [])  # the next reconnect does not record it again
+    [e] = events_of(env, "w1")
+    assert e["type"] == "error" and e["statusCode"] == 429 and e["final"] and abs(e["ts"] - at) < 0.01
+    assert oa.OpenCodeV2().llm_status(env.project, "w1", at - 1)[0] == "retry"
+    assert oa.OpenCodeV2().llm_status(env.project, "w1", at + 1) is None  # older than what is looked for
+
+
+def test_a_failure_already_heard_from_the_stream_is_not_added(env):
+    err = {"type": "provider.rate-limit", "message": "too many", "status": 429}
+    drive(env, [{"type": "session.execution.failed", "data": {"sessionID": "ses_w1", "error": err}}])
+    [live] = events_of(env, "w1")
+    failed_turn(env, "ses_w1", live["ts"] + 0.8)  # recorded live under a clock that then read earlier
+    drive(env, [])
+    assert events_of(env, "w1") == [live]
+
+
+def test_only_a_failure_that_ends_the_conversation_is_recorded(env):
+    now = time.time()
+    failed_turn(env, "ses_w1", now - 60, after=[{"type": "user", "time": {"created": int(now * 1000)}}])  # a new turn runs
+    failed_turn(env, "ses_w2", now - 60)
+    env.sessions["ses_w2"]["outcome"] = "succeeded"
+    failed_turn(env, "ses_nobody", now - 60)
+    drive(env, [])
+    assert not events_of(env, "w1") and not events_of(env, "w2") and not events_of(env, "nobody")
 
 
 # -------------------------------------------------------------- the adapter

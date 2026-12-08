@@ -132,19 +132,19 @@ def test_staying_idle_to_the_end_fails_with_the_usual_message(ready, monkeypatch
     monkeypatch.setenv("HC_LATE_RESULT_S", "0.3")
     rec, out = job(ready)
     ready.h.on_prompt["x1"] = lambda a, t: "done"
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
     assert s["status"] == "failed" and "결과 파일이 없거나 비어 있습니다" in s["error"]
-    assert time.time() - t0 >= 0.3  # it did watch
+    assert time.monotonic() - t0 >= 0.3  # it did watch
 
 
 def test_the_late_watch_never_outlives_the_step_deadline(ready, monkeypatch):
     monkeypatch.setenv("HC_LATE_RESULT_S", "600")
     rec, out = job(ready, timeout_s=1.0)
     ready.h.on_prompt["x1"] = lambda a, t: "done"
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
-    assert s["status"] == "failed" and time.time() - t0 < 20
+    assert s["status"] == "failed" and time.monotonic() - t0 < 20
 
 
 def test_late_watch_off_is_the_old_behaviour(ready):
@@ -214,12 +214,12 @@ def test_background_work_keeps_the_wait_past_the_late_window_until_the_result_ap
     monkeypatch.setenv("HC_BG_POLL_S", "0.05")
     rec, out = job(ready)
     ready.h.on_prompt["x1"] = lambda a, t: (bg_screen(ready, chrome(mode="  ⏵⏵ bypass permissions on · 1 shell")), "done")[1]
-    started = time.time()
+    started = time.monotonic()
     after_polls(ready, 6, lambda: None)
     import threading
     threading.Timer(1.5, lambda: (bg_screen(ready, chrome()), out.write_text("백그라운드 끝난 결과\n"))).start()
     s = execute(ready, rec)["steps"][0]
-    assert s["status"] == "ok" and time.time() - started >= 1.4 and len(ready.h.agents["x1"].prompts) == 1
+    assert s["status"] == "ok" and time.monotonic() - started >= 1.4 and len(ready.h.agents["x1"].prompts) == 1
     assert "bg_wait" not in s  # the flag is only for the time of the wait
 
 
@@ -244,10 +244,10 @@ def test_background_mark_gone_and_no_file_fails_after_the_usual_window(ready, mo
     ready.h.on_prompt["x1"] = lambda a, t: (bg_screen(ready, chrome(mode="  ⏵⏵ bypass permissions on · 1 shell")), "done")[1]
     import threading
     threading.Timer(0.6, lambda: bg_screen(ready, chrome())).start()  # the job ended without writing anything
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
     assert s["status"] == "failed" and "결과 파일이 없거나 비어 있습니다" in s["error"]
-    assert 0.8 <= time.time() - t0 < 10  # the mark's time + the usual window, not the step limit
+    assert 0.8 <= time.monotonic() - t0 < 10  # the mark's time + the usual window, not the step limit
 
 
 def test_background_wait_ends_at_the_step_limit_and_on_stop(ready, monkeypatch):
@@ -255,16 +255,16 @@ def test_background_wait_ends_at_the_step_limit_and_on_stop(ready, monkeypatch):
     monkeypatch.setenv("HC_BG_POLL_S", "0.05")
     rec, out = job(ready, timeout_s=1.0)
     ready.h.on_prompt["x1"] = lambda a, t: (bg_screen(ready, chrome(mode="  ⏵⏵ bypass permissions on · 1 shell")), "done")[1]
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
-    assert s["status"] == "failed" and time.time() - t0 < 15  # never past the step's own limit
+    assert s["status"] == "failed" and time.monotonic() - t0 < 15  # never past the step's own limit
     rec, out = job(ready)
     import threading
     from herdr_ctl.runner import run_dir
     threading.Timer(0.5, lambda: (run_dir(ready.project, rec["id"]) / "stop").write_text("")).start()
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
-    assert s["status"] == "stopped" and time.time() - t0 < 15
+    assert s["status"] == "stopped" and time.monotonic() - t0 < 15
 
 
 def test_an_answer_quoting_the_marker_is_not_waited_for(ready, monkeypatch):
@@ -274,9 +274,9 @@ def test_an_answer_quoting_the_marker_is_not_waited_for(ready, monkeypatch):
     quoted = ("● 이런 표시가 보이면 기다립니다: `✻ Baked for 1m · 1 shell still running`\n"
               "  ⏵⏵ bypass permissions on · 1 shell\n● 끝\n\n✻ Baked for 5s · done 9:50 PM\n\n" + BOX + "\n❯ \n" + BOX + "\n  ⏵⏵ bypass permissions on\n")
     ready.h.on_prompt["x1"] = lambda a, t: (bg_screen(ready, quoted), "done")[1]
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
-    assert s["status"] == "failed" and time.time() - t0 < 5
+    assert s["status"] == "failed" and time.monotonic() - t0 < 5
 
 
 # ---------------------------------------------- opencode TUI slow to start the turn although the prompt is on screen
@@ -310,10 +310,10 @@ def test_opencode_prompt_on_screen_gets_more_time_to_start_and_is_not_resent(rea
 
 def test_opencode_prompt_on_screen_that_never_starts_fails_as_before_after_the_extra_wait(ready, monkeypatch):
     rec, out = stalled_opencode(ready, monkeypatch, 0.5)
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, rec)["steps"][0]
     assert s["status"] == "failed" and "--resend" in s["error"] and len(ready.h.agents["x2"].prompts) == 1
-    assert 0.4 <= time.time() - t0 < 10
+    assert 0.4 <= time.monotonic() - t0 < 10
 
 
 def test_no_extra_wait_without_evidence_the_prompt_arrived(ready, monkeypatch):
@@ -321,15 +321,15 @@ def test_no_extra_wait_without_evidence_the_prompt_arrived(ready, monkeypatch):
     monkeypatch.setenv("HC_STALL_WATCH_S", "0")
     monkeypatch.setenv("HC_STALL_ARRIVED_S", "60")
     ready.h.drop_prompts = {"x2": 1}
-    t0 = time.time()
+    t0 = time.monotonic()
     rec = execute(ready, create_job(ready.project, "x2", "기능 X 구현", None))
-    assert rec["status"] == "done" and time.time() - t0 < 30
+    assert rec["status"] == "done" and time.monotonic() - t0 < 30
 
 
 def test_claude_agents_do_not_get_the_extra_wait(ready, monkeypatch):
     monkeypatch.setenv("HC_STALL_WATCH_S", "0")
     monkeypatch.setenv("HC_STALL_ARRIVED_S", "60")
     ready.h.on_prompt["x1"] = lambda a, t: "stalled"
-    t0 = time.time()
+    t0 = time.monotonic()
     s = execute(ready, create_job(ready.project, "x1", "일을 하세요", None))["steps"][0]
-    assert s["status"] == "failed" and "--resend" in s["error"] and time.time() - t0 < 10
+    assert s["status"] == "failed" and "--resend" in s["error"] and time.monotonic() - t0 < 10

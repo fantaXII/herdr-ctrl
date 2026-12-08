@@ -779,7 +779,8 @@ def cmd_send(args) -> int:
 def cmd_wait(args) -> int:
     from .runner import QUESTION, summary, wait
     ctx_project = resolve_project(args.project)
-    rec = wait(ctx_project, args.id, timeout_s=args.timeout)
+    rec = wait(ctx_project, args.id, timeout_s=args.timeout,
+               on_approval=lambda agent, what: print(f"{args.id}: 승인 대기(사용자 처리 필요) — {agent}: {what}", flush=True))
     print("\n".join(summary(rec)))
     if rec["status"] == QUESTION:
         try:  # an orchestrator that is handed the question id by `hctrl wait` has seen it

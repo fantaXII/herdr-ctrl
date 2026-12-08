@@ -38,6 +38,7 @@ EVENT_TYPES = ("permission.asked", "permission.replied", "form.created", "form.r
 STREAM_TIMEOUT_S = 45.0   # no event and no heartbeat for this long: reconnect (a stuck connection must not hide requests)
 IDLE_EXIT_S = 60.0        # nothing left to look after (no opencode work agent in an orchestrated tab) for this long: exit
 HANDLED_KEEP = 2000       # request ids remembered, so a re-read of the pending list never decides one twice
+FAILED_SLACK_S = 5.0      # the same failure recorded from the stream may carry an earlier time (a clock that stepped back)
 
 
 # ------------------------------------------------------------------- files
@@ -355,6 +356,39 @@ class Bridge:
             log(self.project, f"{name} llm record: {e}")
 
     # ---- the connection
+    def missed_failures(self, svc: Service, cfg) -> None:
+        """A turn that failed while nothing listened (after a reboot, before hctrl ran) sends no event again: read it from
+        the conversation and record it with the time it FAILED, so the watcher's lookback applies as to any other record."""
+        for sid, name in llm_session_map(self.project, cfg).items():
+            try:
+                info = svc.request("GET", f"/api/session/{sid}")
+                if not isinstance(info, dict) or (info.get("data") or info).get("outcome") != "failed":
+                    continue
+                res = svc.request("GET", f"/api/session/{sid}/message")
+            except OcError:
+                continue
+            msgs = [m for m in (res.get("data") if isinstance(res, dict) else None) or [] if isinstance(m, dict)]
+            if not msgs:
+                continue
+            last = max(msgs, key=lambda m: (m.get("time") or {}).get("created") or 0)
+            err, created = last.get("error"), (last.get("time") or {}).get("created")
+            if last.get("type") != "idle" or last.get("outcome") != "failed" or not isinstance(err, dict) or not created:
+                continue  # something came after the failure (a new turn), or it cannot be told what failed
+            at = created / 1000
+            if self._recorded(name, at):
+                continue
+            self._record(sid, {"ts": at, "type": "error", "name": err.get("type"), "message": err.get("message"),
+                               "statusCode": err.get("status"), "isRetryable": err.get("retryAfterMs") is not None,
+                               "final": True}, cfg)
+            log(self.project, f"{name}: 연결이 없는 동안의 LLM 실패를 기록했습니다 ({err.get('type')} {err.get('status') or ''})")
+
+    def _recorded(self, name: str, at: float) -> bool:
+        """Is the failure of time `at` already known: anything newer, or that same final error from the stream."""
+        from .ocadapter import OpenCodeV2
+        cur = read_json(OpenCodeV2().llm_path(self.project, name))
+        events = [e for e in (cur.get("events") if isinstance(cur, dict) else None) or [] if isinstance(e, dict)]
+        return any(e.get("ts", 0) >= at or (e.get("final") and e.get("ts", 0) >= at - FAILED_SLACK_S) for e in events)
+
     def pending(self, svc: Service, cfg) -> None:
         """Requests that are already open when we (re)connect: asked before the bridge ran, or while the stream was down."""
         for sid in session_map(self.project, cfg):
@@ -381,6 +415,7 @@ class Bridge:
             raise OcError(f"이벤트 스트림에 연결하지 못했습니다: {e}") from e
         with resp:
             self.pending(svc, cfg)
+            self.missed_failures(svc, cfg)
             for raw in resp:
                 if self.stop.is_set():
                     return

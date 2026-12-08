@@ -397,3 +397,60 @@ P1(`oc2.py`, v2.20.0)과 P2(`oc2bridge.py`)로 구현했고, P3에서 실제 환
 ### H5. live 확인 (개발 소스, 2.x)
 - 400으로 `blocked`가 된 agent: `hctrl status` = `blocked (멈춤: 열린 요청 없음)`. `hctrl send o1 "<여러 줄>"` → 지시가 창 입력으로 전달, 모델이 shell 도구로 결과 파일을 쓰고(권한은 사람이 Allow once) 작업 `done`.
 - 확인 못 함: 1.x에서 stale `blocked`가 실제로 풀리는 것(재현 못 함, 위), 사용자 환경.
+
+## I. 2.4.6: herdr 복원과 재부팅 (실측)
+
+측정일: 2026-12-08~09. 환경: herdr 0.9.5, opencode **2.4.6** (`~/.local/opt/opencode2-path/opencode`), hctrl 2.29.0(저장소 소스), WSL2.
+코드(`src/`)는 수정하지 않았다.
+
+### I0. 방법과 안전 조치
+- `env -i`에 `HOME`, `XDG_CONFIG/DATA/STATE/CACHE_HOME`을 scratch로 분리, 버리는 herdr 세션 `hctrl-oc2r`, LLM은 `scripts/fake_llm.py`를 scratch에서 확장(받은 요청의 모델·system 표시 기록, 429, 셸·질문 도구 호출).
+- herdr 2.x 연동은 `herdr integration install opencode`를 분리 `HOME`에서 실행(`$HOME/.config`를 쓴다. `XDG_CONFIG_HOME`만 분리하면 안 된다).
+- **hctrl의 상태 폴더는 `HOME`·`XDG_*`를 따르지 않는다**(`project.state_home`, 의도된 설계). 첫 시도는 실제 `~/.local/state/herdr_ctl/`에
+  프로젝트 폴더, `panes.json` 2행, 버전 캐시를 남겨 지웠다. 이후에는 격리 `PYTHONPATH`의 `sitecustomize.py`로 `STATE_HOME_OVERRIDE`를 걸었다.
+- 끝난 뒤 분리 서비스·herdr 세션·bridge·watch·가짜 LLM을 모두 종료. 전역 `~/.config/opencode`, `~/.local/{state,share}/opencode`, `~/.config/herdr`의 파일 목록(크기·mtime)은 전후가 같았다.
+- 구성: opencode orchestrator(모델 `m2`) + opencode 작업 agent(모델 `m`, `permission: ask`), 무인 모드 `approve`, `llm_retry_interval: 10s`.
+
+### I1. herdr 서버만 죽었다 다시 뜬 경우 (서비스는 살아 있음)
+| 항목 | 결과 |
+|---|---|
+| 복원 명령 | **`opencode --session <id>`** (hctrl이 시작할 때 쓴 `-s <id>`의 긴 형태). 같은 대화에 붙는다 |
+| 역할·권한·모델 | **유지**(서비스의 대화에 저장). 복원 뒤 LLM 요청에 역할 표시, 설정한 모델, 권한 요청이 그대로 |
+| 지시를 한 번도 안 받은 새 대화 | 역시 `--session <id>`로 복원 |
+| bridge | 살아남아 권한 요청에 계속 답함 |
+| `hctrl watch` | **되살아나지 않는다**(`_hc` 창은 쉘). `hctrl up`(agent는 "이미 실행 중")이 다시 띄움 |
+
+### I2. 재부팅 모사 (herdr 서버·서비스·bridge·watch·TUI 전부 `kill -9`)
+| 항목 | 결과 |
+|---|---|
+| 서비스 | 복원된 TUI가 **자동으로 다시 띄움**. 남아 있던 `service.json`은 새 PID로 갱신. 포트 49374 그대로 |
+| 비밀번호 | **바뀌지 않음**(`$XDG_CONFIG_HOME/opencode/service.json`에 저장) |
+| 대화 데이터 | 대화, 권한, 모델, agent, 지시 항목 모두 유지 |
+| bridge·watch | 없음. `hctrl up` 뒤 **3초 안에** bridge가 접속하고, 꺼진 동안 열려 있던 권한 요청도 처리 |
+| LLM 오류 → 자동 재개 (`hctrl up` 뒤) | **동작**: 429를 opencode가 11번 시도(약 82초) → `retry`·`error` 기록 → herdr `blocked` → hctrl이 재개 지시 입력 → `done` 기록 |
+| **응답 중에 전부 죽은 턴** | **2.4.6이 서비스 재기동 때 스스로 이어 간다**: 합성 메시지 `The server restarted while you were working. Continue from where you left off without repeating co…`가 LLM에 간다 |
+| **bridge가 없는 동안 난 LLM 오류** | **기록되지 않고, `hctrl up` 뒤에도 재개되지 않는다**(90초 관찰, orchestrator는 `blocked`). `hctrl status`의 `blocked (LLM 오류)`는 이전의 옛 기록에서 나온 것 |
+
+- 위 상태는 서비스에서 알 수 있다: `GET /api/session/<id>`의 `outcome: "failed"`, 메시지 목록의 마지막 `{type:"idle", outcome:"failed", error:{type, message, status}, time.created}`.
+
+### I3. 2.4.3 → 2.4.6
+확인한 범위에서 hctrl이 의존하는 동작의 **차이는 없었다**.
+- `service start/stop`, `service.json`(`id, version, url, pid, password`), Basic 인증, `GET /api/info`
+- `POST /api/session`(permissions, model, location), `PATCH` 권한, 모델 전환, `PUT/GET …/instructions/entries`, `-s <id>` (`hctrl restart`의 대화 유지 포함)
+- 이벤트: `session.execution.succeeded/failed/interrupted`, `session.step.failed`, `session.retry.scheduled`, `permission.asked`, `form.created`(bridge 기록·응답으로 확인)
+- 권한 `once` 응답, 질문 form 답변, `GET /api/session/<id>/message`, `debug agents`
+- 429의 최종 `session.execution.failed`는 재시도 가능 표시가 없지만 상태 코드 429로 재개 대상이 된다. 429 실물 경로는 이번에 처음 확인.
+
+### I4. 그 밖에 관찰한 것
+- **Esc로 중단하면 원래 지시가 입력창에 되돌아온다.** 그 뒤 hctrl 알림(`[hctrl] 'o1'가 … 다시 시작됐습니다`)이 `agent prompt`로 들어가 **중단했던 지시와 합쳐져 다시 실행됐다**(1회, LLM 요청 본문으로 확인).
+- 첫 측정 시도 1회에서 `hctrl up` 직후 **orchestrator의 대화가 서비스에서 사라졌다**(TUI는 새 대화를 만들어 기본 agent·모델로 응답, 역할·권한 없음). 그때 서비스는 hctrl이 띄운 것이 아니라 TUI가 다시 띄운 것이었다. 데이터를 비운 첫 설치 상태 3회를 포함해 이후 **재현하지 못했다**(원인 확인 못 함).
+- 2.x 서비스는 XDG와 무관하게 `/tmp/opencode`를 임시 경로로 보고한다(이번 측정에서 내용 변화는 없었다).
+
+### I5. 확인 못 한 것
+- 실제 WSL/OS 재부팅(프로세스 `kill -9`로만 모사). 실제 LLM provider. herdr 클라이언트를 붙인 상태의 복원(headless 서버만).
+- 설정 `args`를 준 2.x agent의 복원(herdr 명령에는 `--session`만 있어 빠질 것으로 보임, 추정).
+- 서버 재기동 자동 이어가기가 권한 대기 중이던 턴에서 어떻게 되는지.
+
+### I6. 수정 뒤 확인 (2026-12-09, 같은 격리 환경, 실측)
+- **bridge가 없던 동안의 실패**: bridge가 접속할 때 `outcome: failed`인 대화의 마지막 `idle` 메시지를 읽어 실패 시각으로 기록한다. 429 → `hctrl up` → 기록 → 자동 재개 → `done`.
+- **입력창의 글**: `orchresume.input_has_text("opencode", …)`는 2.4.6 화면에서 빈 입력창이면 거짓, Esc 뒤에는 참. `hctrl ask`는 거절, 재시작 알림은 보내지 않음, 글이 있는 agent의 `hctrl restart`는 Ctrl+C로 종료. 어느 경우도 멈춘 지시가 다시 LLM에 가지 않았다.
