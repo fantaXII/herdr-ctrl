@@ -264,6 +264,21 @@ def stop_holder(ctx: Ctx, e: LockBusy) -> str:
     return rid
 
 
+def _nothing_open(ctx: Ctx, m) -> bool:
+    """An opencode agent herdr reports as `blocked` although it certainly waits for nobody (ocadapter.stale_blocked),
+    for HC_STALE_BLOCKED_S in a row. Anything uncertain is False: `blocked` stays an approval wait."""
+    from .ocadapter import stale_blocked_now
+    from .runner import stale_blocked_s
+    if m.kind != "opencode":
+        return False
+    end = _now() + stale_blocked_s()
+    while agent_status(ctx.h, m.name) == "blocked" and stale_blocked_now(ctx, m.name):
+        if _now() >= end:
+            return True
+        _sleep(min(1.0, max(0.05, end - _now())))
+    return False
+
+
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
             timeout_s: float = 1800, resume: bool = False, tell: bool = True) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
@@ -290,14 +305,16 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if st is None:  # an agent started by hand in the pane: stop it like ours
             adopted = adopt_agent(ctx, name)
             st = adopted.get("agent_status") if adopted else None
-        if st == "blocked":
+        stuck = st == "blocked" and _nothing_open(ctx, m)  # `herdr agent prompt` refuses it: only typing works
+        if st == "blocked" and not stuck:
             raise RuntimeError(f"'{name}'가 승인 대기 중이라 재시작하지 않습니다. 화면에서 먼저 처리하세요")
-        if st is not None and st not in READY_STATES:
+        if st is not None and st not in READY_STATES and not stuck:
             if not wait_working:
                 raise RuntimeError(f"'{name}'가 작업 중({st})입니다")
             res = ctx.h.agent_wait(name, timeout_ms=int(timeout_s * 1000))
             st = (res.get("agent") or {}).get("agent_status")
-            if st == "blocked":
+            stuck = st == "blocked" and _nothing_open(ctx, m)
+            if st == "blocked" and not stuck:
                 raise RuntimeError(f"'{name}'가 승인 대기 중이라 재시작하지 않습니다")
         from .up import live_session, resume_id, update_sessions
         resume_failed = False
@@ -309,6 +326,9 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         hp = (ctx.project.handoff_dir / f"{name}.md").resolve()
         # a hand-started agent with no conversation yet has nothing to hand off
         if handoff and st is not None and not rid and not (adopted and sess is None):
+            if stuck:
+                raise RuntimeError(f"'{name}'가 blocked로 멈춰 있어 인수인계를 요청할 수 없습니다. 인수인계 없이 새로 시작: "
+                                   f"hctrl restart {name} --no-handoff")
             handoff_path = collect_handoff(ctx, name, timeout_s)
         elif handoff and st is None and hp.exists() and hp.read_text().strip() \
                 and hp.stat().st_mtime > float(rec.get("started_at") or 0):
@@ -316,7 +336,7 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if st is not None:
             from .runner import wait_ready_grace
             wait_ready_grace(ctx, name)  # just started: /exit and ctrl+c would be dropped
-            _stop_agent(ctx, name, pane)
+            _stop_agent(ctx, name, pane, typed=stuck)
         elif not ctx.h.pane_shell_idle(pane):
             _stop_stray_agent(ctx, pane)  # an agent CLI herdr lost track of (or started by hand)
         if not ctx.h.pane_shell_idle(pane):
@@ -367,10 +387,15 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
     return f"{name}: 재시작 완료{how}"
 
 
-def _stop_agent(ctx: Ctx, name: str, pane: str) -> None:
+def _stop_agent(ctx: Ctx, name: str, pane: str, typed: bool = False) -> None:
+    """typed: the agent is stuck `blocked`, so /exit goes into its window (unless a draft sits there: Ctrl+C then)."""
     h = ctx.h
     try:
-        h.agent_prompt(name, "/exit", wait=False)
+        if not typed:
+            h.agent_prompt(name, "/exit", wait=False)
+        elif not orchresume.input_has_text("opencode", h.pane_read(pane, lines=80, source="visible")):
+            h.pane_send_text(pane, "/exit")
+            h.pane_send_keys(pane, "Enter")
     except HerdrError:
         pass
     if _wait_shell(ctx, pane, 15):

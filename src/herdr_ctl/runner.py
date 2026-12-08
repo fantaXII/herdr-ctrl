@@ -103,6 +103,15 @@ LLM_LIMIT_MSG = "LLM 사용 한도 도달 — 사용자 확인 필요"
 LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more) after the last resume, with the agent having worked, starts a new streak
 
 
+ABORTED_MSG = "사용자가 중단(Esc)한 것으로 보여 자동 재개하지 않습니다"
+NORESULT_MAX = 2  # per step: "continue" requests to an agent whose turn ended without a result file (no LLM error seen)
+
+
+def noresult_max() -> int:
+    """Env HC_NORESULT_MAX; 0 turns the resume off."""
+    return int(os.environ.get("HC_NORESULT_MAX", NORESULT_MAX))
+
+
 def llm_interval(pol: dict | None = None) -> float:
     """Fixed wait before each resume: the tab policy's llm_retry_interval. HC_LLM_RETRY_S (first value) overrides it (tests)."""
     raw = os.environ.get("HC_LLM_RETRY_S")
@@ -821,7 +830,18 @@ class Runner:
                         except HerdrError as e:
                             return "timeout", f"agent가 끝나지 않았습니다: {e}"
                     continue
-                return "failed", f"결과 파일이 없거나 비어 있습니다: {out}"
+                r = self._noresult_resume(step, name, out, deadline_)
+                if r is not None:
+                    if r[0] == "final":
+                        return r[1], r[2]
+                    blocked = r[1]
+                    continue
+                n = len(step.get("noresult_resumes") or [])
+                msg = f"결과 파일이 없거나 비어 있습니다: {out}" + (f" (자동 재개 {n}회)" if n else "")
+                if self._aborted(name, float(step.get("sent_at") or 0) - 5):
+                    self.no_retry = True
+                    msg += f" — {ABORTED_MSG}"
+                return "failed", msg
             if not _is_question_file(out):
                 return "ok", None
             if step.get("questions", 0) >= MAX_TEXT_QUESTIONS_PER_STEP:
@@ -848,6 +868,11 @@ class Runner:
         rec = self.ctx.state.member(name) or {}
         since = float(step.get("sent_at") or 0) - 5
         from_blocked = hit is not None
+        if self._aborted(name, since):
+            if not from_blocked:
+                return None  # judged like any turn without a result (the user may carry on by hand)
+            self.no_retry = True  # still `blocked`: going round again would only find the same block
+            return "final", "failed", f"{ABORTED_MSG} (결과 파일: {out})"
         if hit is None:
             try:
                 screen = self.h.pane_read(rec["pane_id"], lines=80)
@@ -938,6 +963,52 @@ class Runner:
         step["sent_at"] = time.time()
         blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step,
                                     llm_since=since, typed=True)
+        if err:
+            return "final", err[0], err[1]
+        return "sent", blocked
+
+    def _aborted(self, name: str, since: float) -> bool:
+        """The turn was stopped, maybe by the user's own Esc. claude: its screen ends with `Interrupted`; opencode:
+        its screen says `interrupted`, or the newest record since `since` is that stop (an Esc during a retry wait
+        shows nothing on screen)."""
+        from .ocadapter import adapter_for
+        from .orchresume import claude_interrupted, opencode_interrupted
+        m = self.ctx.cfg.member(name)
+        if m is None or m.kind not in ("claude", "opencode"):
+            return False
+        try:
+            screen = self.h.pane_read(self.ctx.state.member(name)["pane_id"], lines=80, source="visible")
+        except (HerdrError, KeyError, TypeError):
+            screen = ""
+        if m.kind == "claude":
+            return claude_interrupted(screen)
+        ad = adapter_for(self.project)
+        if ad is not None and ad.own_abort(self.project, name, since):
+            return False  # the screen's `interrupted` is hctrl's plugin cutting a loop
+        if opencode_interrupted(screen):
+            return True
+        return ad is not None and ad.interrupted(self.project, name, since)
+
+    def _noresult_resume(self, step: dict, name: str, out: Path, deadline: float):
+        """The turn is over without {out} and nothing explains it (e.g. an answer cut off midway): ask the agent to go on
+        before failing the step. Returns None (do not resume), ("final", status, error) or ("sent", blocked)."""
+        self._check_stop()
+        m = self.ctx.cfg.member(name)
+        done = step.get("noresult_resumes") or []
+        tab = self.ctx.cfg.tab_of(name)
+        pol = tab.policy if tab else DEFAULT_POLICY
+        if m is None or m.kind not in ("claude", "opencode") or len(done) >= noresult_max() \
+                or time.time() + llm_interval(pol) > deadline \
+                or self._status(name) not in READY_STATES \
+                or self._aborted(name, float(step.get("sent_at") or 0) - 5):
+            return None
+        done = step.setdefault("noresult_resumes", [])
+        done.append({"at": time.time()})
+        self._save()
+        ua.audit(self.project, "noresult_resume", {"agent": name, "tab": tab.name if tab else "?"}, n=len(done))
+        text = f"[hctrl] 결과 파일이 아직 없습니다. 응답이 중간에 끊겼다면 이어서 작업하고, 끝났다면 결과를 {out}에 쓰세요."
+        step["sent_at"] = time.time()
+        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step)
         if err:
             return "final", err[0], err[1]
         return "sent", blocked
@@ -1341,6 +1412,8 @@ def summary(rec: dict) -> list[str]:
             line += f"  (백그라운드 작업 대기 중: {s['bg_wait']})"
         if s.get("llm_resumes"):
             line += f"  (LLM 오류 자동 재개 {len(s['llm_resumes'])}회)"
+        if s.get("noresult_resumes"):
+            line += f"  (결과 파일 없이 끝나 자동 재개 {len(s['noresult_resumes'])}회)"
         if s.get("error"):
             line += f"  — {s['error']}"
         elif s["status"] == QUESTION and s.get("question"):

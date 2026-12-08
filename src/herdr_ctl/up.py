@@ -63,11 +63,11 @@ def fingerprint(project: Project, m: Member) -> dict:
     fp = {"kind": m.kind, "model": m.model, "args": list(m.args), "permission": m.permission,
           "role": role_fingerprint(project, m) if m.is_agent else None, "type": m.type,
           "tab": m.tab, "cwd": m.cwd, "v": 2}
-    if m.kind == "opencode" and (m.type == "orch" or (m.type == "agent" and m.hooked)):
+    if m.kind == "opencode" and m.type in ("orch", "agent"):
         from .ocadapter import ADAPTER_VERSION, adapter_for
         ad = adapter_for(project)
         if ad is not None and ad.uses_plugin:  # 2.x has no plugin: the bridge needs no restart of the agent
-            fp["oc"] = ADAPTER_VERSION  # the unattended-mode plugin (opencode with an adapter); absent otherwise
+            fp["oc"] = ADAPTER_VERSION  # hctrl's plugin (opencode with an adapter); absent otherwise
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
@@ -425,11 +425,11 @@ def arm_line(m: Member, shell: str, target: Path, nonce: str) -> str | None:
 
 
 def opencode_plugin_entries(ctx: Ctx, m: Member) -> dict:
-    """Config keys loading hctrl's unattended-mode plugin into an opencode work agent of a tab with an orchestrator
-    (only for an opencode version that has an adapter; otherwise nothing: its questions stay with the user)."""
+    """Config keys loading hctrl's plugin into an opencode 1.x agent: the unattended-mode plugin in a tab with an
+    orchestrator, else the record-only one (only for an opencode version that has an adapter; otherwise nothing)."""
     from .ocadapter import adapter_for
     tab = ctx.cfg.tab(m.tab)
-    if m.kind != "opencode" or tab is None or tab.orchestrator is None:
+    if m.kind != "opencode" or tab is None:
         return {}
     ad = adapter_for(ctx.project)
     if ad is None or not ad.uses_plugin:  # 2.x: no plugin, the session carries the rules (oc2.py)
@@ -438,6 +438,8 @@ def opencode_plugin_entries(ctx: Ctx, m: Member) -> dict:
         return ad.orch_entries(ctx, m, tab)
     if m.type != "agent":
         return {}
+    if tab.orchestrator is None:
+        return ad.config_entries(ad.write_record_plugin(ctx, m))
     return ad.config_entries(ad.write_plugin(ctx, m, tab))
 
 

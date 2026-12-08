@@ -552,7 +552,7 @@ def test_2x_screen_animation_is_masked_for_the_no_progress_digest(monkeypatch):
     three = two.replace("stood alone.", "stood alone and watched.")
     assert screen_digest(three, "opencode") != screen_digest(two, "opencode")  # new text is progress
     monkeypatch.setattr(oa, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "1.19.4", "major": 1})
-    assert screen_digest(one, "opencode") != screen_digest(two, "opencode")  # 1.x keeps its own mask (braille spinner is not one of its)
+    assert screen_digest(one, "opencode") == screen_digest(two, "opencode")  # 1.x shows `⠦ Thinking` too
 
 
 def test_sigterm_ends_a_bridge_that_is_blocked_reading_the_stream(env, monkeypatch):

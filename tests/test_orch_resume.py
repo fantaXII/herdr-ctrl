@@ -490,3 +490,12 @@ def test_approval_wait_and_not_retryable_are_logged(real):
     show(ctx, "", status="idle")
     run(ctx, r, t + 25, t + 30)
     assert [a["reason"] for a in skips(ctx)] == ["approval_wait", "not_retryable"] and not resumed(ctx)
+
+
+def test_an_orchestrator_the_user_stopped_is_not_resumed_although_the_record_is_retryable(oc):
+    ctx, rec = oc
+    r = O.OrchResumer(ctx.project, ctx.h)
+    rec["status"], rec["ts"] = ("retry", "APIError 429"), 1000.0
+    show(ctx, "     Build · m · 3.0s · interrupted\n\n  ┃\n  ┃  Build · m fake\n", status="idle")
+    assert run(ctx, r, 100, 111, 130) == [] and not resumed(ctx)
+    assert [a["reason"] for a in skips(ctx)] == ["aborted"]

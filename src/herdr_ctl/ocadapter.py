@@ -31,7 +31,10 @@ from .project import Project
 from .selfcmd import PKG_PARENT, self_cmd
 from .state import read_json, write_json
 
-ADAPTER_VERSION = 1  # part of the work agents' fingerprint: bump when the generated plugin changes
+LOOP_STALL, THINK_STALL = "unknown-finish", "reasoning-only"  # `stall` records of the 1.x plugin / 2.x bridge
+# 2.x gives these up as `execution.failed` without calling them retryable: a stream that broke off (measured, probe doc)
+STALL_ERRORS = ("provider.invalid-output", "provider.transport")
+ADAPTER_VERSION = 2  # part of the work agents' fingerprint: bump when the generated plugin changes
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # permission kinds an orchestrator may decide (everything else, e.g. external_directory, webfetch, goes to the user)
 DECIDABLE = {"bash": "Bash", "edit": "Edit", "write": "Write", "patch": "Edit", "multiedit": "Edit"}
@@ -141,23 +144,47 @@ class _AdapterBase:
         events = rec.get("events") if isinstance(rec, dict) else None
         if not isinstance(events, list):
             return None
-        last = [e for e in events if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
-        if not last:
+        last = [e for e in events if isinstance(e, dict) and e.get("type") in ("error", "interrupted", "stall")
+                and e.get("ts", 0) >= since]
+        if not last or last[-1].get("type") == "interrupted":  # the user stopped it: nothing before that is resumed
             return None
         e = last[-1]
         code, msg = e.get("statusCode"), str(e.get("message") or e.get("name") or "")
         reason = f"{e.get('name') or 'error'} {code or ''} {msg}".strip()
+        if e.get("type") == "stall":  # a loop hctrl's plugin cut; a turn that only thought is think_stall's, not an error
+            return ("retry", reason) if e.get("name") == LOOP_STALL else None
         if code in (401, 403):
             return "auth", reason
-        if e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):
+        if (e.get("final") and e.get("name") in STALL_ERRORS) or e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):
             return "retry", reason
         return None
 
+    def _newest(self, project: Project, name: str, since: float) -> dict:
+        rec = read_json(self.llm_path(project, name))
+        events = [e for e in (rec.get("events") if isinstance(rec, dict) else None) or []
+                  if isinstance(e, dict) and e.get("ts", 0) >= since]
+        return events[-1] if events else {}
+
+    def own_abort(self, project: Project, name: str, since: float) -> bool:
+        """The newest record is a loop hctrl's own plugin cut: the `interrupted` on screen is not the user's."""
+        e = self._newest(project, name, since)
+        return e.get("type") == "stall" and e.get("name") == LOOP_STALL
+
+    def think_stall(self, project: Project, name: str, since: float) -> float | None:
+        """ts of the newest record when it says the last turn ended with thinking only (recorded for orchestrators)."""
+        e = self._newest(project, name, since)
+        return e.get("ts", 0) if e.get("type") == "stall" and e.get("name") == THINK_STALL else None
+
+    def interrupted(self, project: Project, name: str, since: float) -> bool:
+        """The newest record at or after `since` says the turn was stopped (the user's Esc: `interrupted`, or an abort)."""
+        e = self._newest(project, name, since)
+        return bool(e) and (e.get("type") == "interrupted" or "abort" in str(e.get("name") or "").lower())
+
     def last_error_ts(self, project: Project, name: str, since: float) -> float | None:
-        """ts of the newest `error` record (see llm_status) at or after `since`: the identity of "this error"."""
+        """ts of the newest `error`/`stall` record (see llm_status) at or after `since`: the identity of "this error"."""
         rec = read_json(self.llm_path(project, name))
         events = rec.get("events") if isinstance(rec, dict) else None
-        ts = [e.get("ts", 0) for e in events or [] if isinstance(e, dict) and e.get("type") == "error" and e.get("ts", 0) >= since]
+        ts = [e.get("ts", 0) for e in events or [] if isinstance(e, dict) and e.get("type") in ("error", "stall") and e.get("ts", 0) >= since]
         return max(ts) if ts else None
 
     # What an open permission/question dialog looks like on the TUI (1.x and 2.x show the same words).
@@ -199,7 +226,7 @@ class _AdapterBase:
 class OpenCodeV1(_AdapterBase):
     major = 1
     # screen (B-0 5): the bottom row animates (`⬝⬝■■ esc interrupt`) and counts down `[retrying in 9s attempt #3]`
-    MASK_RE = re.compile(r"esc interrupt|retrying (in \d+s )?attempt|^\s*[⬝■]+\s")
+    MASK_RE = re.compile(r"esc interrupt|retrying (in \d+s )?attempt|^\s*[⬝■]+\s|^\s*[┃│]?\s*[⠁-⣿]\s")  # `⠦ Thinking` too
 
     # -- 1. plugin
     def plugin_path(self, project: Project, m) -> Path:
@@ -223,7 +250,24 @@ class OpenCodeV1(_AdapterBase):
         cfg = {"agent": m.name, "hook": hook, "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
                "llm_file": str(self.llm_path(p, m.name)), "ready_file": str(self.ready_path(p, m.name)),
                "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
-        return PLUGIN_JS.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+        return PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+
+    def record_plugin_path(self, project: Project, m) -> Path:
+        return self.dir(project) / f"{m.name}-record-plugin.js"  # not plugin_path: that one means "handles requests"
+
+    def write_record_plugin(self, ctx, m) -> Path:
+        """A work agent of a tab without an orchestrator: only the record of LLM failures and of the user's stop (hctrl's
+        auto-resume reads it). It looks at events and answers nothing."""
+        p = ctx.project
+        cfg = {"llm_file": str(self.llm_path(p, m.name)), "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
+        path = self.record_plugin_path(p, m)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        src = RECORD_PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+        if not path.exists() or path.read_text() != src:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(src)
+            os.replace(tmp, path)
+        return path
 
     def write_plugin(self, ctx, m, tab) -> Path:
         path = self.plugin_path(ctx.project, m)
@@ -260,11 +304,11 @@ class OpenCodeV1(_AdapterBase):
         """OPENCODE_CONFIG keys for an opencode orchestrator: the guard plugin, the ask rules, and the /hctrl:auto command."""
         p = ctx.project
         block = (m.permission or "") == "auto"  # --auto answers every dialog itself: only the plugin can stop `hctrl auto on`
-        cfg = {"block_auto_on": block, "ready_file": str(self.ready_path(p, m.name)),
+        cfg = {"block_auto_on": block, "think_stall": True, "ready_file": str(self.ready_path(p, m.name)),
                "llm_file": str(self.llm_path(p, m.name)), "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
         path = self.orch_plugin_path(p, m)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        src = ORCH_PLUGIN_JS.replace("__CFG__", json.dumps(cfg))
+        src = ORCH_PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg))
         if not path.exists() or path.read_text() != src:
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(src)
@@ -566,15 +610,10 @@ AUTO_COMMAND = """사용자가 `/hctrl:auto`를 직접 실행했습니다. 무�
 """
 
 # ------------------------------------------------------------------ the plugin
-PLUGIN_JS = r'''// generated by hctrl (unattended mode, opencode 1.x adapter). Rewritten at every agent start: do not edit.
-import fs from "node:fs";
-const CFG = __CFG__;
-
-const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
-const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
-const modeOn = () => { const m = readJSON(CFG.mode_file); return !!m && (m.mode === "questions" || m.mode === "approve"); };
-
-function record(rec) {  // what an LLM failure looked like (hctrl's auto-resume reads it)
+# Shared by the 1.x plugins: <name>-llm.json. An Esc while opencode waits to retry leaves no session.error and no
+# `interrupted` on screen (docs/opencode-stall-probe.md 4): a retry, then idle, with the last answer neither finished
+# nor failed, is that stop.
+RECORD_JS = r'''function record(rec) {  // what an LLM failure or the user's stop looked like (hctrl's auto-resume reads it)
   try {
     const cur = readJSON(CFG.llm_file) || { events: [] };
     cur.events = [...(cur.events || []), { ts: Date.now() / 1000, ...rec }].slice(-20);
@@ -584,10 +623,110 @@ function record(rec) {  // what an LLM failure looked like (hctrl's auto-resume 
   } catch (e) { log("record failed: " + e); }
 }
 
+const retried = new Set();  // sessions that waited to retry in the running turn
+const answers = new Map();  // session -> its newest assistant message
+const kinds = new Map();    // message -> what it holds: reasoning, text, tool
+const loops = new Map();    // session -> answers in a row that ended `unknown` without a tool call
+const counted = new Set();  // those already counted (message.updated comes more than once)
+const thought = new Set();  // answers already recorded as thinking only
+const cut = new Map();      // session this plugin aborted -> "aborting", then "idle" (until its next turn)
+const children = new Set(); // sub-agent sessions: their end is not the end of the agent's turn
+const LOOP_MAX = 3;
+let client = null;
+
+// opencode 1.x takes a stream that ended without finish_reason for a finished step and asks again, without end
+// (docs/opencode-stall-probe.md 3): after LOOP_MAX of those the turn is aborted, and written down first.
+function cutLoop(sid) {
+  loops.delete(sid);
+  retried.delete(sid);
+  if (!client) return;
+  if (!children.has(sid)) record({ type: "stall", name: "unknown-finish", message: "finish=unknown " + LOOP_MAX + "회 반복" });
+  cut.set(sid, "aborting");
+  const failed = (e) => { cut.delete(sid); log("abort failed: " + e); };  // a later abort is the user's again
+  try {
+    Promise.resolve(client.session.abort({ path: { id: sid } })).then((r) => { if (r && r.error) failed(JSON.stringify(r.error)); }, failed);
+  } catch (e) { failed(e); }
+}
+
+function observe(t, p) {
+  const sid = p.sessionID || (p.info && p.info.sessionID) || (p.part && p.part.sessionID);
+  if ((t === "session.created" || t === "session.updated") && p.info && p.info.parentID) children.add(p.info.id);
+  else if (t === "message.part.updated" && p.part) {
+    const k = p.part.type;
+    if (k === "reasoning" || k === "tool" || (k === "text" && String(p.part.text || "").trim())) {
+      if (!kinds.has(p.part.messageID)) kinds.set(p.part.messageID, new Set());
+      kinds.get(p.part.messageID).add(k);
+      if (kinds.size > 50) kinds.delete(kinds.keys().next().value);
+    }
+  } else if (t === "message.updated" && p.info && p.info.role === "assistant") {
+    const m = p.info;
+    answers.set(sid, m);
+    if (m.finish === "unknown" && !counted.has(m.id)) {
+      counted.add(m.id);
+      const tool = kinds.has(m.id) && kinds.get(m.id).has("tool");
+      loops.set(sid, tool ? 0 : (loops.get(sid) || 0) + 1);
+      if (loops.get(sid) >= LOOP_MAX) cutLoop(sid);
+    } else if (m.finish && m.finish !== "unknown") loops.delete(sid);
+  } else if (t === "session.status" && p.status && p.status.type === "busy") {
+    if (cut.get(sid) === "idle") cut.delete(sid);
+  } else if (t === "session.status" && p.status && p.status.type === "retry") {
+    retried.add(sid);
+    record({ type: "retry", attempt: p.status.attempt, message: p.status.message });
+  } else if (t === "session.error") {
+    retried.delete(sid);
+    if (cut.has(sid) && p.error && p.error.name === "MessageAbortedError") return;  // our own abort, not the user's Esc
+    if (p.error) record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
+                          statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
+  } else if (t === "session.idle" || (t === "session.status" && p.status && p.status.type === "idle")) {
+    const m = answers.get(sid);
+    loops.delete(sid);
+    if (cut.has(sid)) cut.set(sid, "idle");
+    if (retried.delete(sid) && m && !m.finish && !m.error) record({ type: "interrupted" });
+    const k = m && kinds.get(m.id);
+    if (CFG.think_stall && !children.has(sid) && m && m.finish === "stop" && !m.error && !m.summary
+        && k && k.has("reasoning") && !k.has("text") && !k.has("tool") && !thought.has(m.id)) {
+      thought.add(m.id);  // idle is announced twice
+      record({ type: "stall", name: "reasoning-only", message: "생각만 하고 답 없이 끝남" });
+    }
+  }
+}'''
+
+RECORD_PLUGIN_JS = r'''// generated by hctrl (opencode 1.x: records only, answers nothing). Rewritten at every agent start: do not edit.
+import fs from "node:fs";
+const CFG = __CFG__;
+const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
+const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+
+__RECORD__
+
+export default {
+  id: "hctrl.record",
+  server: async (input) => {
+    client = input && input.client;
+    return {
+      event: async ({ event }) => {
+        try { observe(event && event.type, (event && event.properties) || {}); } catch (e) { log("event failed: " + e); }
+      },
+    };
+  },
+};
+'''
+
+PLUGIN_JS = r'''// generated by hctrl (unattended mode, opencode 1.x adapter). Rewritten at every agent start: do not edit.
+import fs from "node:fs";
+const CFG = __CFG__;
+
+const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
+const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
+const modeOn = () => { const m = readJSON(CFG.mode_file); return !!m && (m.mode === "questions" || m.mode === "approve"); };
+
+__RECORD__
+
 export default {
   id: "hctrl.unattended",
   server: async (input) => {
     try { fs.writeFileSync(CFG.ready_file, String(Date.now() / 1000)); } catch {}
+    client = input.client;
     const waiting = new Map();  // request id -> the hctrl process that is deciding it
 
     async function decide(kind, props) {
@@ -633,11 +772,7 @@ export default {
           if (t === "permission.asked" && modeOn()) void decide("permission", p);
           else if (t === "question.asked" && modeOn()) void decide("question", p);
           else if (t === "permission.replied" || t === "question.replied" || t === "question.rejected") cancel(p.requestID);
-          else if (t === "session.status" && p.status && p.status.type === "retry")
-            record({ type: "retry", attempt: p.status.attempt, message: p.status.message });
-          else if (t === "session.error" && p.error)
-            record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
-                     statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
+          else observe(t, p);
         } catch (e) { log("event failed: " + e); }
       },
     };
@@ -661,15 +796,7 @@ const CFG = __CFG__;
 const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
 
-function record(rec) {  // what an LLM failure looked like (hctrl's auto-resume of this orchestrator reads it). Nothing else is done with events.
-  try {
-    const cur = readJSON(CFG.llm_file) || { events: [] };
-    cur.events = [...(cur.events || []), { ts: Date.now() / 1000, ...rec }].slice(-20);
-    const tmp = CFG.llm_file + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(cur));
-    fs.renameSync(tmp, CFG.llm_file);
-  } catch (e) { log("record failed: " + e); }
-}
+__RECORD__
 
 const AUTO_ON = /(^|[\s\/])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;   // an invocation
 const AUTO_ON_QUOTED = /(^|[\s\/(`])(hctrl|herdr_ctl(?:\.cli)?)\s+(\S+\s+)*auto\s+on\b/;  // inside quotes, `$(` and ` start a command
@@ -727,17 +854,13 @@ function classify(cmd) {
 
 export default {
   id: "hctrl.orchestrator",
-  server: async () => {
+  server: async (input) => {
+    client = input && input.client;
     try { fs.writeFileSync(CFG.ready_file, String(Date.now() / 1000)); } catch {}
     return {
       event: async ({ event }) => {
         try {
-          const t = event && event.type, p = (event && event.properties) || {};
-          if (t === "session.status" && p.status && p.status.type === "retry")
-            record({ type: "retry", attempt: p.status.attempt, message: p.status.message });
-          else if (t === "session.error" && p.error)
-            record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
-                     statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
+          observe(event && event.type, (event && event.properties) || {});  // records only: nothing else is done with events
         } catch (e) { log("event failed: " + e); }
       },
       "tool.execute.before": async (input, output) => {

@@ -33,7 +33,8 @@ from .selfcmd import PKG_PARENT, self_cmd
 from .state import file_lock, proc_start, read_json, same_process_alive, write_json
 
 EVENT_TYPES = ("permission.asked", "permission.replied", "form.created", "form.replied", "form.cancelled",
-               "session.execution.failed", "session.step.failed", "session.retry.scheduled")
+               "session.execution.failed", "session.step.failed", "session.retry.scheduled", "session.execution.interrupted",
+               "session.execution.succeeded")
 STREAM_TIMEOUT_S = 45.0   # no event and no heartbeat for this long: reconnect (a stuck connection must not hide requests)
 IDLE_EXIT_S = 60.0        # nothing left to look after (no opencode work agent in an orchestrated tab) for this long: exit
 HANDLED_KEEP = 2000       # request ids remembered, so a re-read of the pending list never decides one twice
@@ -88,9 +89,14 @@ def orch_agents(cfg) -> list:
     return [t.orchestrator for t in cfg.open_tabs if t.orchestrator is not None and t.orchestrator.kind == "opencode"]
 
 
+def plain_agents(cfg) -> list:
+    """The opencode work agents of tabs without an orchestrator: recorded like the orchestrators, never answered."""
+    return [m for t in cfg.open_tabs if t.orchestrator is None for m in t.agents if m.kind == "opencode"]
+
+
 def wanted(project: Project, cfg) -> bool:
     from .ocadapter import is_v2
-    return cfg is not None and bool(work_agents(cfg) or orch_agents(cfg)) and is_v2(project)
+    return cfg is not None and bool(work_agents(cfg) or orch_agents(cfg) or plain_agents(cfg)) and is_v2(project)
 
 
 def session_map(project: Project, cfg) -> dict[str, str]:
@@ -101,9 +107,9 @@ def session_map(project: Project, cfg) -> dict[str, str]:
 
 
 def llm_session_map(project: Project, cfg) -> dict[str, str]:
-    """{session id: name} of the work agents AND the orchestrators: only for recording LLM errors (never for requests)."""
+    """{session id: name} of every opencode work agent and orchestrator: only for recording (never for requests)."""
     from .up import load_sessions
-    names = {m.name for m in work_agents(cfg)} | {m.name for m in orch_agents(cfg)}
+    names = {m.name for m in [*work_agents(cfg), *orch_agents(cfg), *plain_agents(cfg)]}
     return {rec["id"]: name for name, rec in load_sessions(project).items() if name in names}
 
 
@@ -202,6 +208,10 @@ class Bridge:
                 self._request("question", form, directory, cfg)
         elif typ in ("session.execution.failed", "session.step.failed", "session.retry.scheduled"):
             self._record_llm(typ, data, cfg)
+        elif typ == "session.execution.interrupted" and data.get("reason") == "user":
+            self._record(data.get("sessionID"), {"type": "interrupted"}, cfg)
+        elif typ == "session.execution.succeeded":
+            self._check_thought_only(data.get("sessionID"), cfg)
 
     def _agent_of(self, props: dict, cfg) -> str | None:
         sid = props.get("sessionID")
@@ -296,14 +306,43 @@ class Bridge:
 
     def _record_llm(self, typ: str, data: dict, cfg) -> None:
         """What an LLM failure looked like (hctrl's auto-resume reads it through OpenCodeV2.llm_status)."""
-        sid = data.get("sessionID")
-        name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
         err = data.get("error") if isinstance(data.get("error"), dict) else {}
-        if name is None or not err:
+        if not err:
             return
-        rec = {"ts": time.time(), "type": "retry" if typ == "session.retry.scheduled" else "error",
+        rec = {"type": "retry" if typ == "session.retry.scheduled" else "error",
                "name": err.get("type"), "message": err.get("message"), "statusCode": err.get("status"),
                "isRetryable": typ == "session.retry.scheduled" or err.get("retryAfterMs") is not None}
+        if typ == "session.execution.failed":
+            rec["final"] = True  # opencode gave up (a step.failed may still be retried)
+        self._record(data.get("sessionID"), rec, cfg)
+
+    def _check_thought_only(self, sid, cfg) -> None:
+        """An orchestrator whose turn "succeeded" with reasoning and neither an answer nor a tool call: record the stall
+        (work agents need none: a turn without a result file is resumed anyway)."""
+        name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
+        if name is None or name not in {m.name for m in orch_agents(cfg)} or self.svc is None:
+            return
+        try:
+            res = self.svc.request("GET", f"/api/session/{sid}/message")
+        except OcError as e:
+            log(self.project, f"{name} message read: {e}")
+            return
+        answers = [m for m in (res.get("data") if isinstance(res, dict) else None) or []
+                   if isinstance(m, dict) and m.get("type") == "assistant"]
+        if not answers:
+            return
+        last = max(answers, key=lambda m: (m.get("time") or {}).get("created") or 0)
+        parts = [p for p in last.get("content") or [] if isinstance(p, dict)]
+        kinds = {p.get("type") for p in parts if p.get("type") != "text" or str(p.get("text") or "").strip()}
+        if last.get("finish") == "stop" and "reasoning" in kinds and not kinds & {"text", "tool"}:
+            from .ocadapter import THINK_STALL
+            self._record(sid, {"type": "stall", "name": THINK_STALL, "message": "생각만 하고 답 없이 끝남"}, cfg)
+
+    def _record(self, sid, rec: dict, cfg) -> None:
+        name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
+        if name is None:
+            return
+        rec = {"ts": time.time(), **rec}
         from .ocadapter import OpenCodeV2
         path = OpenCodeV2().llm_path(self.project, name)
         try:
