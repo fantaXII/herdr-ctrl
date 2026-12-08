@@ -91,13 +91,14 @@ def test_a_sub_agents_loop_is_cut_without_a_record(tmp_path, fake_opencode):  # 
 
 
 THOUGHT = ("stall", "reasoning-only")
+DONE = ("done", None)
 
 
 @pytest.mark.parametrize("script,want", [
     ("await step('stop'); await idle();", [THOUGHT]),  # idle is announced twice: recorded once
-    ("await step('stop', 'text'); await idle();", []),
-    ("await step('stop', 'tool'); await idle();", []),
-    ("await step('tool-calls'); await idle();", []),
+    ("await step('stop', 'text'); await idle();", [DONE]),
+    ("await step('stop', 'tool'); await idle();", [DONE]),
+    ("await step('tool-calls'); await idle();", [DONE]),
     ("await ev('session.created', { info: { id: s, parentID: 'p' } }); await step('stop'); await idle();", []),
 ])
 def test_the_orchestrator_plugin_records_a_turn_that_only_thought(tmp_path, fake_opencode, script, want):  # noqa: F811
@@ -111,6 +112,44 @@ def test_work_agents_get_no_think_stall(tmp_path, fake_opencode):  # noqa: F811
     ctx = plain(tmp_path)
     js(record_plugin(ctx), "await step('stop'); await idle();", 0)
     assert record(ctx) == []
+
+
+# --------------------------------------------------------------- `done`: a turn that ended normally
+APIERR = ("error", "APIError")
+FAIL = "await ev('session.error', { sessionID: s, error: { name: 'APIError', data: {} } });"
+
+
+@pytest.mark.parametrize("script,want", [
+    ("await step('stop', 'text'); await idle(); await idle();", [DONE]),  # once, however often idle is announced
+    ("await step('stop', 'text'); await idle(); await busy(); await step('stop', 'text'); await idle();", [DONE, DONE]),
+    ("await step('length', 'text'); await idle();", [DONE]),
+    ("await step('unknown', 'text'); await idle();", []),
+    ("await step('error', 'text'); await idle();", []),
+    ("await answer({ id: 'm', finish: 'stop', error: { name: 'APIError' } }); await idle();", []),
+    ("await answer({ id: 'm' }); await idle();", []),  # not finished
+    # the turn failed before it had an answer of its own: the finished one before it says nothing about this turn
+    ("await step('tool-calls'); await busy(); " + FAIL + " await idle();", [APIERR]),
+    ("await step('stop', 'text'); await idle(); await busy(); " + FAIL + " await idle();", [DONE, APIERR]),
+    ("await busy(); " + FAIL + " await idle(); await busy(); await step('stop', 'text'); await idle();", [APIERR, DONE]),
+    ("await step('tool-calls'); await aborted(); await idle();", [("error", "MessageAbortedError")]),  # the user's Esc
+])
+def test_the_plugin_records_done_only_for_a_turn_that_ended_normally(tmp_path, fake_opencode, script, want):  # noqa: F811
+    ctx = plain(tmp_path)
+    js(record_plugin(ctx), script, 0)
+    assert record(ctx) == want
+
+
+def test_a_done_record_leaves_the_reading_of_failures_alone(tmp_path, fake_opencode):  # noqa: F811
+    ctx = live(tmp_path)
+    ad, now = oa.OpenCodeV1(), time.time()
+    done = {"ts": now, "type": "done"}
+    assert ad.done_ts(ctx.project, "o1", 0) is None
+    write_record(ctx, [done, err(now + 1)])
+    assert ad.llm_status(ctx.project, "o1", 0)[0] == "retry" and ad.last_error_ts(ctx.project, "o1", 0) == now + 1
+    assert ad.done_ts(ctx.project, "o1", now) == now and ad.done_ts(ctx.project, "o1", now + 0.5) is None
+    write_record(ctx, [thought(now - 1), done])  # it went on after only thinking: that stall is over
+    assert ad.think_stall(ctx.project, "o1", 0) is None and ad.llm_status(ctx.project, "o1", 0) is None
+    assert ad.last_error_ts(ctx.project, "o1", 0) == now - 1
 
 
 # --------------------------------------------------------------- 2.x
@@ -146,6 +185,8 @@ def test_the_bridge_reads_the_orchestrators_last_message(env, messages, stalled)
     env.bridge.feed(succeeded("ses_w1"), cfg)  # a work agent: not even read
     assert asked == ["/api/session/ses_orch/message"]
     assert (ad.think_stall(env.project, "x-orch", 0) is not None) is stalled
+    assert (ad.done_ts(env.project, "x-orch", 0) is not None) is not stalled
+    assert ad.done_ts(env.project, "w1", 0) is None
     assert ad.llm_status(env.project, "x-orch", 0) is None
     assert "session.execution.succeeded" in oc2bridge.EVENT_TYPES
 

@@ -48,11 +48,11 @@ def types(ctx, name):
 
 @pytest.mark.parametrize("script,want", [
     ("await answer({}); await retry(); await answer({ time: { completed: 1 } }); await idle();", ["retry", "interrupted"]),
-    ("await retry(); await answer({ finish: 'stop' }); await idle();", ["retry"]),  # the retry worked
+    ("await retry(); await answer({ finish: 'stop' }); await idle();", ["retry", "done"]),  # the retry worked
     ("await answer({}); await retry(); await ev('session.error', { sessionID: s, error: { name: 'APIError', data: {} } }); await idle();",
      ["retry", "error"]),  # it gave up
     ("await answer({}); await idle();", []),  # no retry: not this case
-    ("await retry(); await answer({ finish: 'stop' }); await idle(); await answer({}); await idle();", ["retry"]),  # an older turn's retry
+    ("await retry(); await answer({ finish: 'stop' }); await idle(); await answer({}); await idle();", ["retry", "done"]),  # an older turn's retry
 ])
 def test_the_plugin_tells_a_stop_during_a_retry(tmp_path, fake_opencode, script, want):  # noqa: F811
     ctx = plain(tmp_path)
@@ -75,7 +75,7 @@ def test_a_tab_without_an_orchestrator_gets_the_record_only_plugin(tmp_path, fak
     src = path.read_text()
     assert "permission.asked" not in src and "Bun.spawn" not in src and "tool.execute" not in src  # it answers nothing
     assert not ad.handles(ctx, m) and not oa.unattended_capable(ctx, m)  # requests stay with the user, as before
-    assert fingerprint(ctx.project, m)["oc"] == oa.ADAPTER_VERSION == 2  # a running agent restarts once to load it
+    assert fingerprint(ctx.project, m)["oc"] == oa.ADAPTER_VERSION == 3  # a running agent restarts once to load it
     events(path, "await ev('permission.asked', { id: 'p', sessionID: s });")
     assert types(ctx, "o1") == []
 

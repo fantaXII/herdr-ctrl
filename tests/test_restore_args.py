@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from herdr_ctl import ocadapter
 from herdr_ctl import up as up_mod
 from herdr_ctl import watch as watch_mod
-from herdr_ctl.up import launched_without_hctrl, live_own_agents, reapply_launch_args, up
+from herdr_ctl.up import launched_without_hctrl, live_own_agents, opencode_config_path, reapply_launch_args, up
 
 
 @pytest.fixture(autouse=True)
@@ -141,3 +142,80 @@ def test_restored_agent_that_quits_is_started_anew(live, monkeypatch):
     assert lines == ["y1: hctrl 설정 다시 적용 (이어 갈 대화가 없어 새로 시작)"]
     args = list(starts(live.h, "y1")[-1][4])
     assert "--resume" not in args and args[args.index("--permission-mode") + 1] == "auto"
+
+
+# ------------------------------------------------ opencode 1.x: its settings come from the shell's OPENCODE_CONFIG
+def opencode(monkeypatch, major):
+    monkeypatch.setattr(ocadapter, "detect",
+                        lambda project, binary=None, run=None: {"path": "/x", "version": f"{major}.19.6", "major": major})
+
+
+@pytest.fixture
+def live_oc(ctx, monkeypatch):
+    opencode(monkeypatch, 1)
+    up(ctx, start_watch=False)
+    for a in ctx.h.agents.values():
+        a.status = "idle"
+
+    def on_prompt(agent, text):
+        if text == "/exit":
+            ctx.h.kill_agent(agent.name)
+            return "idle"
+        return "done"
+    ctx.h.default_on_prompt = on_prompt
+    return ctx
+
+
+def verdict(ctx, name):
+    return launched_without_hctrl(ctx, ctx.cfg.member(name), ctx.state.member(name)["pane_id"])
+
+
+def test_up_restarts_a_restored_opencode_with_its_config(live_oc):
+    ctx = live_oc
+    want = str(opencode_config_path(ctx.project, ctx.cfg.member("x2")))
+    assert verdict(ctx, "x2") is False
+    ctx.h.server_restore("x2")
+    assert verdict(ctx, "x2") is True
+    rep = up(ctx, start_watch=False)
+    assert "x2 (hctrl 설정 다시 적용, 대화 유지)" in rep.started and "x2" not in rep.skipped
+    args = list(starts(ctx.h, "x2")[-1][4])
+    assert args[:2] == ["--session", "fake-x2-session"]  # same conversation
+    assert ctx.h.agents["x2"].env["OPENCODE_CONFIG"] == want
+    # done once: the next up leaves it alone
+    n = len(starts(ctx.h, "x2"))
+    rep2 = up(ctx, start_watch=False)
+    assert len(starts(ctx.h, "x2")) == n and "x2" in rep2.skipped
+
+
+def test_opencode_with_its_config_is_left_alone(live_oc):
+    n = len(starts(live_oc.h, "x2"))
+    rep = up(live_oc, start_watch=False)
+    assert "x2" in rep.skipped and len(starts(live_oc.h, "x2")) == n
+
+
+def test_opencode_with_another_config_is_restarted(live_oc):
+    live_oc.h.agents["x2"].env["OPENCODE_CONFIG"] = "/home/someone/opencode.json"
+    assert verdict(live_oc, "x2") is True
+
+
+def test_opencode_with_unreadable_environment_is_left_alone(live_oc, monkeypatch):
+    live_oc.h.server_restore("x2")
+    monkeypatch.setattr(live_oc.h, "pane_agent_env", lambda pane, kind: None)
+    assert verdict(live_oc, "x2") is None
+    n = len(starts(live_oc.h, "x2"))
+    assert reapply_launch_args(live_oc, ["x2"]) == [] and len(starts(live_oc.h, "x2")) == n
+
+
+@pytest.mark.parametrize("shell", ["fish", None])
+def test_opencode_in_a_shell_hctrl_cannot_arm_is_not_restarted_forever(live_oc, shell):
+    live_oc.h.server_restore("x2")
+    live_oc.h.shell_name = shell
+    assert verdict(live_oc, "x2") is None
+    assert reapply_launch_args(live_oc, ["x2"]) == []
+
+
+def test_opencode_2_is_not_judged(live_oc, monkeypatch):
+    live_oc.h.server_restore("x2")
+    opencode(monkeypatch, 2)
+    assert verdict(live_oc, "x2") is None
+    assert reapply_launch_args(live_oc, ["x2"]) == []

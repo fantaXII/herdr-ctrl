@@ -97,6 +97,18 @@ def _parse(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+def _proc_strings(pid, name: str) -> list[str] | None:
+    """The NUL-separated entries of /proc/<pid>/<name> (None when it cannot be read)."""
+    try:
+        with open(f"/proc/{int(pid)}/{name}", "rb") as f:
+            parts = f.read().decode(errors="replace").split("\0")
+    except (OSError, TypeError, ValueError):
+        return None
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
 class Herdr:
     """Real herdr client. ``session=None`` means "the inherited/default session"."""
 
@@ -291,21 +303,27 @@ class Herdr:
         """Arguments the agent CLI `kind` running in the pane's foreground was started with
         (without the program name). None when it is not running there or they cannot be read
         (herdr on another machine, no /proc)."""
+        p = self._pane_agent_process(pane_id, kind)
+        if p is None:
+            return None
+        argv = p.get("argv")
+        if not isinstance(argv, list):
+            argv = _proc_strings(p.get("pid"), "cmdline")
+        return None if argv is None else [str(a) for a in argv[1:]]
+
+    def pane_agent_env(self, pane_id: str, kind: str) -> dict[str, str] | None:
+        """Environment the agent CLI `kind` running in the pane's foreground was started with.
+        None when it is not running there or it cannot be read (herdr on another machine, no /proc)."""
+        p = self._pane_agent_process(pane_id, kind)
+        entries = None if p is None else _proc_strings(p.get("pid"), "environ")
+        if not entries:
+            return None
+        return dict(e.split("=", 1) for e in entries if "=" in e)
+
+    def _pane_agent_process(self, pane_id: str, kind: str) -> dict | None:
         info = self.call("pane", "process-info", "--pane", pane_id).get("process_info", {})
-        for p in info.get("foreground_processes") or []:
-            if p.get("pid") == info.get("shell_pid") or p.get("name") != kind:
-                continue
-            argv = p.get("argv")
-            if not isinstance(argv, list):
-                try:
-                    with open(f"/proc/{int(p['pid'])}/cmdline", "rb") as f:
-                        argv = f.read().decode(errors="replace").split("\0")
-                except (OSError, KeyError, TypeError, ValueError):
-                    return None
-                if argv and argv[-1] == "":
-                    argv.pop()
-            return [str(a) for a in argv[1:]]
-        return None
+        return next((p for p in info.get("foreground_processes") or []
+                     if p.get("pid") != info.get("shell_pid") and p.get("name") == kind), None)
 
     # ---------------------------------------------------------------- agents
     def agent_list(self) -> list[dict]:
@@ -317,7 +335,8 @@ class Herdr:
         for p in info.get("foreground_processes") or []:
             if p.get("pid") == info.get("shell_pid"):
                 return p.get("name")
-        return None
+        comm = _proc_strings(info.get("shell_pid"), "comm")  # a command runs: the shell is not in the foreground
+        return comm[0].strip() if comm else None
 
     def agent_get(self, target: str) -> dict:
         return self.call("agent", "get", target)["agent"]

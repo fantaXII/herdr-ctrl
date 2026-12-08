@@ -1,5 +1,8 @@
 import json
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -99,3 +102,21 @@ def test_server_env_strips_claude_markers(monkeypatch):
     monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
     env = server_env()
     assert "CLAUDE_CODE_CHILD_SESSION" not in env and "CLAUDECODE" not in env and "HERDR_PANE_ID" not in env
+
+
+def test_pane_agent_env_and_shell_name_read_proc(monkeypatch):
+    """The environment the agent CLI was started with, and the shell's name while a command runs."""
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                             env={"OPENCODE_CONFIG": "/s/a=b.json"})
+    try:
+        h = Herdr.__new__(Herdr)
+        info = {"shell_pid": os.getpid(), "foreground_processes": [{"pid": child.pid, "name": "opencode"}]}
+        monkeypatch.setattr(h, "call", lambda *a, **k: {"process_info": info}, raising=False)
+        assert h.pane_agent_env("p", "opencode")["OPENCODE_CONFIG"] == "/s/a=b.json"
+        assert h.pane_agent_env("p", "claude") is None
+        assert h.pane_shell_name("p") == Path("/proc/self/comm").read_text().strip()
+        info["foreground_processes"][0]["pid"] = 2 ** 30  # no such process
+        assert h.pane_agent_env("p", "opencode") is None
+    finally:
+        child.kill()
+        child.wait()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from typing import Callable
@@ -29,6 +30,7 @@ class FPane:
     stray: str | None = None  # an agent CLI running here that herdr has not registered (e.g. "claude")
     stray_ctrl_c: int = 0
     typed: str = ""  # text typed with pane_send_text, not yet submitted
+    exports: dict = field(default_factory=dict)  # `export K=V` lines run in this shell
 
 
 @dataclass
@@ -40,6 +42,7 @@ class FAgent:
     status: str = "idle"
     prompts: list = field(default_factory=list)
     keys: list = field(default_factory=list)
+    env: dict = field(default_factory=dict)  # what the CLI process was started with
 
 
 class FakeHerdr:
@@ -162,6 +165,8 @@ class FakeHerdr:
         p = self._pane(pane_id)
         self.calls.append(("pane_run", pane_id, command))
         p.output += f"$ {command}\n"
+        if exported := re.match(r"\s*export (\w+)=('[^']*'|[^\s;]*)", command):
+            p.exports[exported[1]] = "".join(shlex.split(exported[2]))
         if any(re.search(pat, command) for pat in self.background_patterns):
             p.busy = True  # long-running (e.g. hctrl watch): recorded, not executed
             return
@@ -236,6 +241,11 @@ class FakeHerdr:
         a = next((a for a in self.agents.values() if a.pane_id == pane_id and a.kind == kind), None)
         return list(a.args) if a else None
 
+    def pane_agent_env(self, pane_id, kind):
+        self._pane(pane_id)
+        a = next((a for a in self.agents.values() if a.pane_id == pane_id and a.kind == kind), None)
+        return dict(a.env) if a else None
+
     # agents ---------------------------------------------------------------
     def _agent(self, target) -> FAgent:
         if target in self.agents:
@@ -263,7 +273,7 @@ class FakeHerdr:
         if name in self.agents:
             raise HerdrError("name_in_use", name)
         status = self.start_status.get(name, "idle")
-        self.agents[name] = FAgent(name, kind, p.pane_id, list(args or []), status)
+        self.agents[name] = FAgent(name, kind, p.pane_id, list(args or []), status, env=self._shell_env(p.pane_id))
         self.calls.append(("agent_start", name, kind, pane_id, tuple(args or [])))
         if self.quits_on_start.get(name, lambda a: False)(list(args or [])):
             del self.agents[name]
@@ -333,16 +343,23 @@ class FakeHerdr:
     def hand_start(self, pane_id, kind):
         """Test helper: someone typed the agent CLI into the pane's shell. herdr detects it, but it
         has no name (only `agent start` names one)."""
-        a = FAgent(None, kind, pane_id, [])
+        a = FAgent(None, kind, pane_id, [], env=self._shell_env(pane_id))
         self.agents["#" + pane_id] = a
         return a
 
     def server_restore(self, name):
         """Test helper: herdr's own restore after a server restart continued agent `name`'s
-        conversation with its native resume command only (`claude --resume <id>`)."""
+        conversation with its native resume command only (`claude --resume <id>`, `opencode --session
+        <id>`), in a new shell without what was exported in the old one."""
         a = self.agents[name]
-        a.args = ["--resume", f"fake-{name}-session"]
+        a.args = ["--session" if a.kind == "opencode" else "--resume", f"fake-{name}-session"]
+        self._pane(a.pane_id).exports.clear()
+        a.env = self._shell_env(a.pane_id)
         return a
+
+    def _shell_env(self, pane_id) -> dict:
+        p = self._pane(pane_id)
+        return {**p.env, **p.exports}
 
     no_session: set = frozenset()  # agent names herdr reports no conversation for (a new, empty one)
 

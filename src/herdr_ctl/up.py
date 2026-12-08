@@ -450,6 +450,8 @@ def arm_pane_shell(ctx: Ctx, m: Member, pane_id: str, sealed: Path) -> bool:
       merged with the user's own config, and kept across /new).
     - claude: a `claude` shell function adding --append-system-prompt-file when it is missing
       (herdr types the agent command into this shell, so hctrl's own start passes through as is).
+    This lasts only as long as the shell. herdr's restore after a server restart resumes the agent in
+    a new, unarmed shell: reapply_launch_args finds it and starts it again with hctrl's settings.
     False when the shell was not armed (not a POSIX shell, herdr could not tell, or the line did not
     run in time): the caller then falls back to a first prompt."""
     if m.kind not in ("opencode", "claude"):
@@ -825,6 +827,8 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
 # on by default) with only the CLI's native resume: `claude --resume <id>` (herdr 0.9.5). The role,
 # permission mode, model and hooks hctrl started it with are gone, and since the agent runs under its
 # name, `up` used to leave it as it was ("이미 실행 중"): bypass came back as the account default (auto).
+# opencode 1.x gets none of this from args but from the pane shell's OPENCODE_CONFIG, which the restore's
+# new shell does not have (`opencode --session <id>`): judged by the running process's environment.
 HCTRL_LAUNCH_FLAGS = {"claude": ("--append-system-prompt-file", "--permission-mode", "--settings"),
                       "agy": ("--mode", "--dangerously-skip-permissions", "--settings")}  # agy: every hctrl start has one of them
 RESTORE_SETTLE_S = 30.0  # how long a listed agent may take to get its CLI running in its pane
@@ -833,9 +837,12 @@ RESTORE_READY_S = 60.0
 
 
 def launched_without_hctrl(ctx: Ctx, m: Member, pane_id: str) -> bool | None:
-    """True: `m`'s agent CLI runs in its pane with none of the args hctrl starts it with (herdr's own
-    restore, or a start by hand in a shell hctrl had not armed). False: it has them. None: cannot
-    tell (kind without such args, not running, argv unreadable)."""
+    """True: `m`'s agent CLI runs in its pane with none of what hctrl starts it with (herdr's own
+    restore, or a start by hand in a shell hctrl had not armed): launch args, or for opencode 1.x the
+    OPENCODE_CONFIG of arm_pane_shell. False: it has them. None: cannot tell (kind without either,
+    not running, argv/environment unreadable, a shell hctrl cannot arm)."""
+    if m.kind == "opencode":
+        return _opencode_without_config(ctx, m, pane_id)
     flags = HCTRL_LAUNCH_FLAGS.get(m.kind or "")
     if not flags:
         return None
@@ -846,6 +853,29 @@ def launched_without_hctrl(ctx: Ctx, m: Member, pane_id: str) -> bool | None:
     if argv is None:
         return None
     return not any(a == f or a.startswith(f + "=") for a in argv for f in flags)
+
+
+def _opencode_uses_shell_config(ctx: Ctx) -> bool:
+    """opencode with a plugin adapter (1.x). 2.x keeps its settings in the service's session."""
+    from .ocadapter import adapter_for
+    ad = adapter_for(ctx.project)
+    return ad is not None and ad.uses_plugin
+
+
+def _opencode_without_config(ctx: Ctx, m: Member, pane_id: str) -> bool | None:
+    if not _opencode_uses_shell_config(ctx):
+        return None
+    try:
+        env = ctx.h.pane_agent_env(pane_id, m.kind)
+        if env is None:
+            return None
+        if env.get("OPENCODE_CONFIG") == str(opencode_config_path(ctx.project, m)):
+            return False
+        # a shell arm_pane_shell cannot arm (fish, ...) never has it: restarting would not add it
+        shell = os.path.basename(ctx.h.pane_shell_name(pane_id) or "").lstrip("-")
+    except HerdrError:
+        return None
+    return True if shell in POSIX_SHELLS else None
 
 
 def _cli_pending(ctx: Ctx, pane_id: str) -> bool:
@@ -884,13 +914,14 @@ def _wait_settled(ctx: Ctx, name: str) -> str | None:
 
 
 def reapply_launch_args(ctx: Ctx, names: list[str], report: UpReport | None = None) -> list[str]:
-    """Members in `names` whose agent runs without hctrl's launch args (launched_without_hctrl):
+    """Members in `names` whose agent runs without hctrl's launch settings (launched_without_hctrl):
     start each again in the same conversation with them. Returns report lines."""
     lines: list[str] = []
     todo = []
     for name in names:
         m, rec = ctx.cfg.member(name), ctx.state.member(name)
-        if m is not None and m.is_agent and rec and m.kind in HCTRL_LAUNCH_FLAGS:
+        if m is not None and m.is_agent and rec and (
+                m.kind in HCTRL_LAUNCH_FLAGS or (m.kind == "opencode" and _opencode_uses_shell_config(ctx))):
             todo.append((m, rec["pane_id"]))
     found = []
     deadline = time.time() + RESTORE_SETTLE_S

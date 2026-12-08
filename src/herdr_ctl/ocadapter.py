@@ -34,7 +34,7 @@ from .state import read_json, write_json
 LOOP_STALL, THINK_STALL = "unknown-finish", "reasoning-only"  # `stall` records of the 1.x plugin / 2.x bridge
 # 2.x gives these up as `execution.failed` without calling them retryable: a stream that broke off (measured, probe doc)
 STALL_ERRORS = ("provider.invalid-output", "provider.transport")
-ADAPTER_VERSION = 2  # part of the work agents' fingerprint: bump when the generated plugin changes
+ADAPTER_VERSION = 3  # part of the work agents' fingerprint: bump when the generated plugin changes
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # permission kinds an orchestrator may decide (everything else, e.g. external_directory, webfetch, goes to the user)
 DECIDABLE = {"bash": "Bash", "edit": "Edit", "write": "Write", "patch": "Edit", "multiedit": "Edit"}
@@ -164,6 +164,13 @@ class _AdapterBase:
         events = [e for e in (rec.get("events") if isinstance(rec, dict) else None) or []
                   if isinstance(e, dict) and e.get("ts", 0) >= since]
         return events[-1] if events else {}
+
+    def done_ts(self, project: Project, name: str, since: float) -> float | None:
+        """ts of the newest `done` record (a turn that ended normally) at or after `since`."""
+        rec = read_json(self.llm_path(project, name))
+        events = rec.get("events") if isinstance(rec, dict) else None
+        ts = [e.get("ts", 0) for e in events or [] if isinstance(e, dict) and e.get("type") == "done" and e.get("ts", 0) >= since]
+        return max(ts) if ts else None
 
     def own_abort(self, project: Project, name: str, since: float) -> bool:
         """The newest record is a loop hctrl's own plugin cut: the `interrupted` on screen is not the user's."""
@@ -610,7 +617,8 @@ AUTO_COMMAND = """사용자가 `/hctrl:auto`를 직접 실행했습니다. 무�
 """
 
 # ------------------------------------------------------------------ the plugin
-# Shared by the 1.x plugins: <name>-llm.json. An Esc while opencode waits to retry leaves no session.error and no
+# Shared by the 1.x plugins: <name>-llm.json. `done` = a turn ended normally (the orchestrator resume counts from 0 again);
+# the readers of failures skip it, and it is never written for a turn that had an error or was stopped. An Esc while opencode waits to retry leaves no session.error and no
 # `interrupted` on screen (docs/opencode-stall-probe.md 4): a retry, then idle, with the last answer neither finished
 # nor failed, is that stop.
 RECORD_JS = r'''function record(rec) {  // what an LLM failure or the user's stop looked like (hctrl's auto-resume reads it)
@@ -629,6 +637,8 @@ const kinds = new Map();    // message -> what it holds: reasoning, text, tool
 const loops = new Map();    // session -> answers in a row that ended `unknown` without a tool call
 const counted = new Set();  // those already counted (message.updated comes more than once)
 const thought = new Set();  // answers already recorded as thinking only
+const errored = new Set();  // sessions whose running turn reported an error (until the next turn)
+const finished = new Set(); // answers already recorded as done
 const cut = new Map();      // session this plugin aborted -> "aborting", then "idle" (until its next turn)
 const children = new Set(); // sub-agent sessions: their end is not the end of the agent's turn
 const LOOP_MAX = 3;
@@ -669,11 +679,13 @@ function observe(t, p) {
     } else if (m.finish && m.finish !== "unknown") loops.delete(sid);
   } else if (t === "session.status" && p.status && p.status.type === "busy") {
     if (cut.get(sid) === "idle") cut.delete(sid);
+    errored.delete(sid);
   } else if (t === "session.status" && p.status && p.status.type === "retry") {
     retried.add(sid);
     record({ type: "retry", attempt: p.status.attempt, message: p.status.message });
   } else if (t === "session.error") {
     retried.delete(sid);
+    errored.add(sid);  // the newest answer may be an earlier, finished one: this turn is not done
     if (cut.has(sid) && p.error && p.error.name === "MessageAbortedError") return;  // our own abort, not the user's Esc
     if (p.error) record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
                           statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
@@ -683,10 +695,15 @@ function observe(t, p) {
     if (cut.has(sid)) cut.set(sid, "idle");
     if (retried.delete(sid) && m && !m.finish && !m.error) record({ type: "interrupted" });
     const k = m && kinds.get(m.id);
-    if (CFG.think_stall && !children.has(sid) && m && m.finish === "stop" && !m.error && !m.summary
-        && k && k.has("reasoning") && !k.has("text") && !k.has("tool") && !thought.has(m.id)) {
+    const onlyThought = !!m && m.finish === "stop" && !!k && k.has("reasoning") && !k.has("text") && !k.has("tool");
+    if (CFG.think_stall && !children.has(sid) && onlyThought && !m.error && !m.summary && !thought.has(m.id)) {
       thought.add(m.id);  // idle is announced twice
       record({ type: "stall", name: "reasoning-only", message: "생각만 하고 답 없이 끝남" });
+    }
+    if (!children.has(sid) && m && m.finish && m.finish !== "unknown" && m.finish !== "error" && !m.error && !m.summary
+        && !onlyThought && !errored.has(sid) && !cut.has(sid) && !finished.has(m.id)) {
+      finished.add(m.id);
+      record({ type: "done" });
     }
   }
 }'''

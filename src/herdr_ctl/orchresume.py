@@ -4,8 +4,12 @@ The hc tab's watcher calls `OrchResumer.tick` about every HC_ORCH_LLM_S (5s) sec
 error becomes a pending resume that fires once llm_retry_interval has passed with the orchestrator still idle/done and,
 for claude, its screen unchanged (a change = the user is at it, or it started working: cancel). opencode errors are told
 apart by their record, so its screen is not compared (herdr's state_change_seq and the input box are). Every place that
-decides not to resume leaves an `llm_skip` line in answers.jsonl, once per reason. Same llm_retry_max / consecutive-count
-rules as the runner (llm_streak_reset_s). An authentication error is only announced, once.
+decides not to resume leaves an `llm_skip` line in answers.jsonl, once per reason. An authentication error is only
+announced, once.
+
+The consecutive count (llm_retry_max) starts over when a turn has ENDED NORMALLY since the last resume: opencode = a
+`done` record (plugin / 2.x bridge), claude = its transcript (claude_turn_ended). Seeing it `working` is no proof (Claude
+Code's own retries are `working` too), so that alone also needs llm_streak_reset_s to have passed, as for the runner.
 
 What counts as an error on a claude orchestrator's screen: its answers may quote 'too many requests', '429' or 'rate limit',
 so unlike the runner's classify_llm_error (a work agent has no reason to print those) only what Claude Code itself prints is
@@ -20,6 +24,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 
 from . import llmwait
 from .herdr import HerdrError
@@ -105,6 +110,40 @@ def input_has_text(kind: str, screen: str) -> bool:
         return False
     box = " ".join(ln.strip() for ln in lines[borders[-2] + 1:borders[-1]]).lstrip("❯>").strip()  # `❯ Try "fix lint errors"` is the placeholder
     return bool(box) and not box.startswith('Try "')
+
+
+def claude_turn_ended(session_id: str, since: float) -> bool:
+    """The transcript has an answer after `since` that ended its turn: `stop_reason: end_turn` with text. Measured on 2.1.3xx:
+    an API error is a `<synthetic>` row (isApiErrorMessage, stop_sequence), and an answer's thinking and text are separate
+    rows with the same stop_reason, so a turn that only thought has no text row. Any such row counts, not only the last:
+    the next error comes after it."""
+    from .orchestrator import TAIL_BYTES, claude_transcript
+    path = claude_transcript(session_id)
+    if path is None:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TAIL_BYTES))
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+            at = datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError, KeyError):
+            continue
+        if at < since:
+            return False
+        m = row.get("message")
+        if row.get("type") != "assistant" or row.get("isSidechain") or row.get("isApiErrorMessage") or not isinstance(m, dict):
+            continue
+        if m.get("stop_reason") == "end_turn" and m.get("model") != "<synthetic>" and any(
+                isinstance(c, dict) and c.get("type") == "text" and str(c.get("text") or "").strip()
+                for c in m.get("content") or []):
+            return True
+    return False
 
 
 class OrchResumer:
@@ -256,6 +295,20 @@ class OrchResumer:
         ad = adapter_for(ctx.project)
         return ad is not None and hasattr(ad, "own_abort") and ad.own_abort(ctx.project, o.name, s["since"])
 
+    def _turn_succeeded(self, ctx, o, since: float) -> bool:
+        """Is there proof that a turn of this orchestrator ended normally at or after `since`? False when it cannot be told."""
+        if o.kind == "opencode":
+            from .ocadapter import adapter_for
+            ad = adapter_for(ctx.project)
+            return ad is not None and hasattr(ad, "done_ts") and ad.done_ts(ctx.project, o.name, since) is not None
+        if (o.kind or "claude") != "claude":
+            return False
+        try:
+            sess = self.h.agent_get(o.name).get("agent_session")
+        except (HerdrError, KeyError):
+            return False
+        return isinstance(sess, dict) and claude_turn_ended(str(sess.get("value") or ""), since)
+
     def _one(self, ctx, tab, o, a, now, said):
         from .progress import screen_digest
         from . import unattended as ua
@@ -350,6 +403,9 @@ class OrchResumer:
             s["pending"] = None
             self._skip(s, who, "screen_changed", p["ts"], status, **self._consumed(p))
             return
+        if s["last"] is not None and (s["streak"] or s["think_streak"]) and (
+                (s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval)) or self._turn_succeeded(ctx, o, s["last"])):
+            s["streak"] = s["think_streak"] = 0  # it got going after the last resume: this is a new error, count from 0
         if now - p["at"] < interval:
             self._show_wait(o, s, p, interval, limit, count, what)
             return
@@ -358,8 +414,6 @@ class OrchResumer:
             s["pending"] = None
             self._skip(s, who, "input_draft", p["ts"], status, **self._consumed(p))
             return
-        if s["last"] is not None and s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval):
-            s["streak"] = s["think_streak"] = 0  # it got going after the last resume: this is a new error, count from 0
         if s[count] >= limit:
             self._consume(s)  # `since` reaches back a little: this record must not be taken up again
             s["gave_up"], s["pending"] = True, None
@@ -379,10 +433,7 @@ class OrchResumer:
 
     def _show_wait(self, o, s: dict, p: dict, interval: float, limit: int, count: str, what: str) -> None:
         """Publish the pending wait (until / n of max) for the hc tab to show; the first wait of a run of errors also notifies once."""
-        from .runner import llm_streak_reset_s
         streak = s[count]
-        if s["last"] is not None and s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval):
-            streak = 0  # same reset the send path applies
         if streak >= limit:
             return  # the send path gives up instead of resuming: nothing is being waited for
         llmwait.safe_set(self.project, o.name, llmwait.HCTRL, p["at"] + interval, streak + 1, limit, p["reason"])

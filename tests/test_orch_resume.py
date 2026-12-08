@@ -1,11 +1,14 @@
 """(B) orchestrator LLM-error auto-resume (orchresume.OrchResumer), driven tick by tick with a fake clock."""
 import json
+import os
 import textwrap
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
-from herdr_ctl import ocadapter
+from herdr_ctl import llmwait, ocadapter
 from herdr_ctl import orchresume as O
 from herdr_ctl import unattended as ua
 from herdr_ctl.up import up
@@ -499,3 +502,117 @@ def test_an_orchestrator_the_user_stopped_is_not_resumed_although_the_record_is_
     show(ctx, "     Build · m · 3.0s · interrupted\n\n  ┃\n  ┃  Build · m fake\n", status="idle")
     assert run(ctx, r, 100, 111, 130) == [] and not resumed(ctx)
     assert [a["reason"] for a in skips(ctx)] == ["aborted"]
+
+
+# ---------------------------------------------------- the count starts over after a turn that ended normally
+def fail_after_resumes(ctx, r, t, rounds, fail, between=lambda at: None):
+    """`rounds` errors 20s apart (well inside llm_streak_reset_s), each seen after the orchestrator worked."""
+    for i in range(rounds):
+        at = t + 20 * i
+        ctx.h.agents[ORCH].status = "working"
+        run(ctx, r, at)
+        ctx.h.agents[ORCH].status = "idle"
+        fail(at)
+        run(ctx, r, at + 2, at + 14)
+        between(at)
+
+
+def counts(ctx, event="llm_retry"):
+    return [a["n"] for a in audit_rows(ctx) if a["event"] == event]
+
+
+def small_limit(ctx, n=2):
+    ctx.cfg.tab("X").policy["llm_retry_max"] = n
+
+
+@pytest.mark.parametrize("done_after_resume,expected", [(True, [1, 1, 1, 1]), (False, [1, 2])])
+def test_opencode_count_starts_over_after_a_done_record(real, done_after_resume, expected):
+    ctx, write = real
+    small_limit(ctx)
+    t = time.time()
+    events = []
+
+    def fail(at):
+        events.append(err(at + 1))
+        write(*events)
+
+    def between(at):
+        if done_after_resume:
+            events.append({"ts": at + 16, "type": "done"})
+            write(*events)
+    fail_after_resumes(ctx, O.OrchResumer(ctx.project, ctx.h), t, 4, fail, between)
+    assert counts(ctx) == expected
+    assert counts(ctx, "llm_giveup") == ([] if done_after_resume else [2, 2])
+
+
+def test_opencode_done_before_the_last_resume_does_not_count(real):
+    ctx, write = real
+    small_limit(ctx)
+    t = time.time()
+    events = []
+
+    def fail(at):
+        events.extend([{"ts": at - 10, "type": "done"}, err(at + 1)])  # a success older than the last resume (at - 6)
+        write(*events)
+    fail_after_resumes(ctx, O.OrchResumer(ctx.project, ctx.h), t, 3, fail)
+    assert counts(ctx) == [1, 2] and counts(ctx, "llm_giveup") == [2]
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def answer(ts, stop="end_turn", kind="text", **extra):
+    return {"type": "assistant", "timestamp": iso(ts), **extra,
+            "message": {"model": "claude-x", "stop_reason": stop, "content": [{"type": kind, kind: "x"}]}}
+
+
+def api_error(ts):
+    return {"type": "assistant", "timestamp": iso(ts), "isApiErrorMessage": True,
+            "message": {"model": "<synthetic>", "stop_reason": "stop_sequence", "content": [{"type": "text", "text": "API Error: 529"}]}}
+
+
+def write_transcript(rows, name=ORCH):
+    d = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "p"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"fake-{name}-session.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+@pytest.mark.parametrize("row,reset", [
+    (lambda ts: answer(ts), True),
+    (lambda ts: answer(ts, "tool_use", "tool_use"), False),  # mid-turn
+    (lambda ts: answer(ts, kind="thinking"), False),  # only thought
+    (lambda ts: answer(ts, isSidechain=True), False),  # a sub-agent's
+    (lambda ts: answer(ts - 60), False),  # before the resume
+    (api_error, False),
+])
+def test_claude_count_starts_over_after_a_turn_ended_in_the_transcript(lv, row, reset):
+    small_limit(lv)
+    t = time.time()
+    rows = []
+
+    def fail(at):
+        rows.append(api_error(at + 1))
+        write_transcript(rows)
+        show(lv, ERR + TAIL)
+
+    def between(at):
+        rows.append(row(at + 16))  # the next error row comes after it: the success need not be the last row
+        write_transcript(rows)
+    fail_after_resumes(lv, O.OrchResumer(lv.project, lv.h), t, 4, fail, between)
+    assert counts(lv) == ([1, 1, 1, 1] if reset else [1, 2])
+    assert counts(lv, "llm_giveup") == ([] if reset else [2, 2])
+
+
+def test_claude_wait_shows_the_count_from_one_again_after_a_success(lv):
+    t = time.time()
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL)
+    run(lv, r, t, t + 11)
+    write_transcript([answer(t + 13)])
+    lv.h.agents[ORCH].status = "working"
+    run(lv, r, t + 15)
+    show(lv, ERR + TAIL)
+    run(lv, r, t + 20, t + 22)
+    assert r.st[ORCH]["streak"] == 0
+    assert llmwait.load(lv.project)[ORCH]["n"] == 1

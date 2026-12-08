@@ -211,7 +211,7 @@ class Bridge:
         elif typ == "session.execution.interrupted" and data.get("reason") == "user":
             self._record(data.get("sessionID"), {"type": "interrupted"}, cfg)
         elif typ == "session.execution.succeeded":
-            self._check_thought_only(data.get("sessionID"), cfg)
+            self._record_turn_end(data.get("sessionID"), cfg)
 
     def _agent_of(self, props: dict, cfg) -> str | None:
         sid = props.get("sessionID")
@@ -316,9 +316,9 @@ class Bridge:
             rec["final"] = True  # opencode gave up (a step.failed may still be retried)
         self._record(data.get("sessionID"), rec, cfg)
 
-    def _check_thought_only(self, sid, cfg) -> None:
-        """An orchestrator whose turn "succeeded" with reasoning and neither an answer nor a tool call: record the stall
-        (work agents need none: a turn without a result file is resumed anyway)."""
+    def _record_turn_end(self, sid, cfg) -> None:
+        """An orchestrator's turn "succeeded": record `done`, or the stall when it holds reasoning and neither an answer
+        nor a tool call (work agents need neither: a turn without a result file is resumed anyway)."""
         name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
         if name is None or name not in {m.name for m in orch_agents(cfg)} or self.svc is None:
             return
@@ -337,6 +337,8 @@ class Bridge:
         if last.get("finish") == "stop" and "reasoning" in kinds and not kinds & {"text", "tool"}:
             from .ocadapter import THINK_STALL
             self._record(sid, {"type": "stall", "name": THINK_STALL, "message": "생각만 하고 답 없이 끝남"}, cfg)
+        else:
+            self._record(sid, {"type": "done"}, cfg)
 
     def _record(self, sid, rec: dict, cfg) -> None:
         name = llm_session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
