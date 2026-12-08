@@ -339,7 +339,8 @@ def test_a_draft_typed_before_the_wait_started_is_never_resumed_on(lv):
     before sending still keeps our text away from the draft."""
     r = O.OrchResumer(lv.project, lv.h)
     show(lv, ERR + TAIL.replace("❯ ", "❯ 쓰던 글"))
-    assert run(lv, r, 100, 104, 115, 200) == [] and not resumed(lv)
+    said = run(lv, r, 100, 104, 115, 200)
+    assert len(said) == 1 and "보내지 않은 글" in said[0] and not resumed(lv)  # told once, nothing typed
     show(lv, ERR + TAIL.replace("2m 55s", "9m").replace("❯ ", "❯ "))  # draft cleared, a fresh error screen... same error line:
     assert run(lv, r, 300, 304, 320) == []  # still the same (consumed) error: only a gone-and-back error re-arms
 

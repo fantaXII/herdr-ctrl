@@ -17,7 +17,7 @@ from .layout import TabGroup, group_tab, source_slot
 from .project import FLOW_DIR, Project
 from .selfcmd import self_cmd
 from .roles import render_agent_brief, render_orchestrator_rules, role_fingerprint
-from .state import State, digest, lock_holder, write_json
+from .state import State, digest, lock_holder, same_process_alive, write_json
 
 
 @dataclass
@@ -611,6 +611,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     """Start agent `m` in `pane_id` (continuing conversation `resume` when given).
     Returns None on success or an attention reason."""
     h = ctx.h
+    if m.kind == "opencode" and not resume:  # a new conversation: the LLM record (kept by agent name) is the old one's
+        from .ocadapter import OpenCodeV2
+        OpenCodeV2().llm_path(ctx.project, m.name).unlink(missing_ok=True)
     sealed = seal_brief(ctx, m)
     brief = brief_for(ctx, m, handoff)  # this start's brief (with the handoff, when there is one)
     from .ocadapter import is_v2
@@ -667,9 +670,10 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     elif m.kind != "claude":
         prompt = brief_prompt(brief)
     if prompt:
-        if m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ:
-            from .runner import wait_plugin_ready  # a first prompt typed before opencode loaded its plugins is dropped
-            wait_plugin_ready(ctx, m, time.time())
+        if m.kind == "opencode":  # a first prompt typed before opencode loaded its plugins is dropped
+            from .runner import ready_grace_s, wait_plugin_ready
+            if "HC_READY_GRACE_S" in os.environ or not wait_plugin_ready(ctx, m, time.time()):
+                time.sleep(ready_grace_s("opencode"))  # no plugin to say it is ready (a tab without an orchestrator)
         reason = _blocked_after_start(ctx, m, pane_id)
         if reason:  # a person has to answer first: the prompt would be lost on that screen
             if prompt_brief_target and ctx.state.member(m.name) is not None:
@@ -695,13 +699,34 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     return None
 
 
+FOREIGN_TUI = ("창에서 손으로 띄운 opencode가 hctrl의 대화가 아니라 역할·권한이 없어 이 agent로 쓰지 않습니다 "
+               "(hctrl의 대화로 바꾸기: hctrl restart {name})")
+
+
+def _own_conversation(ctx: Ctx, name: str, pane_id: str, hit: dict) -> bool:
+    """opencode 2.x keeps a member's role and permissions in its conversation, not in the pane shell: a TUI started by hand
+    is the member only when it is in the conversation hctrl recorded for it (a plain `opencode` opens a new one that may do
+    anything)."""
+    from .ocadapter import is_v2
+    if not is_v2(ctx.project):
+        return True
+    sid = (load_sessions(ctx.project).get(name) or {}).get("id")
+    if not sid:
+        return False
+    sess = hit.get("agent_session")
+    if isinstance(sess, dict) and sess.get("value"):
+        return sess["value"] == sid
+    return sid in (ctx.h.pane_agent_argv(pane_id, "opencode") or [])  # `-s <id>`: not reported yet
+
+
 def adopt_agent(ctx: Ctx, name: str, agents: list[dict] | None = None) -> dict | None:
     """herdr lists no agent named `name`, but the member's own pane runs an unnamed agent of its kind:
     give it the name back and return its entry (None when there is nothing to adopt).
     herdr's name belongs to the process `agent start` launched. An agent quit and started again by
     hand in its pane (after a crash or an LLM error, or `opencode -c`) is detected without a name, so
     `hctrl send` / `agent prompt <name>` could not reach it ("실행 중이 아닙니다"). The pane shell is
-    armed with the member's role (arm_pane_shell), so that agent is the member."""
+    armed with the member's role (arm_pane_shell), so that agent is the member. opencode 2.x has nothing
+    in the shell: see _own_conversation."""
     m = ctx.cfg.member(name)
     rec = ctx.state.member(name)
     if m is None or not m.is_agent or not rec:
@@ -713,6 +738,9 @@ def adopt_agent(ctx: Ctx, name: str, agents: list[dict] | None = None) -> dict |
         hit = next((a for a in agents if not a.get("name") and a.get("pane_id") == rec["pane_id"]
                     and a.get("agent") == m.kind), None)
         if hit is None:
+            return None
+        if m.kind == "opencode" and not _own_conversation(ctx, name, rec["pane_id"], hit):
+            ctx.state["attention"][name] = FOREIGN_TUI.format(name=name)
             return None
         ctx.h.agent_rename(rec["pane_id"], name)
     except HerdrError:
@@ -755,7 +783,9 @@ def ensure_agents(ctx: Ctx, group: TabGroup, report: UpReport, resume: bool = Fa
                     deliver_pending_brief(ctx, m)
             continue
         if not h.pane_shell_idle(rec["pane_id"]):
-            report.attention[m.name] = "창에서 다른 프로그램이 실행 중이라 agent를 시작할 수 없습니다"
+            foreign = FOREIGN_TUI.format(name=m.name)
+            report.attention[m.name] = foreign if st["attention"].get(m.name) == foreign \
+                else "창에서 다른 프로그램이 실행 중이라 agent를 시작할 수 없습니다"
             continue
         rid = resume_id(ctx, m, sessions.get(m.name)) if resume else None
         hand = (handoffs or {}).get(m.name) if not rid else None
@@ -937,14 +967,20 @@ def reapply_launch_args(ctx: Ctx, names: list[str], report: UpReport | None = No
         if not todo or time.time() >= deadline:
             break
         time.sleep(0.5)
+    for m, _pane in todo:  # still not running after RESTORE_SETTLE_S: nothing is known about its settings
+        why = (f"CLI가 {RESTORE_SETTLE_S:g}초 안에 뜨지 않아 hctrl 설정(권한·역할)이 적용됐는지 확인 못 함. "
+               f"창을 확인하고 필요하면 hctrl restart {m.name}")
+        lines.append(f"⚠ {m.name}: {why}")
+        if report is not None:
+            report.attention[m.name] = why
     from .state import LockBusy
     from .watch import restart
     for m in found:
         why, how = None, "대화 유지"
         settled = _wait_settled(ctx, m.name)
         if settled not in ("ready", "gone"):
-            why = ("hctrl 설정(권한·역할) 없이 실행 중입니다 (herdr가 직접 다시 띄움). "
-                   f"작업이 끝나면 hctrl restart {m.name}")
+            why = ("hctrl 설정(권한·역할) 없이 실행 중입니다 (herdr가 직접 다시 띄움). 쉬는 상태가 되면 _hc 탭의 감시가 "
+                   f"같은 대화로 다시 시작합니다 (직접: hctrl restart {m.name})")
         else:
             try:  # gone: nothing to continue, restart() starts it anew in the pane
                 msg = restart(ctx, m.name, handoff=False, wait_working=False, resume=True, tell=False)
@@ -965,6 +1001,110 @@ def reapply_launch_args(ctx: Ctx, names: list[str], report: UpReport | None = No
                 report.skipped.remove(m.name)
             report.started.append(f"{m.name} (hctrl 설정 다시 적용, {how})")
     return lines
+
+
+REAPPLY_S = 30.0  # how often the hc tab's watcher looks for agents running without hctrl's settings
+
+
+def reapply_interval_s() -> float:
+    return float(os.environ.get("HC_REAPPLY_S", REAPPLY_S))
+
+
+class Reapplier:
+    """The watcher's side of reapply_launch_args: an agent that was busy (or not up yet) when `up` looked stays without
+    its role, permissions and, on opencode 1.x, the plugin that records LLM errors. Each tick looks at the running
+    members; one found without them, resting at two ticks in a row with no turn between, is restarted in the same
+    conversation. Never one that works, waits for an answer, is locked by a job, holds unsent input or has a config
+    change nobody approved yet; and one restart only, until it is seen to have its settings again."""
+
+    def __init__(self):
+        self.resting: dict[str, tuple] = {}  # name -> (pane, state_change_seq) at the last tick
+        self.tried: set[str] = set()
+        self.told: set[str] = set()
+
+    def tick(self, ctx: Ctx) -> list[str]:
+        try:
+            live = {a["name"]: a for a in ctx.h.agent_list() if a.get("name")}
+        except HerdrError:
+            return []
+        lines: list[str] = []
+        for tab in ctx.cfg.open_tabs:
+            for m in tab.members:
+                a, rec = live.get(m.name), ctx.state.member(m.name)
+                if not m.is_agent or a is None or not rec or a.get("pane_id") != rec.get("pane_id"):
+                    self.resting.pop(m.name, None)
+                    continue
+                try:
+                    line = self._one(ctx, m, a, rec["pane_id"])
+                except (HerdrError, OSError) as e:
+                    line = f"⚠ {m.name}: hctrl 설정 확인 실패: {e}"
+                if line:
+                    lines.append(line)
+        return lines
+
+    def _one(self, ctx: Ctx, m: Member, a: dict, pane: str) -> str | None:
+        from .herdr import READY_STATES
+        verdict = launched_without_hctrl(ctx, m, pane)
+        if verdict is False:
+            self.tried.discard(m.name)
+            self.told.discard(m.name)
+        if not verdict or m.name in self.tried or a.get("agent_status") not in READY_STATES:
+            self.resting.pop(m.name, None)
+            return None
+        seen = (pane, a.get("state_change_seq"))
+        if self.resting.get(m.name) != seen:
+            self.resting[m.name] = seen
+            return None
+        if lock_holder(ctx.project, m.name) or self._in_use(ctx, m, pane):
+            return None
+        from .watch import detect, restart
+        pending = next((c for c in detect(ctx) if c.name == m.name), None)
+        if pending is not None:  # restarting would apply it: that is the user's to do (config.yaml is agent-writable)
+            if m.name in self.told:
+                return None
+            self.told.add(m.name)
+            why = (f"{m.name}: hctrl 설정 없이 실행 중이지만 적용 대기 중인 변경({pending.detail})이 있어 다시 시작하지 "
+                   "않습니다. hctrl changes로 반영하세요")
+            ctx.h.notify("hctrl: 설정 없이 실행 중", why)
+            return why
+        if resume_id(ctx, m, live_session(ctx, m.name)) is None:  # a restart would open a new conversation
+            if m.name in self.told:
+                return None
+            self.told.add(m.name)
+            why = (f"{m.name}: hctrl 설정 없이 실행 중이지만 이어 갈 대화를 찾지 못해 자동으로 다시 시작하지 않습니다. "
+                   f"새 대화로 시작해도 되면 hctrl restart {m.name}")
+            ctx.h.notify("hctrl: 설정 없이 실행 중", why)
+            return why
+        from .state import LockBusy
+        try:
+            msg = restart(ctx, m.name, handoff=False, wait_working=False, resume=True, tell=False)
+        except LockBusy:
+            return None
+        except (RuntimeError, KeyError) as e:
+            from .herdr import agent_status
+            if agent_status(ctx.h, m.name) != "working":  # it got busy under our hands: that was no attempt
+                self.tried.add(m.name)
+            why = f"{m.name}: hctrl 설정 다시 적용 실패: {e}"
+            ctx.h.notify("hctrl: 설정 다시 적용 실패", why)
+            return why
+        self.tried.add(m.name)
+        return f"{m.name}: hctrl 설정 다시 적용 — {msg.split(': ', 1)[-1]}"
+
+    @staticmethod
+    def _in_use(ctx: Ctx, m: Member, pane: str) -> bool:
+        """Something a restart would destroy although herdr says idle/done: unsent input, claude's background work,
+        an agy dialog."""
+        from .orchresume import draft_in_pane
+        if draft_in_pane(ctx.h, pane, m.kind):
+            return True
+        screen = ctx.h.pane_read(pane, lines=80, source="visible")
+        if m.kind == "claude":
+            from .runner import claude_background
+            return claude_background(screen) is not None
+        if m.kind == "agy":
+            from . import agy
+            return agy.parse_dialog(screen) is not None
+        return False
 
 
 def live_own_agents(ctx: Ctx) -> list[str]:
@@ -1262,6 +1402,10 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
         lines.append(f"질문 대기: {len(qs)}건 (hctrl pending) — " + ", ".join(f"{q['id']}({q['agent']})" for q in qs[:5]))
     active = [r for r in list_runs(ctx.project) if r.get("status") in ("pending", "running", "question")]
     for r in active:
+        if r.get("pid") and not same_process_alive(r["pid"], r.get("pid_start")):
+            lines.append(f"중단됨(실행 프로세스 없음): {r['id']} ({r.get('flow')}) 단계 {r.get('current', 0) + 1}/"
+                         f"{len(r.get('steps', []))} — 이어 받기: hctrl resume {r['id']}")
+            continue
         line = f"실행 중: {r['id']} ({r.get('flow')}) 단계 {r.get('current', 0) + 1}/{len(r.get('steps', []))}"
         waiting = [st["bg_wait"] for st in r.get("steps", []) if st.get("bg_wait")]
         if waiting:  # claude's turn is over but a background shell/monitor is still running (runner._late_watch)

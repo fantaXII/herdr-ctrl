@@ -117,6 +117,21 @@ def without_dim(screen: str) -> str:
     return "".join(out).replace("\r", "")
 
 
+def opencode_box(screen: str) -> str:
+    """The text in opencode's input box: the `┃` lines above its `<agent> · <model> <provider>` line. "" when empty or not
+    found (the placeholder is `Ask anything…`)."""
+    lines = screen.splitlines()
+    ends = [i for i, ln in enumerate(lines) if re.match(r"^\s*┃\s+\S.* · \S", ln)]
+    if not ends:
+        return ""
+    i, text = ends[-1] - 1, []
+    while i >= 0 and re.match(r"^\s*┃", lines[i]):
+        text.append(re.sub(r"^\s*┃\s*", "", lines[i]).strip())
+        i -= 1
+    joined = " ".join(t for t in reversed(text) if t)
+    return "" if joined.startswith("Ask anything") else joined
+
+
 def input_has_text(kind: str, screen: str) -> bool:
     """True when the TUI's input box holds text the user typed and did not send (a resume typed now would be appended to
     it and sent along). False for an empty box and whenever the box cannot be found: then nothing is assumed."""
@@ -124,18 +139,9 @@ def input_has_text(kind: str, screen: str) -> bool:
     if kind == "agy":
         from . import agy
         return agy.input_has_text(screen)
-    lines = screen.splitlines()
     if kind == "opencode":
-        # the box is the block of `┃` lines that ends with the `<agent> · <model> <provider>` line; the placeholder is `Ask anything…`
-        ends = [i for i, ln in enumerate(lines) if re.match(r"^\s*┃\s+\S.* · \S", ln)]
-        if not ends:
-            return False
-        i, text = ends[-1] - 1, []
-        while i >= 0 and re.match(r"^\s*┃", lines[i]):
-            text.append(re.sub(r"^\s*┃\s*", "", lines[i]).strip())
-            i -= 1
-        joined = " ".join(t for t in text if t)
-        return bool(joined) and not joined.startswith("Ask anything")
+        return bool(opencode_box(screen))
+    lines = screen.splitlines()
     if "\x1b" in screen:
         lines = without_dim(screen).splitlines()
     borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
@@ -327,6 +333,8 @@ class OrchResumer:
             return ("aborted", ts, {"previous": text(before[-1])}) if before else None
         if not errors or events[errors[-1]].get("ts", 0) <= s["consumed_ts"]:
             return None
+        if any(e.get("type") == "done" for e in events[errors[-1] + 1:]):
+            return None  # a turn ended normally after it
         last = events[errors[-1]]
         ts = last.get("ts", 0)
         if "abort" not in str(last.get("name") or "").lower():
@@ -341,6 +349,30 @@ class OrchResumer:
         from .ocadapter import adapter_for
         ad = adapter_for(ctx.project)
         return ad is not None and hasattr(ad, "own_abort") and ad.own_abort(ctx.project, o.name, s["since"])
+
+    def _tell_too_old(self, ctx, o, who: dict, status, s: dict, said: list[str]) -> None:
+        """An error from longer than LOOKBACK_S before this watcher started (a night between reboot and `hctrl`) is not
+        resumed; say so once, when the orchestrator still stands on it. The audit line keeps later watchers quiet."""
+        from . import unattended as ua
+        from .ocadapter import adapter_for, llm_blocked_now
+        ad = adapter_for(ctx.project)
+        if ad is None or not hasattr(ad, "last_error_ts"):
+            return
+        ts = ad.last_error_ts(ctx.project, o.name, 0.0)
+        if ts is None or ts >= self.t0 - LOOKBACK_S or ts <= s["consumed_ts"]:
+            return
+        if status == "blocked":
+            hit = llm_blocked_now(ctx, o.name, 0.0)
+        else:
+            hit = ad.llm_status(ctx.project, o.name, 0.0) if status in READY else None
+        if hit is None:
+            return
+        s["consumed_ts"] = ts
+        ua.audit(self.project, "llm_skip", who, role="orchestrator", reason="too_old", status=status, error_ts=ts, consumed_ts=ts)
+        why = (f"orchestrator '{o.name}': {int((self.t0 - ts) // 60)}분 전 LLM 오류로 멈춰 있습니다. {int(LOOKBACK_S // 60)}분이 "
+               "지난 오류는 자동 재개하지 않으니 창에서 이어 가세요")
+        self.h.notify("hctrl: 오래된 LLM 오류", f"{why} ({hit[1][:100]})")
+        said.append(f"[hctrl watch] {why}")
 
     def _turn_succeeded(self, ctx, o, since: float) -> bool:
         """Is there proof that a turn of this orchestrator ended normally at or after `since`? False when it cannot be told."""
@@ -386,6 +418,8 @@ class OrchResumer:
         s["status"] = status
         hit = self._hit(ctx, tab, o, a, status, s)
         if hit is None:
+            if o.kind == "opencode":
+                self._tell_too_old(ctx, o, who, status, s, said)
             why = self._why_none(ctx, o, a, status, s)
             w = s["pending"] or s.get("settle")
             if why:
@@ -461,6 +495,9 @@ class OrchResumer:
             self._consume(s)
             s["pending"] = None
             self._skip(s, who, "input_draft", p["ts"], status, **self._consumed(p))
+            why = f"orchestrator '{o.name}': 입력창에 보내지 않은 글이 있어 이어서 하라고 지시하지 않았습니다. 창을 확인하세요"
+            self.h.notify(f"hctrl: {what} 자동 재개 보류", f"{why} ({reason[:100]})")
+            said.append(f"[hctrl watch] {why}")
             return
         if s[count] >= limit:
             self._consume(s)  # `since` reaches back a little: this record must not be taken up again

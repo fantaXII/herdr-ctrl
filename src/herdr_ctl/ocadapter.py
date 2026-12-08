@@ -42,6 +42,10 @@ FILE_PERMS = ("edit", "write", "patch", "multiedit")
 
 
 # ------------------------------------------------------------------- version
+VERSION_RETRY_S = 60.0  # a failed `--version` is asked again after this long (kept in memory only, never in the cache)
+_version_failed: dict[tuple, float] = {}  # (path, mtime, size) -> when it failed
+
+
 def version_cache_path(project: Project | None = None) -> Path:
     """One cache for every project (the executable is the same): `opencode --version` takes ~2.5 s."""
     from .project import state_home
@@ -65,8 +69,11 @@ def detect(project: Project, binary: str | None = None, run=subprocess.run) -> d
         return {"path": path, "version": None, "major": None}
     cache = read_json(version_cache_path(project))
     if isinstance(cache, dict) and cache.get("path") == real and cache.get("mtime") == st.st_mtime \
-            and cache.get("size") == st.st_size:
+            and cache.get("size") == st.st_size and cache.get("version"):
         return cache
+    key = (real, st.st_mtime, st.st_size)
+    if time.monotonic() - _version_failed.get(key, -VERSION_RETRY_S - 1) < VERSION_RETRY_S:
+        return {"path": real, "version": None, "major": None}
     ver = None
     try:
         r = run([real, "--version"], capture_output=True, text=True, timeout=20)
@@ -76,6 +83,9 @@ def detect(project: Project, binary: str | None = None, run=subprocess.run) -> d
         ver = None
     rec = {"path": real, "mtime": st.st_mtime, "size": st.st_size, "version": ver,
            "major": int(ver.split(".")[0]) if ver else None}
+    if ver is None:  # slow or broken just now (e.g. right after a reboot): never a lasting fact
+        _version_failed[key] = time.monotonic()
+        return rec
     try:
         write_json(version_cache_path(project), rec)
     except OSError:
@@ -139,14 +149,15 @@ class _AdapterBase:
 
     def llm_status(self, project: Project, name: str, since: float) -> tuple[str, str] | None:
         """('auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
-        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume."""
+        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume. An error followed by a turn
+        that ended normally (`done`) is over."""
         rec = read_json(self.llm_path(project, name))
         events = rec.get("events") if isinstance(rec, dict) else None
         if not isinstance(events, list):
             return None
-        last = [e for e in events if isinstance(e, dict) and e.get("type") in ("error", "interrupted", "stall")
+        last = [e for e in events if isinstance(e, dict) and e.get("type") in ("error", "interrupted", "stall", "done")
                 and e.get("ts", 0) >= since]
-        if not last or last[-1].get("type") == "interrupted":  # the user stopped it: nothing before that is resumed
+        if not last or last[-1].get("type") in ("interrupted", "done"):  # stopped by the user, or it went on
             return None
         e = last[-1]
         code, msg = e.get("statusCode"), str(e.get("message") or e.get("name") or "")
@@ -269,6 +280,8 @@ class OpenCodeV1(_AdapterBase):
         cfg = {"llm_file": str(self.llm_path(p, m.name)), "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
         path = self.record_plugin_path(p, m)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for old in (self.plugin_path(p, m), self.ready_path(p, m.name)):  # left from a tab that had an orchestrator
+            old.unlink(missing_ok=True)
         src = RECORD_PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
         if not path.exists() or path.read_text() != src:
             tmp = path.with_name(path.name + ".tmp")

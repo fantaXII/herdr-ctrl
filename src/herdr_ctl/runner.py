@@ -325,6 +325,7 @@ class Runner:
         # may already have been delivered (stall, unknown herdr error) or retrying cannot help.
         self.no_retry = False
         self._q_wait = 0.0  # seconds spent waiting on questions (the step's deadline moves by it)
+        self._answering = False  # the text being sent is the answer to a question
 
     # --------------------------------------------------------------- utils
     def _check_stop(self) -> None:
@@ -363,8 +364,9 @@ class Runner:
             st = live_agent_status(self.ctx, name)  # adopts an agent started by hand in its pane
             if st is None:
                 self.no_retry = True
+                why = self.ctx.state["attention"].get(name)
                 return "failed", (f"agent '{name}'가 실행 중이 아닙니다 (다시 시작: hctrl restart {name}, "
-                                  f"대화가 망가졌으면 hctrl restart {name} --no-handoff)")
+                                  f"대화가 망가졌으면 hctrl restart {name} --no-handoff)" + (f" — {why}" if why else ""))
             unstick = None  # (kind, reason): found stuck at the start, so the prompt is typed in (see _stuck)
             for _ in range(3):
                 if st == "blocked":
@@ -484,8 +486,10 @@ class Runner:
         if ready_only and self._status(name) not in READY_STATES:
             return None  # a dialog is no input box: herdr refuses the prompt and the approval wait takes over
         self.no_retry = True
-        return "failed", (f"agent '{name}'의 입력창에 보내지 않은 글이 있어 지시를 보내지 않았습니다. 창에서 보내거나 지운 뒤 "
-                          f"hctrl resume {self.rec['id']} --resend")
+        msg = f"agent '{name}'의 입력창에 보내지 않은 글이 있어 지시를 보내지 않았습니다. 창에서 보내거나 지우세요"
+        if not self._answering:  # an answer is delivered by a plain `resume`; --resend would send the instruction instead
+            msg += f". 그 뒤 hctrl resume {self.rec['id']} --resend"
+        return "failed", msg
 
     def _type_prompt(self, name: str, text: str, out: Path, timeout_ms: int, step: dict):
         """`herdr agent prompt` refuses a `blocked` agent. One whose block is an LLM error (nothing is waiting for an
@@ -823,7 +827,11 @@ class Runner:
                              deadline: float):
         text = "\n".join([f"[hctrl] 질문 {q['id']}에 대한 답입니다. {ua.SAFETY_ANSWER}", answer, "",
                           f"[hctrl] 이어서 작업하고, 끝나면 결과 요약을 이 파일에 쓰세요: {out}"])
-        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step)
+        self._answering = True
+        try:
+            blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step)
+        finally:
+            self._answering = False
         delivered = err is None or err[0] == "timeout"  # timeout: it was typed, never send it twice
         if delivered:
 
@@ -1001,6 +1009,9 @@ class Runner:
                 time.sleep(min(0.5, max(0.01, end - time.time())))
         finally:
             llmwait.clear(self.project, name, llmwait.HCTRL)
+        refused = self._draft_refusal(name)  # before counting: what is not sent is no resume
+        if refused:
+            return "final", *refused
         done.append({"at": time.time(), "wait_s": wait, "reason": reason[:200]})
         step["llm_streak"], step["llm_last_resume"], step["llm_worked"] = streak + 1, time.time(), False
         self._save()
@@ -1023,6 +1034,9 @@ class Runner:
             ua.audit(self.project, "stale_giveup", who, n=len(done))
             self._notify("blocked 반복", f"agent '{name}': 열린 요청 없이 멈춘 상태가 {len(done)}회 풀린 뒤에도 반복됩니다")
             return "final", "failed", f"열린 요청 없이 blocked가 반복됩니다 (자동 재개 {len(done)}회). 화면을 확인하세요"
+        refused = self._draft_refusal(name)
+        if refused:
+            return "final", *refused
         done.append({"at": time.time()})
         self._save()
         ua.audit(self.project, "stale_resume", who, n=len(done))
@@ -1069,6 +1083,9 @@ class Runner:
                 or self._status(name) not in READY_STATES \
                 or self._aborted(name, float(step.get("sent_at") or 0) - 5):
             return None
+        refused = self._draft_refusal(name)
+        if refused:
+            return "final", *refused
         done = step.setdefault("noresult_resumes", [])
         done.append({"at": time.time()})
         self._save()
@@ -1218,7 +1235,8 @@ class Runner:
                     continue
                 status = None
                 if resume and i == rec.get("resume_from", i) and step["agent"] and \
-                        step["status"] in ("blocked", "timeout", QUESTION) and not resend:
+                        step["status"] in ("running", "blocked", "timeout", QUESTION) and not resend:
+                    # "running": the worker died with the step open (reboot, kill), so the prompt may well be in
                     status = self._settle_after_interrupt(step)
                 if status is None:
                     status = self._run_step(step, prev)
@@ -1313,14 +1331,15 @@ class Runner:
             res = self.h.agent_wait(name, timeout_ms=int((step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S) * 1000))
             st = (res.get("agent") or {}).get("agent_status")
         except HerdrError as e:
-            step["error"] = f"agent가 아직 끝나지 않았습니다: {e}"
+            step["status"], step["error"] = "timeout", f"agent가 아직 끝나지 않았습니다: {e}"
             self._save()
             return "timeout"
-        if st == "blocked":  # still (or again) at a dialog: wait it out like a running step
+        # still (or again) at a dialog: wait it out like a running step. A `## QUESTION` file is no result either.
+        if st == "blocked" or (_nonempty(out) and _is_question_file(out)):
             step["status"], step["error"] = "running", None
             self._save()
             deadline = time.time() + (step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S)
-            status, err = self._finish_turn(step, name, out, True, deadline)
+            status, err = self._finish_turn(step, name, out, st == "blocked", deadline)
             step["status"], step["error"] = status, err
             self._save()
             return status
@@ -1425,6 +1444,34 @@ def _question_pending(project: Project, rec: dict) -> bool:
         return True
 
 
+ESC_AGAIN_S = 0.5  # opencode asks for a second Esc within a few seconds
+ESC_BOX_S = 2.0  # how long the interrupted instruction may take to reappear in the input box
+
+
+def _interrupt(ctx, name: str) -> None:
+    """End the agent's turn. Measured on opencode 1.19.6 and 2.4.6: one Esc only shows "esc again to interrupt". 2.x also
+    puts an instruction that had no answer yet back in the input box, where every later one would be refused as the user's
+    unsent text: clear it. Text without `[hctrl]` is the user's and stays (what they type while the agent works is kept
+    instead of the instruction, never merged with it). Ctrl+C clears a non-empty box; on an empty one it quits the TUI."""
+    from .orchresume import opencode_box
+    ctx.h.agent_send_keys(name, "esc")
+    m = ctx.cfg.member(name)
+    if m is None or m.kind != "opencode":
+        return
+    time.sleep(ESC_AGAIN_S)
+    a = ctx.h.agent_get(name)
+    if a.get("agent_status") == "working":
+        ctx.h.agent_send_keys(name, "esc")
+    end = time.monotonic() + ESC_BOX_S
+    while True:
+        if "[hctrl]" in opencode_box(ctx.h.pane_read(a["pane_id"], lines=80, source="visible")):
+            ctx.h.agent_send_keys(name, "ctrl+c")
+            return
+        if time.monotonic() >= end:
+            return
+        time.sleep(0.2)
+
+
 def stop(ctx, run_id: str) -> dict:
     project = ctx.project
     rec = load_run(project, run_id)
@@ -1444,7 +1491,7 @@ def stop(ctx, run_id: str) -> dict:
     if cur.get("status") in ("running", QUESTION):
         try:
             if cur.get("agent"):
-                ctx.h.agent_send_keys(cur["agent"], "esc")
+                _interrupt(ctx, cur["agent"])
             elif ctx.state.member(cur["shell"]):
                 ctx.h.pane_send_keys(ctx.state.member(cur["shell"])["pane_id"], "ctrl+c")
         except HerdrError:
@@ -1471,6 +1518,9 @@ def stop(ctx, run_id: str) -> dict:
     if rec["status"] not in TERMINAL:
         rec["status"] = "stopped"
         rec["ended"] = time.time()
+        cur = rec["steps"][min(rec["current"], len(rec["steps"]) - 1)]
+        if cur["status"] in ("running", QUESTION):  # its worker is gone: stopped on purpose, so `resume` sends it again
+            cur["status"] = "stopped"
         save_run(project, rec)
     from .orchestrator import orch_job_span
     orch_job_span(project, run_id, start=False)  # a killed worker never ran its own finally

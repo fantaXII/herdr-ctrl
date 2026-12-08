@@ -22,11 +22,13 @@ from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import LockBusy, State, acquire, digest, lock_holder, read_json, release, write_json
 from .up import (
     Ctx,
+    Reapplier,
     deliver_pending_brief,
     flows_fingerprint,
     fingerprint,
     hc_command,
     pending_brief_path,
+    reapply_interval_s,
     start_agent,
     sync_mode_titles,
     up,
@@ -324,9 +326,17 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             stuck = st == "blocked" and _nothing_open(ctx, m)
             if st == "blocked" and not stuck:
                 raise RuntimeError(f"'{name}'가 승인 대기 중이라 재시작하지 않습니다")
-        from .up import live_session, resume_id, update_sessions
+        from .up import (
+            FOREIGN_TUI,
+            live_session,
+            load_sessions,
+            resume_id,
+            update_sessions,
+        )
         resume_failed = False
         sess = live_session(ctx, name) if st is not None else None
+        if st is None and ctx.state["attention"].get(name) == FOREIGN_TUI.format(name=name):
+            sess = load_sessions(ctx.project).get(name)  # not the TUI's conversation: back to the member's own
         rid = resume_id(ctx, m, sess) if resume else None
         if rid:
             update_sessions(ctx.project, lambda rec: rec.update({name: {"agent": m.kind, "id": rid, "at": time.time()}}))
@@ -1273,6 +1283,8 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
     bridge_at = -1e9  # opencode 2.x unattended mode: the project's bridge process is looked after every BRIDGE_CHECK_S
     agy_at = -1e9  # agy unattended mode: approval / question dialogs on agy agents' screens (agyresp), every HC_AGY_RESP_S
     agy_resp = None
+    reapply_at = time.monotonic()  # not at once: `up`, which starts this watcher, is looking at the same agents
+    reapplier = Reapplier()
     while iterations is None or n < iterations:
         n += 1
         if keys is not None:
@@ -1336,6 +1348,15 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                         say(project, line)
             except Exception as e:  # noqa: BLE001 - never stop watching for it
                 log_line(project, f"[hctrl watch] orchestrator LLM 오류 점검 실패: {e}")
+        if time.monotonic() - reapply_at >= reapply_interval_s():
+            try:
+                cfg_, _ = check_file(project.config_path)
+                if cfg_ is not None:
+                    for line in reapplier.tick(Ctx(project, cfg_, h, State(project))):
+                        say(project, f"[hctrl watch] {line}")
+            except Exception as e:  # noqa: BLE001 - never stop watching for it
+                log_line(project, f"[hctrl watch] hctrl 설정 확인 실패: {e}")
+            reapply_at = time.monotonic()  # after: a restart takes a while, and rest is counted between two looks
         sig2, changes, err = watch_once(project, h, sig)
         if menu is not None:
             menu.draw()  # header: target tab state and its pending changes
