@@ -660,7 +660,7 @@ def pull_tab_titles(project, h, which=None) -> list[str]:
 
 
 def sync_wait_labels(project, h, last: dict[str, str], now: float | None = None) -> None:
-    """Pane names show an LLM retry wait: `hctrl:<name> ⏳ LLM 재시도 42초 후 (3/10)`, back to `hctrl:<name>` when it is over.
+    """Pane names show an LLM retry wait: `🟡 재시도 42초 후 (3/10) │ hctrl:<name>` (🔴 from attempt 7, 🟢 once recovered), back to `hctrl:<name>` when it is over.
     Only the hc tab's watcher does this. `last` remembers the label each pane was given: herdr is called on a change only
     (the first look at a pane renames it too, which also undoes a label left behind by an earlier watcher)."""
     cfg, _ = check_file(project.config_path)
@@ -787,14 +787,27 @@ def _width(text: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def _clip(text: str, cols: int) -> str:
-    out, w = [], 0
-    for ch in text:
-        cw = _width(ch)
+    """The first `cols` columns of `text`; ANSI colour codes take no width and are kept (a reset closes a cut colour)."""
+    out, w, i, colour = [], 0, 0, False
+    while i < len(text):
+        m = _ANSI.match(text, i)
+        if m:
+            out.append(m.group())
+            colour = m.group() != "\x1b[0m"
+            i = m.end()
+            continue
+        cw = _width(text[i])
         if w + cw > cols:
             break
-        out.append(ch)
+        out.append(text[i])
         w += cw
+        i += 1
+    if colour:
+        out.append("\x1b[0m")
     return "".join(out)
 
 
@@ -872,8 +885,12 @@ class Menu:
         from . import __version__
         return [f"{head}  ·  hctrl v{__version__}", *MENU_LINES, *self.wait_lines(tabs)]
 
+    WAIT_COLOURS = {"low": "\x1b[30;43m", "high": "\x1b[97;41m", "ok": "\x1b[32m"}  # yellow / red (attempt >= 7) / green
+
     def wait_lines(self, tabs: list[dict]) -> list[str]:
-        """One line per agent waiting for an LLM retry (the target tab's, or every tab's when the target is 전체)."""
+        """One coloured line per agent waiting for an LLM retry (the target tab's, or every tab's when the target is 전체):
+        `⏳ coder2  재시도 4초 후 (3/10) · 첫 오류 14:02 · <reason>`, `✓ coder2  ✓ 복구됨 (3회, 2분 걸림)` for a recovered one.
+        Without colour when NO_COLOR is set."""
         waits = llmwait.load(self.project)
         out = []
         for t in tabs:
@@ -881,8 +898,16 @@ class Menu:
                 continue
             for name in t.get("members") or []:
                 e = waits.get(name)
-                if e:
-                    out.append(f"⏳ {t['name']}/{name}  {llmwait.describe(e)}" + (f" · {e['reason'][:60]}" if e.get("reason") else ""))
+                if not e:
+                    continue
+                who = f"{t['name']}/{name}" if self.target is None else name
+                lv = llmwait.level(e)
+                text = f"{'✓' if lv == 'ok' else '⏳'} {who}  {llmwait.describe(e)}"
+                if lv != "ok" and e.get("first_at"):
+                    text += f" · 첫 오류 {time.strftime('%H:%M', time.localtime(e['first_at']))}"
+                if lv != "ok" and e.get("reason"):
+                    text += f" · {e['reason'][:60]}"
+                out.append(text if "NO_COLOR" in os.environ else f"{self.WAIT_COLOURS[lv]}{text}\x1b[0m")
         return out
 
     def draw(self, force: bool = False) -> None:

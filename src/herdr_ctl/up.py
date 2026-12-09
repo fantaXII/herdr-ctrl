@@ -1387,7 +1387,7 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                 if prog:
                     extra.append(prog)
                 if m.name in waits:
-                    extra.append("⏳ " + llmwait.describe(waits[m.name]))
+                    extra.append(("" if "recovered" in waits[m.name] else "⏳ ") + llmwait.describe(waits[m.name]))
                 tag = "orchestrator" if m.type == "orch" else (m.kind or "shell")
                 lines.append(f"  {m.name:<14} {tag:<12} {state:<8} " + "; ".join(extra))
     from .ocadapter import support_notes

@@ -115,6 +115,25 @@ def load(project: Project) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _release_claude_wait(project: Project, h, pane, name: str, status, now: float) -> None:
+    """The agent is not working any more: a held claude retry entry becomes "복구됨" only when it rests (idle/done) with no
+    LLM error at the end of its screen; blocked, an error screen or an unreadable screen just drop it (a stop because of the
+    error is not a recovery; hctrl's own retry takes over)."""
+    e = llmwait.load(project, now).get(name)
+    if not e or e.get("source") != llmwait.CLAUDE or "recovered" in e:
+        return
+    if status in ("idle", "done") and pane:
+        try:
+            screen = h.pane_read(pane, lines=120)
+        except HerdrError:
+            screen = None
+        from .runner import classify_llm_error
+        if screen is not None and classify_llm_error(screen) is None:
+            llmwait.finish(project, name, llmwait.CLAUDE, now)
+            return
+    llmwait.clear(project, name, llmwait.CLAUDE)
+
+
 def sample(project: Project, cfg, h, state, now: float | None = None, force: bool = False) -> dict:
     """Read the screen of each live, working agent (and note every agent's status). Returns the table."""
     now = time.time() if now is None else now
@@ -139,7 +158,8 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                 if status != "working":
                     table[m.name] = {"status": status, "last_change": now, "sampled": now, "hash": None, "notified": False,
                                      "stalls": e.get("stalls", [])}
-                    llmwait.clear(project, m.name, llmwait.CLAUDE)
+                    _release_claude_wait(project, h, (state.member(m.name) or {}).get("pane_id") or a.get("pane_id"),
+                                         m.name, status, now)
                     continue
                 pane = (state.member(m.name) or {}).get("pane_id") or a.get("pane_id")
                 try:
@@ -149,9 +169,9 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                 cur = screen_digest(screen, m.kind or "claude") if screen is not None else None
                 retry = claude_retry(screen) if screen is not None and (m.kind or "claude") == "claude" else None
                 if retry is None:
-                    llmwait.clear(project, m.name, llmwait.CLAUDE)  # (an entry hctrl itself keeps is not touched)
+                    llmwait.hold(project, m.name, now)  # Claude Code hides the line while it really retries (hctrl's entries are not touched)
                 else:  # Claude Code retries by itself: shown by the hc tab, never acted on
-                    llmwait.safe_set(project, m.name, llmwait.CLAUDE, now + retry[0], retry[1], retry[2], retry[3])
+                    llmwait.safe_set(project, m.name, llmwait.CLAUDE, now + retry[0], retry[1], retry[2], retry[3], now=now)
                 if e.get("status") != "working" or cur != e.get("hash") or cur is None:
                     e = {"status": "working", "hash": cur, "last_change": now, "sampled": now, "notified": False,
                          "stalls": e.get("stalls", [])}

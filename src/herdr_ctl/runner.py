@@ -918,6 +918,9 @@ class Runner:
                     msg += f" — {ABORTED_MSG}"
                 return "failed", msg
             if not _is_question_file(out):
+                if step.get("llm_first_at"):  # display only: it got through a run of LLM errors
+                    from . import llmwait
+                    llmwait.safe_recovered(self.project, name, llmwait.HCTRL, step.get("llm_streak", 0), step.pop("llm_first_at"))
                 return "ok", None
             if step.get("questions", 0) >= MAX_TEXT_QUESTIONS_PER_STEP:
                 self.no_retry = True
@@ -992,7 +995,10 @@ class Runner:
         end = time.time() + wait
         llm_blocked, checked = from_blocked, time.time()
         from . import llmwait
-        llmwait.safe_set(self.project, name, llmwait.HCTRL, end, streak + 1, pol["llm_retry_max"], reason)  # display only
+        if streak == 0 or not step.get("llm_first_at"):
+            step["llm_first_at"] = time.time()
+        llmwait.safe_set(self.project, name, llmwait.HCTRL, end, streak + 1, pol["llm_retry_max"], reason,
+                         first_at=step["llm_first_at"])  # display only
         if streak == 0:  # first wait of a run of errors: one notification (later waits and the give-up are told elsewhere)
             self.h.notify(f"hctrl: {name} LLM 오류 — {wait:g}초 후 재시도", reason[:200])
         try:

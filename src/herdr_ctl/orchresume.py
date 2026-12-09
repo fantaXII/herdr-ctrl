@@ -262,7 +262,7 @@ class OrchResumer:
                 continue
             finally:  # display only: the shared wait entry lives exactly as long as a pending resume does
                 if (self.st.get(o.name) or {}).get("pending") is None:
-                    llmwait.clear(self.project, o.name, llmwait.HCTRL)
+                    llmwait.clear(self.project, o.name, llmwait.HCTRL, keep_recovered=True)
         return said
 
     # ------------------------------------------------------------------ one orchestrator
@@ -428,6 +428,8 @@ class OrchResumer:
             elif w:
                 self._skip(s, who, "error_gone", w["ts"], status)
             s["pending"], s["settle"], s["consumed_flag"] = None, None, False  # nothing (any more) to resume; the next error is a new one
+            if s["last"] is not None and (s["streak"] or s["think_streak"]) and self._turn_succeeded(ctx, o, s["last"]):
+                self._got_going(o, s, now)  # no error on its screen and a turn ended normally: no need to wait for the next error to know
             return
         kind, reason, screen, ts = hit
         if o.kind == "opencode" and opencode_interrupted(screen) and not self._own_abort(ctx, o, s):  # stopped by the user: never resumed
@@ -474,6 +476,8 @@ class OrchResumer:
                 self._skip(s, who, "state_changed", w["ts"], status, **self._consumed(w))
                 return
         think = kind == "think"
+        if think and s["streak"]:  # it answered (only thought): the API error is over, so the error count starts again; no "recovered"
+            s["streak"] = 0
         count = "think_streak" if think else "streak"
         limit = min(THINK_MAX, tab.policy["llm_retry_max"]) if think else tab.policy["llm_retry_max"]
         what = "응답 끊김" if think else "LLM 오류"
@@ -494,7 +498,7 @@ class OrchResumer:
             return
         if s["last"] is not None and (s["streak"] or s["think_streak"]) and (
                 (s["worked"] and p["at"] > s["last"] + llm_streak_reset_s(interval)) or self._turn_succeeded(ctx, o, s["last"])):
-            s["streak"] = s["think_streak"] = 0  # it got going after the last resume: this is a new error, count from 0
+            self._got_going(o, s, now)  # it got going after the last resume: this is a new error, count from 0
         if now - p["at"] < interval:
             self._show_wait(o, s, p, interval, limit, count, what)
             return
@@ -510,6 +514,7 @@ class OrchResumer:
         if s[count] >= limit:
             self._consume(s)  # `since` reaches back a little: this record must not be taken up again
             s["gave_up"], s["pending"] = True, None
+            s.pop("first_at", None)
             ua.audit(self.project, "llm_giveup", who, role="orchestrator", reason=reason[:200], n=s[count], **self._consumed(p))
             self.h.notify(f"{what} 반복", f"orchestrator '{o.name}': 자동 재개 {s[count]}회 연속 후에도 {reason[:160]}")
             said.append(f"[hctrl watch] orchestrator '{o.name}': {what} 반복 — 자동 재개 {s[count]}회 연속 후에도 그대로라 멈춥니다 ({reason[:100]})")
@@ -524,12 +529,23 @@ class OrchResumer:
         said.append(f"[hctrl watch] orchestrator '{o.name}': {what}{'으로' if think else '로'} 멈춰 이어서 하라고 지시했습니다 "
                     f"({s[count]}/{limit}회, {interval:g}초 대기): {reason[:100]}")
 
+    def _got_going(self, o, s: dict, now: float) -> None:
+        """A turn ended normally after our last resume: both counts start again. Display only: an LLM error run is shown as
+        "recovered" (a run of think turns is not: those were no errors); once, as first_at goes with it."""
+        first = s.pop("first_at", None)
+        if first and s["streak"]:
+            llmwait.safe_recovered(self.project, o.name, llmwait.HCTRL, s["streak"], first, now)
+        s["streak"] = s["think_streak"] = 0
+
     def _show_wait(self, o, s: dict, p: dict, interval: float, limit: int, count: str, what: str) -> None:
         """Publish the pending wait (until / n of max) for the hc tab to show; the first wait of a run of errors also notifies once."""
         streak = s[count]
         if streak >= limit:
             return  # the send path gives up instead of resuming: nothing is being waited for
-        llmwait.safe_set(self.project, o.name, llmwait.HCTRL, p["at"] + interval, streak + 1, limit, p["reason"])
+        if not s.get("first_at"):  # (a think turn after errors goes on from their start)
+            s["first_at"] = p["at"]
+        llmwait.safe_set(self.project, o.name, llmwait.HCTRL, p["at"] + interval, streak + 1, limit, p["reason"],
+                         first_at=s["first_at"])
         if streak == 0 and not p.get("told"):
             p["told"] = True
             self.h.notify(f"hctrl: {o.name} {what} — {interval:g}초 후 재시도", p["reason"][:200])
