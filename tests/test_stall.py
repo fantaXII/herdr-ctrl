@@ -96,6 +96,7 @@ DONE = ("done", None)
 
 @pytest.mark.parametrize("script,want", [
     ("await step('stop'); await idle();", [THOUGHT]),  # idle is announced twice: recorded once
+    ("await step('length'); await idle();", [THOUGHT]),  # cut off by the output limit while thinking
     ("await step('stop', 'text'); await idle();", [DONE]),
     ("await step('stop', 'tool'); await idle();", [DONE]),
     ("await step('tool-calls'); await idle();", [DONE]),
@@ -168,6 +169,8 @@ def succeeded(sid):
     ([msg(2, "stop", "reasoning", "tool")], False),
     ([msg(2, "tool-calls", "reasoning")], False),
     ([msg(2, "stop")], False),
+    ([msg(2, "length", "reasoning")], True),  # cut off by the output limit while thinking: the same stall
+    ([msg(2, "length", "reasoning", "text")], False),  # an answer cut off is still `done` (out of scope)
 ])
 def test_the_bridge_reads_the_orchestrators_last_message(env, messages, stalled):  # noqa: F811
     ad = orch_env(env)

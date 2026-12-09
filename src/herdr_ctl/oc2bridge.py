@@ -335,7 +335,8 @@ class Bridge:
         last = max(answers, key=lambda m: (m.get("time") or {}).get("created") or 0)
         parts = [p for p in last.get("content") or [] if isinstance(p, dict)]
         kinds = {p.get("type") for p in parts if p.get("type") != "text" or str(p.get("text") or "").strip()}
-        if last.get("finish") == "stop" and "reasoning" in kinds and not kinds & {"text", "tool"}:
+        # finish=length (cut off by the output limit while thinking) is the same stall as stop
+        if last.get("finish") in ("stop", "length") and "reasoning" in kinds and not kinds & {"text", "tool"}:
             from .ocadapter import THINK_STALL
             self._record(sid, {"type": "stall", "name": THINK_STALL, "message": "생각만 하고 답 없이 끝남"}, cfg)
         else:

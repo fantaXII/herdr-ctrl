@@ -708,7 +708,7 @@ function observe(t, p) {
     if (cut.has(sid)) cut.set(sid, "idle");
     if (retried.delete(sid) && m && !m.finish && !m.error) record({ type: "interrupted" });
     const k = m && kinds.get(m.id);
-    const onlyThought = !!m && m.finish === "stop" && !!k && k.has("reasoning") && !k.has("text") && !k.has("tool");
+    const onlyThought = !!m && (m.finish === "stop" || m.finish === "length") && !!k && k.has("reasoning") && !k.has("text") && !k.has("tool");
     if (CFG.think_stall && !children.has(sid) && onlyThought && !m.error && !m.summary && !thought.has(m.id)) {
       thought.add(m.id);  // idle is announced twice
       record({ type: "stall", name: "reasoning-only", message: "생각만 하고 답 없이 끝남" });

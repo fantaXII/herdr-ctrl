@@ -3,7 +3,8 @@
 The hc tab's watcher calls `OrchResumer.tick` about every HC_ORCH_LLM_S (5s) seconds. One tick never sleeps: a detected
 error becomes a pending resume that fires once llm_retry_interval has passed with the orchestrator still idle/done and,
 for claude, its screen unchanged (a change = the user is at it, or it started working: cancel). opencode errors are told
-apart by their record, so its screen is not compared (herdr's state_change_seq and the input box are). Every place that
+apart by their record, so its screen is not compared (nor is herdr's state_change_seq: the record's ts decides). For claude the screen, the
+input box and state_change_seq are compared; a single done<->idle step of that counter is no new turn. Every place that
 decides not to resume leaves an `llm_skip` line in answers.jsonl, once per reason. An authentication error is only
 announced, once.
 
@@ -458,9 +459,16 @@ class OrchResumer:
             return
         interval = llm_interval(tab.policy)
         p = s["pending"]
-        seq = a.get("state_change_seq")  # herdr counts every status change: another turn ran since we saw the error (it may have
-        for w in (p, s.get("settle")):  # been too short for a tick to catch as `working`), so this error is old news
+        # herdr counts every status change; claude has no record telling turns apart, so another turn since we saw the error
+        # (it may have been too short for a tick to catch as `working`) makes this error old news. A single done <-> idle step
+        # (+1, resting before and after) is no turn: only the stored seq/status move on. opencode skips the guard: its record's ts,
+        # `done` and `interrupted` tell a new turn from this error, and a failed turn's own transitions must not eat the error.
+        seq = None if o.kind == "opencode" else a.get("state_change_seq")
+        for w in (p, s.get("settle")):
             if w is not None and seq is not None and w.get("seq") is not None and w["seq"] != seq:
+                if seq == w["seq"] + 1 and w.get("status") in READY and status in READY:
+                    w["seq"], w["status"] = seq, status
+                    continue
                 self._consume(s, w)
                 s["pending"], s["settle"] = None, None
                 self._skip(s, who, "state_changed", w["ts"], status, **self._consumed(w))
@@ -475,9 +483,9 @@ class OrchResumer:
             # screen that then stayed the same for one more tick.
             sg = s.get("settle")
             if sg is None or sg["digest"] != dig or sg["ts"] != ts or sg["reason"] != reason:
-                s["settle"], s["pending"] = {"at": now, "digest": dig, "reason": reason, "ts": ts, "seq": seq}, None
+                s["settle"], s["pending"] = {"at": now, "digest": dig, "reason": reason, "ts": ts, "seq": seq, "status": status}, None
                 return
-            s["pending"] = p = {"at": sg["at"], "digest": dig, "reason": reason, "ts": ts, "seq": seq}
+            s["pending"] = p = {"at": sg["at"], "digest": dig, "reason": reason, "ts": ts, "seq": seq, "status": status}
             s["settle"] = None
         if p["digest"] != dig or p["reason"] != reason:  # the screen moved while we waited: the user is at it
             self._consume(s)

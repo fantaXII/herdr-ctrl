@@ -277,8 +277,9 @@ def test_opencode_blocked_by_the_error_is_typed_but_an_approval_wait_is_ignored(
 
 
 def test_opencode_short_normal_turn_after_the_error_is_not_resumed_by_the_old_record(oc):
-    """1.x: the user answers during our wait and the 3 s turn falls between two ticks (no `working` seen). The old
-    record is still the newest one; herdr's status-change counter consumed it, so it never fires -- until a newer record arrives."""
+    """1.x: the user answers during our wait and the 3 s turn falls between two ticks (no `working` seen). opencode tells
+    turns apart by its record (no state_change_seq guard): the turn's `done` record is newer than the error, so the old
+    error is gone (llm_status None) and never fires -- until a newer error record arrives."""
     ctx, rec = oc
     box = {"n": 1}
     with_seq(ctx, box)
@@ -288,8 +289,9 @@ def test_opencode_short_normal_turn_after_the_error_is_not_resumed_by_the_old_re
     run(ctx, r, 100, 103)  # settled: pending
     show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n", status="idle")  # the user's message and its answer
     box["n"] = 3
+    rec["status"] = None  # ... which ended with a `done` record
     assert run(ctx, r, 105, 120, 300) == [] and not resumed(ctx)
-    rec["ts"] = 3000.0  # a NEW error record
+    rec["status"], rec["ts"] = ("retry", "APIError 429 too many requests"), 3000.0  # a NEW error record
     show(ctx, "┃  too many requests\n┃  이제 정상입니다\n  ok\n┃  too many requests (again)\n", status="idle")
     run(ctx, r, 400, 404)
     assert not resumed(ctx)
@@ -374,6 +376,58 @@ def test_activity_before_the_wait_even_started_is_also_old_news(lv):
     run(lv, r, 100)  # first sighting only
     box["n"] = 3
     assert run(lv, r, 104, 130, 300) == [] and not resumed(lv)
+
+
+def test_claude_seq_plus_one_between_two_resting_states_is_no_new_turn(lv):
+    """done -> idle is one status change with no turn in it: the error is still the last thing, so it is resumed."""
+    box = {"n": 7}
+    with_seq(lv, box)
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL, status="done")
+    run(lv, r, 100, 104)  # pending
+    box["n"] = 8
+    show(lv, ERR + TAIL, status="idle")
+    run(lv, r, 106, 120)
+    assert len(resumed(lv)) == 1
+
+
+def test_claude_seq_plus_two_is_still_old_news(lv):
+    box = {"n": 7}
+    with_seq(lv, box)
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL, status="done")
+    run(lv, r, 100, 104)
+    box["n"] = 9
+    show(lv, ERR + TAIL, status="idle")
+    assert run(lv, r, 106, 130, 300) == [] and not resumed(lv)
+
+
+def test_claude_seq_plus_one_through_working_is_old_news(lv):
+    box = {"n": 7}
+    with_seq(lv, box)
+    r = O.OrchResumer(lv.project, lv.h)
+    show(lv, ERR + TAIL, status="done")
+    run(lv, r, 100, 104)
+    box["n"] = 8
+    show(lv, ERR + TAIL, status="blocked")  # not a resting state
+    show(lv, ERR + TAIL, status="done")
+    box["n"] = 9
+    assert run(lv, r, 106, 130, 300) == [] and not resumed(lv)
+
+
+def test_opencode_ignores_the_seq_guard(oc):
+    """The record's ts tells the turns apart: done -> idle (seq +1) must not eat the error."""
+    ctx, rec = oc
+    box = {"n": 1}
+    with_seq(ctx, box)
+    r = O.OrchResumer(ctx.project, ctx.h)
+    rec["status"], rec["ts"] = ("retry", "APIError 529 Overloaded"), 1000.0
+    show(ctx, "error", status="done")
+    run(ctx, r, 100, 103)
+    box["n"] = 2
+    show(ctx, "error", status="idle")
+    run(ctx, r, 106, 120)
+    assert len(resumed(ctx)) == 1
 
 
 # ---------------------------------------------------- late status, restarted watcher, why nothing was resumed
