@@ -199,3 +199,77 @@ transcript: **새 행 없음**(마지막이 `USER_INPUT`).
 - agy orchestrator 오류 재개(격차 2), claude 5시간 한도 최종 줄 승격, opencode 1.x `insufficient_quota` 429(plugin이 재시도 메시지/`responseBody`를 기록해야 함).
 - 구독 계정의 실제 claude 한도 화면 캡처(번들 조각만 확인, 위 패턴은 실제 조립을 못 봤다).
 - herdr 창 안에서의 agy `agent_status`(Esc 뒤 idle/done), opencode plugin `-llm.json` 실제 내용.
+
+---
+
+## 5. 남은 일 3건의 실측과 적용 (2026-12-10, claude 2.1.316 / opencode 1.19.4)
+
+측정 안전: 가짜 서버는 로컬 포트만. 구독 계정 화면(C-2)은 **`unshare -rn`(loopback만 있는 네트워크 네임스페이스)** 안에서 가짜 OAuth 자격증명(임시 HOME,
+`claudeAiOauth.subscriptionType: "max"`)과 가짜 서버로 돌려, 실제 Anthropic 서버로는 아무것도 나가지 않았다(같은 환경에서 `curl https://api.anthropic.com`이 막힘을 확인).
+`~/.claude`는 건드리지 않았다.
+
+### 5.A claude 5시간(unified) 한도
+
+**실측 1 — 재시도가 끝난 뒤 transcript** (API 키 모드 + `anthropic-ratelimit-unified-*: rejected` 헤더 429, 10번 재시도 ≈3분):
+- 화면: 재시도 중 `✻ 5-hour limit reached · Retrying in 2s (1:52pm) · attempt 5/10` → 끝에 `● API Error: Request rejected (429) · Rate limited`.
+- transcript(`projects/*/<session>.jsonl`)의 `<synthetic>` assistant 행: `{"type":"assistant","error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"apiErrorIsTransient":false,
+  "message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Request rejected (429) · Rate limited"}]}}` — **한도임을 알려 주는 필드가 없다**(헤더 정보 없음). 화면과 같은 글뿐.
+  → transcript로는 판정할 수 없다. 우선순위 1("transcript에 드러나면")은 **적용 불가**.
+- 대조(구독 계정 모드, §5.C): 같은 헤더에서 claude는 재시도 없이 즉시 `You've hit your 5-hour limit · resets …`를 내고 transcript에도 그 글이 `error:"rate_limit", apiErrorStatus:429`와 함께 남는다 —
+  이 경우는 화면 판정(`⎿ You've hit your …`)만으로 이미 'limit'. §5.A의 "최종 줄에 한도 문구가 없음"은 **API 키 + unified 헤더**(실제로는 드문 조합)에서만 생긴다.
+
+**실측 2 — 코드 확인**: `progress.claude_retry`는 `5-hour limit reached`를 reason으로 뽑고(`✻` 마커·`Retrying in…` 앞부분), `progress.sample`이 `llmwait.safe_set`으로 넣는다. 재시도가 끝나 agent가 멈추면
+`_release_claude_wait`가 `classify_llm_error`가 None이 아니므로 항목을 **지운다**(사유 소실). `progress.sample`은 `tab.agents + [tab.orchestrator]`를 모두 표본으로 읽으므로 orchestrator도 대상이다(watcher가 돌 때).
+
+**적용**(우선순위 2): `progress.sample`이 한도성 재시도 사유(`runner.claude_limit_retry`: `5-hour|weekly|opus|sonnet|fable|usage|spend|monthly|credit … limit reached` 또는 CLAUDE_LIMIT_RE)를 볼 때
+`llmwait.remember_limit`로 **별도 파일**(`llm-limit-seen.json`, 900초)에 사유를 남긴다(화면 표시 동작은 그대로). 최종 화면이 `API Error … 429`이고 그 뒤에 사유가 남아 있으면
+(`runner.claude_limit_after_retries`) 작업 agent(`runner._llm_recover`)와 orchestrator(`orchresume._hit`) 모두 `('limit', "<사유> → <최종 줄>")`로 올린다. 사유가 한도 문구가 아닌 일반 rate limit 429
+(`Number of request tokens has exceeded your per-minute rate limit`, `Rate limited`만)는 계속 'retry'. 회복(`_release_claude_wait`의 recovered)되면 기억을 지운다.
+한계: watcher(`hctrl watch`)가 돌지 않으면 재시도 줄을 보는 주체가 없어 기억이 안 남아 예전처럼 'retry'다.
+
+### 5.B opencode 1.x `insufficient_quota` 429
+
+**실측**: 가짜 OpenAI 호환 서버(429 `insufficient_quota`)로 1.19.4 TUI: `<메시지> [retrying attempt #4]`로 **끝없이 재시도**, `error` 기록 없음, 상태 working(5분 넘게 확인). 번들에서 확인: 재시도 상태의
+`message`는 오류 메시지(`I.set(sessionID,{type:"retry",attempt,message:F.message,next})`)이고 plugin의 `record({type:"retry", attempt, message})`가 그것을 `<name>-llm.json`에 남긴다.
+**plugin을 켠 실제 1.x 창으로는 재현하지 못했다**: 격리 환경(임시 XDG)에서 `plugin`을 설정하면 TUI가 시작 중 멈춘다(로그가 config 로드에서 끊김, 원인 미확인; plugin 없이는 정상, `opencode serve`도 prompt 뒤 응답 멈춤).
+대신 **plugin의 `observe()`를 node로 직접 구동**해(`session.status {type:"retry", attempt, message:"You exceeded your current quota, please check your plan and billing details."}` 3개 주입)
+`{"events":[{"ts":…,"type":"retry","attempt":1,"message":"You exceeded your current quota, …"}, …]}`가 기록됨을 확인했다. 즉 기록 형식은 확인, 실제 TUI→plugin 경로의 실사용은 **확인 못 함**.
+(번들 참고: 같은 문구라도 OpenAI Responses/Codex 경로의 `insufficient_quota`는 `"Quota exceeded. Check your plan and billing details."` + `isRetryable:false`로 즉시 끝난다. openai-compatible 경로가 위 무한 재시도다.)
+
+**적용**(plugin JS 변경 없음):
+- `ocadapter._AdapterBase.quota_retry(project, name, since)`: since 이후 **최신** 기록이 `retry`이고 message가 `QUOTA_MSG_RE`면 그 메시지, 아니면 None(이후 error/done/interrupted가 있으면 끝난 것).
+- 작업 agent: `runner._prompt`가 턴을 기다리는 동안(`agent_prompt --wait` 한 번의 blocking 호출) opencode agent면 `_quota_guard`가 **보조 스레드**로 `HC_QUOTA_POLL_S`(기본 5초)마다 기록 파일 한 개를 읽는다.
+  hit이면 `_interrupt`(Esc)로 턴을 끝내고, `_quota_final`이 audit `llm_limit` + 알림 + `no_retry` + step 실패(`LLM_LIMIT_MSG: <메시지>`)로 처리한다. 재개하지 않는다.
+- orchestrator: `orchresume._quota_stuck`이 working 틱마다 판정, 한 번만 알림·audit(`quota_told` 플래그, retry가 끝나면 해제). **Esc 없음.**
+- 2.x는 대상 아님(`provider.quota`로 즉시 끝남).
+
+### 5.C claude 구독 계정 한도 문구
+
+**(1) 번들 JS에서 조립 코드 확정**(claude.exe 안의 평문 JS): `function M(e,n,r,s){return \`You've hit your ${e}${n}${s?.progressSavedSuffix?" · progress saved":""}\`}`.
+한도 이름 표: `five_hour:"5-hour limit"`, `seven_day:"weekly limit"`, `seven_day_opus:"Opus limit"`, `seven_day_sonnet:"Sonnet limit"`(또는 pro/enterprise는 weekly), `seven_day_overage_included:"Fable limit"`,
+`overage:"usage credit limit"`. 재설정 시각은 `· resets <시각>`. 조건: 응답의 `anthropic-ratelimit-unified-status`가 `rejected`(`Gt(e,n)`). 변형(같은 함수):
+`You've hit your team's shared budget · …`, `You've hit your channel's monthly spend limit`, `You've hit your monthly spend limit` / `org's monthly spend limit` / `org's monthly usage limit`,
+`You're out of usage credits · resets …`, `Your org is out of usage · add funds to continue | contact your admin`, `Your seat type doesn't include usage(credits)`, `Your usage allocation has been disabled by your admin`,
+`Your group's usage limit is set to $0`, `You've reached your Fable limit.`, `<모델> requires usage credits.`, 마지막 대체 `You've hit your usage limit · …` / `You've hit your limit · …`.
+(자동 이어가기) `Usage limit reached · continuing automatically at {when} · esc to cancel`, `Continuing automatically at {when} · Esc to cancel`, `Usage limit reached again …`.
+
+**(2) 구독 계정 화면 재현**(loopback-only 네임스페이스, 가짜 OAuth, 헤더 `…unified-status: rejected`, `…-5h-status: rejected`, `…-representative-claim: five_hour`): 헤더의 `Claude Max` 표시 확인.
+- **기본 설정(자동 이어가기 켜짐)**: `● Usage limit reached · continuing automatically at 3:33pm · esc to cancel`, 상태줄 `⚠ Usage limit reached · limit resets 3:33pm` / `Continuing automatically at 3:33pm · Esc to cancel`. 입력창은 비어 있고 claude가 스스로 기다렸다 이어 간다.
+- **자동 이어가기 끔**(`--settings {"autoContinueAtUsageLimit":false}`): `  ⎿  You've hit your 5-hour limit · resets 3:34pm (Asia/Seoul)` + `✻ Brewed for 5s · done 1:34 PM` + 대화상자
+  `What do you want to do? / ❯ 1. Stop and wait for limit to reset / 2. Wait here, then continue automatically at 3:34pm / 3. Upgrade your plan`.
+- 두 경우 모두 **재시도 없음**(요청 1회), transcript의 `<synthetic>` 행: `error:"rate_limit"`, `apiErrorStatus:429`, `content[0].text == "You've hit your 5-hour limit · resets 3:33pm (Asia/Seoul)"`(자동 이어가기 켠 경우에도 이 글이 남는다).
+
+**(3) 공개 이슈/문서**: 웹 검색은 하지 않았다(번들 JS 조립 코드와 loopback 재현으로 문구·위치가 확정돼 불필요하다고 판단).
+
+**CLAUDE_LIMIT_RE 보정**(근거 정리):
+- 유지(번들 확정): `you've hit your`, `you've reached your`, `you're out of (extra )?usage`, `out of usage credits`, `your org is out of usage`, `usage limit reached`, `credit balance (is )?too low`(실측), `spend limit reached`(실측).
+- 추가(번들 확정): `requires usage credits`, `your seat type doesn't include usage`, `your usage allocation has been disabled`, `your group's usage limit is set to`.
+- 제거(근거 없음): `weekly usage limit`(번들 문구는 `you have reached your weekly usage limit`=lower-priority 모드 종료 안내이지 오류 블록이 아님), `monthly spend limit`·`shared budget`(`you've hit your …`로 이미 포함),
+  `budget limit reached`(CLI `--max-budget-usd` 종료 문구이지 계정 한도가 아님).
+- 위치 확정: 구독 한도는 `⎿  You've hit your …`(자동 이어가기 끔) 또는 `● Usage limit reached · continuing automatically …`(기본). 앞의 것은 기존 `⎿`-시작 규칙으로 잡힌다. 기본값 쪽(`●`, `API Error` 아님)은 아래 결정 필요 때문에 **잡지 않는다**.
+
+### 5.D 결정 필요 / 남은 일
+1. **자동 이어가기(기본) 화면 `● Usage limit reached · continuing automatically at …`을 'limit'로 볼지**: claude가 reset 시각에 스스로 이어 가므로 step을 즉시 실패시키면 불필요하게 포기하는 것일 수 있고, 두면 step이 reset(최대 5시간)까지 working/idle로 대기한다.
+   선택지: (a) 지금처럼 두기(추천: 사용자 설정·reset까지의 시간에 따라 달라 정책 결정 필요), (b) 알림만 한 번 주고 step은 계속 대기, (c) limit으로 보고 step 실패.
+2. 5.B의 plugin 경로 실사용 확인(격리 환경 plugin 멈춤 원인) — 실제 hctrl이 띄운 1.x 창에서 한 번 확인 필요.
+3. 한도 대화상자(`What do you want to do?`)가 herdr에서 blocked로 보이는지 — 확인 못 함.

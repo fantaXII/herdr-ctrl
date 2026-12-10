@@ -130,6 +130,7 @@ def _release_claude_wait(project: Project, h, pane, name: str, status, now: floa
         from .runner import classify_llm_error
         if screen is not None and classify_llm_error(screen) is None:
             llmwait.finish(project, name, llmwait.CLAUDE, now)
+            llmwait.forget_limit(project, name)  # it recovered: an older limit-like retry reason says nothing about the next error
             return
     llmwait.clear(project, name, llmwait.CLAUDE)
 
@@ -171,6 +172,9 @@ def sample(project: Project, cfg, h, state, now: float | None = None, force: boo
                 if retry is None:
                     llmwait.hold(project, m.name, now)  # Claude Code hides the line while it really retries (hctrl's entries are not touched)
                 else:  # Claude Code retries by itself: shown by the hc tab, never acted on
+                    from .runner import claude_limit_retry
+                    if claude_limit_retry(retry[3]):  # `5-hour limit reached`: the final line will not say so (see llmwait.remember_limit)
+                        llmwait.remember_limit(project, m.name, retry[3], now)
                     llmwait.safe_set(project, m.name, llmwait.CLAUDE, now + retry[0], retry[1], retry[2], retry[3], now=now)
                 if e.get("status") != "working" or cur != e.get("hash") or cur is None:
                     e = {"status": "working", "hash": cur, "last_change": now, "sampled": now, "notified": False,

@@ -11,6 +11,8 @@ from herdr_ctl import ocadapter as oa
 from herdr_ctl import runner as rn
 from herdr_ctl.orchresume import claude_screen_error
 from herdr_ctl.up import up
+from test_ocadapter import fake_opencode  # noqa: F401
+from test_unattended import actx, cli_env  # noqa: F401
 
 BOX = "─" * 60
 
@@ -238,3 +240,195 @@ def test_agy_status_blocked_over_a_dialog_still_works(agyrun):
     assert r._status("a1") == "blocked"
     show(ctx, AGY_DONE)
     assert r._status("a1") == "idle"
+
+
+# ================================================================== docs/cli-gap-probe.md §5 (A: claude 5-hour limit, B: opencode 1.x quota retry, C: subscription text)
+from conftest import make_project as _mp  # noqa: E402
+from herdr_ctl import llmwait  # noqa: E402
+from herdr_ctl import orchresume  # noqa: E402
+
+SUB_LIMIT = "  ⎿  You've hit your 5-hour limit · resets 3:34pm (Asia/Seoul)"  # measured: Claude Max, autoContinueAtUsageLimit off
+SUB_AUTO = "● Usage limit reached · continuing automatically at 3:33pm · esc to cancel"  # measured: the default (auto-continue on)
+
+
+@pytest.mark.parametrize("line", [
+    SUB_LIMIT,
+    "  ⎿  You've hit your weekly limit · resets Dec 13, 1:20pm (Asia/Seoul)",
+    "  ⎿  You've hit your Opus limit · resets 3pm",
+    "  ⎿  You've hit your monthly spend limit · raise it at https://x",
+    "  ⎿  You're out of usage credits · resets 3pm",
+    "  ⎿  Your org is out of usage · contact your admin",
+    "  ⎿  Your seat type doesn't include usage credits",
+])
+def test_subscription_limit_texts_are_limits(line):
+    assert claude_screen_error(claude_screen(line))[0] == "limit"
+    assert rn.classify_llm_error(claude_screen(line))[0] == "limit"
+
+
+def test_subscription_default_auto_continue_line_is_left_alone():
+    # `● Usage limit reached · continuing automatically …`: Claude Code waits and goes on by itself (decision pending, docs §5.C)
+    assert claude_screen_error(claude_screen(SUB_AUTO)) is None
+
+
+@pytest.mark.parametrize("line", ["  ⎿  Weekly usage limit reached in the log file", "● Budget limit reached ($5.00)"])
+def test_patterns_without_a_source_are_gone(line):
+    assert claude_screen_error(claude_screen(line)) is None
+
+
+def test_limit_retry_reasons():
+    for r in ("5-hour limit reached", "429 spend limit reached (daily; resets 2026-12-11 00:00 UTC)", "weekly limit reached"):
+        assert rn.claude_limit_retry(r), r
+    for r in ("429 Number of request tokens has exceeded your per-minute rate limit", "529 Overloaded", "Rate limit reached for requests", ""):
+        assert not rn.claude_limit_retry(r), r
+
+
+def test_limit_seen_is_remembered_and_forgotten(tmp_path):
+    proj = _mp(tmp_path)
+    t = time.time()
+    assert llmwait.limit_seen(proj, "x1", 0) is None
+    llmwait.remember_limit(proj, "x1", "5-hour limit reached", t)
+    assert llmwait.limit_seen(proj, "x1", t - 1, t + 10) == "5-hour limit reached"
+    assert llmwait.limit_seen(proj, "x1", t + 1, t + 10) is None  # older than the turn asked about
+    assert llmwait.limit_seen(proj, "x1", 0, t + llmwait.LIMIT_SEEN_S + 1) is None  # too old
+    assert llmwait.limit_seen(proj, "other", 0, t) is None
+    llmwait.forget_limit(proj, "x1")
+    assert llmwait.limit_seen(proj, "x1", 0, t) is None
+
+
+def test_final_429_becomes_a_limit_only_after_a_limit_retry(tmp_path):
+    proj = _mp(tmp_path)
+    t = time.time()
+    final = "API Error: Request rejected (429) · Rate limited"  # measured: the line that is left after 10 retries of the 5-hour banner
+    assert rn.claude_limit_after_retries(proj, "x1", final, t - 5) is None  # a plain rate limit stays a retry
+    llmwait.remember_limit(proj, "x1", "5-hour limit reached", t)
+    assert rn.claude_limit_after_retries(proj, "x1", final, t - 5) == "5-hour limit reached"
+    assert rn.claude_limit_after_retries(proj, "x1", "API Error: 529 Overloaded", t - 5) is None  # only 429s
+
+
+def test_progress_remembers_the_5_hour_banner_and_the_final_line_is_then_a_limit(actx):
+    from herdr_ctl import progress
+    from test_llm_progress import screen
+    actx.h.agents["x1"].status = "working"
+    now = time.time()
+    screen(actx).output = "✻ 5-hour limit reached · Retrying in 2s (1:52pm) · attempt 5/10\n"  # measured
+    progress.sample(actx.project, actx.cfg, actx.h, actx.state, now=now)
+    assert llmwait.limit_seen(actx.project, "x1", now - 1) == "5-hour limit reached"
+    # a plain rate-limit banner is not remembered
+    llmwait.forget_limit(actx.project, "x1")
+    screen(actx).output = "✻ 429 Number of request tokens has exceeded your per-minute rate limit · Retrying in 6s · attempt 6/10\n"
+    progress.sample(actx.project, actx.cfg, actx.h, actx.state, now=now + 40, force=True)
+    assert llmwait.limit_seen(actx.project, "x1", now - 1) is None
+
+
+def test_work_agent_final_429_after_5_hour_banner_fails_the_step_as_a_limit(actx, monkeypatch):
+    from test_llm_progress import erring, run_one
+    monkeypatch.setenv("HC_LLM_RETRY_S", "0.05")
+    monkeypatch.setenv("HC_SETTLE_S", "0")
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    erring(actx, line="● API Error: Request rejected (429) · Rate limited", then_ok_on=99)
+    llmwait.remember_limit(actx.project, "x1", "5-hour limit reached", time.time())
+    rec = run_one(actx)
+    s = rec["steps"][0]
+    assert rec["status"] == "failed" and s["error"].startswith(rn.LLM_LIMIT_MSG) and "5-hour limit reached" in s["error"], s
+    assert not s.get("llm_resumes")
+
+
+def test_work_agent_final_429_without_a_limit_banner_is_still_resumed(actx, monkeypatch):
+    from test_llm_progress import erring, run_one
+    monkeypatch.setenv("HC_LLM_RETRY_S", "0.05")
+    monkeypatch.setenv("HC_SETTLE_S", "0")
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    erring(actx, line="● API Error: Request rejected (429) · Rate limited", then_ok_on=2)
+    rec = run_one(actx)
+    assert rec["status"] == "done" and len(rec["steps"][0]["llm_resumes"]) == 1
+
+
+# ------------------------------------------------------------------ B: opencode 1.x retries `insufficient_quota` without end
+QUOTA_MSG = "You exceeded your current quota, please check your plan and billing details."  # measured (TUI + plugin observe())
+
+
+def put(ctx, events):
+    ad = oa.OpenCodeV1()
+    p = ad.llm_path(ctx.project, "o1")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"events": events}))
+    return ad
+
+
+def test_quota_retry_record_rules(occtx):
+    now = time.time()
+    retry = {"type": "retry", "attempt": 4, "message": QUOTA_MSG}
+    ad = put(occtx, [{"ts": now, **retry}])
+    assert ad.quota_retry(occtx.project, "o1", now - 5) == QUOTA_MSG
+    assert ad.quota_retry(occtx.project, "o1", now + 5) is None  # from before the prompt
+    put(occtx, [{"ts": now, "type": "retry", "attempt": 1, "message": "Rate limit reached for requests"}])
+    assert ad.quota_retry(occtx.project, "o1", now - 5) is None  # a plain rate limit retries on its own
+    put(occtx, [{"ts": now, **retry}, {"ts": now + 1, "type": "interrupted"}])
+    assert ad.quota_retry(occtx.project, "o1", now - 5) is None  # it ended
+    put(occtx, [{"ts": now, **retry}, {"ts": now + 1, "type": "done"}])
+    assert ad.quota_retry(occtx.project, "o1", now - 5) is None
+    put(occtx, [{"ts": now, "type": "error", "name": "APIError", "message": QUOTA_MSG}, {"ts": now + 1, **retry}])
+    assert ad.quota_retry(occtx.project, "o1", now - 5) == QUOTA_MSG
+    assert ad.quota_retry(occtx.project, "nobody", 0) is None
+
+
+def test_work_agent_quota_retry_stops_the_step_and_sends_esc(tmp_path, monkeypatch, fake_opencode):
+    from test_llm_blocked import audit, make as make_oc, run_one as run_oc
+    monkeypatch.setenv("HC_QUOTA_POLL_S", "0.05")
+    monkeypatch.setenv("HC_LLM_RETRY_S", "0.05")
+    monkeypatch.setenv("HC_SETTLE_S", "0")
+    ctx, _ = make_oc(tmp_path, monkeypatch, fake_opencode, 1, "off")
+
+    def turn(agent, text):  # the TUI retries the quota 429 for ever: working until the user (hctrl) presses Esc
+        put(ctx, [{"ts": time.time(), "type": "retry", "attempt": 2, "message": QUOTA_MSG}])
+        end = time.time() + 5
+        while time.time() < end and "esc" not in agent.keys:
+            time.sleep(0.02)
+        return "idle"
+    ctx.h.on_prompt["o1"] = turn
+    rec = run_oc(ctx)
+    s = rec["steps"][0]
+    assert rec["status"] == "failed" and s["error"].startswith(rn.LLM_LIMIT_MSG) and "exceeded your current quota" in s["error"], s
+    assert "esc" in ctx.h.agents["o1"].keys
+    assert [r for r in audit(ctx) if r["event"] == "llm_limit"]
+    assert any("LLM 사용 한도" in str(n) for n in ctx.h.notifications)
+    assert len(ctx.h.agents["o1"].prompts) == 1  # never resumed
+
+
+def test_work_agent_without_quota_retry_is_untouched(tmp_path, monkeypatch, fake_opencode):
+    from test_llm_blocked import make as make_oc, run_one as run_oc
+    monkeypatch.setenv("HC_QUOTA_POLL_S", "0.05")
+    monkeypatch.setenv("HC_SETTLE_S", "0")
+    ctx, _ = make_oc(tmp_path, monkeypatch, fake_opencode, 1, "off")
+
+    def turn(agent, text):
+        put(ctx, [{"ts": time.time(), "type": "retry", "attempt": 1, "message": "Rate limit reached for requests"}])
+        time.sleep(0.3)
+        from conftest import OUT_RE
+        import pathlib
+        m = OUT_RE.search(text)
+        if m:
+            pathlib.Path(m.group(1)).write_text("결과\n")
+        return "idle"
+    ctx.h.on_prompt["o1"] = turn
+    run_oc(ctx)
+    assert "esc" not in ctx.h.agents["o1"].keys
+
+
+def test_orchestrator_quota_retry_is_told_once_and_never_interrupted(tmp_path, monkeypatch, fake_opencode):
+    from test_llm_blocked import make as make_oc
+    ctx, _ = make_oc(tmp_path, monkeypatch, fake_opencode, 1, "off")
+    o = ctx.cfg.member("o1")
+    r = orchresume.OrchResumer(ctx.project, ctx.h)
+    s, said, now = {}, [], time.time()
+    put(ctx, [{"ts": now, "type": "retry", "attempt": 3, "message": QUOTA_MSG}])
+    for k in range(3):
+        r._quota_stuck(ctx, o, s, {"agent": "o1", "tab": "T"}, now + k, said)
+    assert len(said) == 1 and rn.LLM_LIMIT_MSG in said[0] and len([n for n in ctx.h.notifications if "LLM 사용 한도" in str(n)]) == 1
+    assert "esc" not in ctx.h.agents["o1"].keys
+    put(ctx, [{"ts": now, "type": "retry", "attempt": 3, "message": QUOTA_MSG}, {"ts": now + 5, "type": "done"}])
+    r._quota_stuck(ctx, o, s, {"agent": "o1", "tab": "T"}, now + 6, said)
+    assert s["quota_told"] is False  # the next stretch is told again
+    put(ctx, [{"ts": now + 9, "type": "retry", "attempt": 1, "message": QUOTA_MSG}])
+    r._quota_stuck(ctx, o, s, {"agent": "o1", "tab": "T"}, now + 10, said)
+    assert len(said) == 2

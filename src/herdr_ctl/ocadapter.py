@@ -184,6 +184,18 @@ class _AdapterBase:
             return "retry", reason
         return None
 
+    def quota_retry(self, project: Project, name: str, since: float) -> str | None:
+        """The quota / credit message while opencode 1.x retries it without end (a `insufficient_quota` 429 is no error there:
+        the agent stays `working` and the plugin only records `retry` events with that message), else None. True only while the
+        newest record at or after `since` is such a retry: any later error / done / interrupted ends it."""
+        rec = read_json(self.llm_path(project, name))
+        events = [e for e in (rec.get("events") if isinstance(rec, dict) else None) or []
+                  if isinstance(e, dict) and e.get("ts", 0) >= since and e.get("type") in ("retry", "error", "interrupted", "stall", "done")]
+        if not events or events[-1].get("type") != "retry":
+            return None
+        msg = str(events[-1].get("message") or "")
+        return msg if QUOTA_MSG_RE.search(msg) else None
+
     def _newest(self, project: Project, name: str, since: float) -> dict:
         rec = read_json(self.llm_path(project, name))
         events = [e for e in (rec.get("events") if isinstance(rec, dict) else None) or []

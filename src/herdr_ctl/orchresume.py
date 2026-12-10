@@ -307,6 +307,11 @@ class OrchResumer:
             line = screen_limit(screen)
             return None if line is None else ("limit", line, screen, None)
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
+        if hit is not None and hit[0] == "retry" and (o.kind or "claude") == "claude":
+            from .runner import claude_limit_after_retries
+            seen = claude_limit_after_retries(ctx.project, o.name, hit[1], s["since"])  # `5-hour limit reached · Retrying` ended as a plain 429
+            if seen:
+                hit = ("limit", f"{seen} → {hit[1]}")
         return None if hit is None else (hit[0], hit[1], screen, None)
 
     def _why_none(self, ctx, o, a, status, s) -> tuple[str, float | None, dict] | None:
@@ -412,6 +417,8 @@ class OrchResumer:
                                    "consumed_ts": self._handled_ts(o.name), "consumed_flag": False}
         who = {"agent": o.name, "tab": tab.name}
         if status == "working":  # it is going: the error (if any) is over, a pending resume is moot
+            if o.kind == "opencode":
+                self._quota_stuck(ctx, o, s, who, now, said)
             w = s["pending"] or s.get("settle")
             self._consume(s)  # someone else got it going
             if s.get("status") != "working":
@@ -538,6 +545,22 @@ class OrchResumer:
         ua.audit(self.project, "llm_retry", who, role="orchestrator", n=s[count], streak=s[count], reason=reason[:200], wait_s=interval, **self._consumed(p))
         said.append(f"[hctrl watch] orchestrator '{o.name}': {what}{'으로' if think else '로'} 멈춰 이어서 하라고 지시했습니다 "
                     f"({s[count]}/{limit}회, {interval:g}초 대기): {reason[:100]}")
+
+    def _quota_stuck(self, ctx, o, s: dict, who: dict, now: float, said: list[str]) -> None:
+        """An opencode 1.x orchestrator that retries a quota 429 without end stays `working` (docs/cli-gap-probe.md 5.B): tell the
+        user once per such stretch. No Esc: the orchestrator is the user's conversation."""
+        from . import unattended as ua
+        from .ocadapter import adapter_for
+        from .runner import LLM_LIMIT_MSG
+        ad = adapter_for(ctx.project)
+        msg = ad.quota_retry(ctx.project, o.name, now - LOOKBACK_S) if ad is not None and hasattr(ad, "quota_retry") else None
+        if msg is None:
+            s["quota_told"] = False  # the retries ended: the next stretch is told again
+        elif not s.get("quota_told"):
+            s["quota_told"] = True
+            ua.audit(self.project, "llm_limit", who, role="orchestrator", reason=msg[:200])
+            self.h.notify("LLM 사용 한도", f"orchestrator '{o.name}': {msg[:160]} — 사용자 확인이 필요합니다 (끝없이 재시도 중)")
+            said.append(f"[hctrl watch] orchestrator '{o.name}': {LLM_LIMIT_MSG} ({msg[:100]})")
 
     def _got_going(self, o, s: dict, now: float) -> None:
         """A turn ended normally after our last resume: both counts start again. Display only: an LLM error run is shown as

@@ -130,6 +130,52 @@ def finish(project: Project, name: str, source: str, now: float | None = None) -
         pass
 
 
+# ---- the last limit-like reason Claude Code showed while retrying (display state above never keeps it: the entry is dropped when
+# the retries end). `5-hour limit reached · Retrying in 4s` ends as a plain `API Error: Request rejected (429) · Rate limited`
+# (docs/cli-gap-probe.md 5.A): what was seen during the retries is the only trace of why. Never raises.
+LIMIT_SEEN_S = 900.0
+
+
+def _seen_path(project: Project):
+    return project.secure_dir / "llm-limit-seen.json"
+
+
+def remember_limit(project: Project, name: str, reason: str, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    try:
+        with _lock(project):
+            d = read_json(_seen_path(project))
+            d = {k: v for k, v in (d if isinstance(d, dict) else {}).items()
+                 if isinstance(v, dict) and now - float(v.get("at", 0)) <= LIMIT_SEEN_S}
+            d[name] = {"reason": " ".join((reason or "").split())[:REASON_MAX], "at": now}
+            write_json(_seen_path(project), d)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def limit_seen(project: Project, name: str, since: float, now: float | None = None) -> str | None:
+    """The limit-like retry reason noted for `name` at or after `since` (and within LIMIT_SEEN_S), else None."""
+    now = time.time() if now is None else now
+    try:
+        e = (read_json(_seen_path(project)) or {}).get(name)
+        if isinstance(e, dict) and float(e["at"]) >= since and now - float(e["at"]) <= LIMIT_SEEN_S:
+            return str(e.get("reason") or "")
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        pass
+    return None
+
+
+def forget_limit(project: Project, name: str) -> None:
+    try:
+        with _lock(project):
+            d = read_json(_seen_path(project))
+            if isinstance(d, dict) and name in d:
+                d.pop(name)
+                write_json(_seen_path(project), d)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
 def hold(project: Project, name: str, now: float | None = None) -> None:
     """The claude retry line is not on the screen: keep the entry (Claude Code hides it while it really retries) until it
     has not been seen for HOLD_S, then finish it."""

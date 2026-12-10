@@ -6,6 +6,7 @@ import re
 import shlex
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -103,8 +104,25 @@ LLM_LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient
 # from the binary's strings). Only counted inside a block Claude Code marks as an error, never in text an agent printed: a `⎿` line
 # (starts with it) or an `API Error` block (anywhere in it). A plain `Request rejected (429)` / `Rate limited` is a retry, not a limit.
 CLAUDE_LIMIT_RE = re.compile(r"credit balance (is )?too low|spend limit reached|you've hit your|you've reached your|you're out of (extra )?usage|"
-                             r"out of usage credits|your org is out of usage|usage limit reached|weekly usage limit|monthly spend limit|"
-                             r"shared budget|budget limit reached", re.I)
+                             r"out of usage credits|your org is out of usage|usage limit reached|requires usage credits|"
+                             r"your seat type doesn't include usage|your usage allocation has been disabled|your group's usage limit is set to", re.I)
+# The retry line of a limit that the final line will not name: `5-hour limit reached · Retrying in 2s (1:52pm) · attempt 5/10` is
+# followed by `API Error: Request rejected (429) · Rate limited` (API-key mode with unified-rejected headers, measured). A plain
+# `rate limit` is no limit: the name must be a plan / spend one.
+CLAUDE_LIMIT_RETRY_RE = re.compile(r"(5-hour|weekly|opus|sonnet|fable|usage|spend|monthly|credit)[\w\s'-]*limit reached", re.I)
+
+
+def claude_limit_retry(reason: str) -> bool:
+    return bool(CLAUDE_LIMIT_RETRY_RE.search(reason or "") or CLAUDE_LIMIT_RE.search(reason or ""))
+
+
+def claude_limit_after_retries(project, name: str, line: str, since: float) -> str | None:
+    """`line` is a final `API Error … (429)` of a Claude Code agent: the limit-like reason seen while it retried, when there was
+    one (then this is the limit after all), else None. A final 429 that was only ever a rate limit stays a retry."""
+    from . import llmwait
+    if not re.search(r"\b429\b", line or ""):
+        return None
+    return llmwait.limit_seen(project, name, since)
 
 
 def claude_limit(marker: str, body: str) -> bool:
@@ -127,6 +145,11 @@ LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more
 
 ABORTED_MSG = "사용자가 중단(Esc)한 것으로 보여 자동 재개하지 않습니다"
 NORESULT_MAX = 2  # per step: "continue" requests to an agent whose turn ended without a result file (no LLM error seen)
+
+
+def quota_poll_s() -> float:
+    """How often a waiting step looks for a quota message in an opencode 1.x record. Env HC_QUOTA_POLL_S (tests)."""
+    return float(os.environ.get("HC_QUOTA_POLL_S", 5.0))
 
 
 def noresult_max() -> int:
@@ -561,8 +584,12 @@ class Runner:
         if refused:
             return False, refused
         try:
-            res = self.h.agent_prompt(name, text, wait=True, timeout_ms=timeout_ms)
+            with self._quota_guard(name):
+                res = self.h.agent_prompt(name, text, wait=True, timeout_ms=timeout_ms)
         except HerdrError as e:
+            limit = self._quota_final(name)
+            if limit:
+                return False, limit
             if e.code == "agent_blocked":
                 if step is not None and (self._llm_blocked(step, name, llm_since) is not None
                                          or self._stale_blocked(name, wait=False)):
@@ -598,7 +625,61 @@ class Runner:
             if st == "ok":
                 return False, None
             return (True, None) if st == "blocked" else (False, (st, err))
+        limit = self._quota_final(name)
+        if limit:
+            return False, limit
         return (res.get("agent") or {}).get("agent_status") == "blocked", None
+
+    def _quota_guard(self, name: str):
+        """While the turn is awaited (one blocking herdr call): an opencode 1.x agent that retries a quota 429 without end shows
+        `working` for ever and records nothing but `retry` events (docs/cli-gap-probe.md 5.B). A helper thread reads that record
+        every QUOTA_POLL_S (one small file); on a hit it notes the message and sends Esc, which ends the turn and so the wait."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def guard():
+            from .ocadapter import adapter_for
+            m = self.ctx.cfg.member(name)
+            ad = adapter_for(self.project) if m is not None and m.kind == "opencode" else None
+            if ad is None or not hasattr(ad, "quota_retry"):
+                yield
+                return
+            since, stop = time.time() - 5, threading.Event()
+            self._quota_msg = None
+
+            def watch():
+                while not stop.wait(quota_poll_s()):
+                    try:
+                        msg = ad.quota_retry(self.project, name, since)
+                    except Exception:  # a watcher must never break the wait
+                        continue
+                    if msg:
+                        self._quota_msg = msg
+                        try:
+                            _interrupt(self.ctx, name)
+                        except Exception:
+                            pass
+                        return
+            t = threading.Thread(target=watch, name=f"quota-{name}", daemon=True)
+            t.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                t.join(timeout=5)
+        return guard()
+
+    def _quota_final(self, name: str) -> tuple[str, str] | None:
+        """The (status, error) of the step when _quota_guard saw a quota message (once), else None."""
+        msg = getattr(self, "_quota_msg", None)
+        if not msg:
+            return None
+        self._quota_msg = None
+        self.no_retry = True
+        tab = self.ctx.cfg.tab_of(name)
+        ua.audit(self.project, "llm_limit", {"agent": name, "tab": tab.name if tab else "?"}, reason=msg[:200])
+        self._notify("LLM 사용 한도", f"agent '{name}': {msg[:160]} — 사용자 확인이 필요합니다")
+        return "failed", f"{LLM_LIMIT_MSG}: {msg[:160]}"
 
     # ------------------------------------------------------ unattended mode
     def _set_question(self, step: dict, qid: str | None) -> None:
@@ -987,6 +1068,10 @@ class Runner:
                 hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
             if hit is None:
                 return None
+            if hit[0] == "retry" and m is not None and (m.kind or "claude") == "claude":
+                seen = claude_limit_after_retries(self.project, name, hit[1], since)
+                if seen:
+                    hit = ("limit", f"{seen} → {hit[1]}")
         kind, reason = hit
         who = {"agent": name, "tab": tab.name if tab else "?"}
         if kind == STALE:
