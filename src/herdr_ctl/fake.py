@@ -384,7 +384,29 @@ class FakeHerdr:
         self.worktrees[wid] = {"branch": branch, "base": base, "path": path}
         return res
 
+    def worktree_open(self, cwd, path, label):
+        """Like herdr 0.9.5: the worktree outlives its workspace; a workspace already on the folder (even a plain
+        one) is relabelled, becomes the worktree's, and answers with its active (here: newest) tab."""
+        real = os.path.realpath(path)
+        old = next((k for k, v in self.worktrees.items() if os.path.realpath(v["path"]) == real), None)
+        if old is None:
+            raise HerdrError("worktree_not_found", "worktree path not found")
+        self.calls.append(("worktree_open", label))
+        wid = next((w["workspace_id"] for w in self.workspaces.values() if os.path.realpath(w["cwd"]) == real), None)
+        if wid is None:
+            res = {**self.workspace_create(path, label), "already_open": False}
+            wid = res["workspace"]["workspace_id"]
+        else:
+            self.workspaces[wid]["label"] = label
+            tab = self.tab_list(wid)[-1]
+            pane = next(p for p in self.pane_list(wid) if p["tab_id"] == tab["tab_id"])
+            res = {"workspace": dict(self.workspaces[wid]), "tab": tab, "root_pane": pane, "already_open": True}
+        self.worktrees[wid] = self.worktrees.pop(old)
+        return res
+
     def worktree_remove(self, workspace_id, force=False):
+        if workspace_id in self.workspaces and workspace_id not in self.worktrees:
+            raise HerdrError("not_linked_worktree", "workspace is not a Herdr-managed worktree checkout")
         wt = self.worktrees.pop(workspace_id, None)
         if self.git_worktrees and wt:
             r = subprocess.run(["git", "-C", wt["path"], "worktree", "remove", *(["--force"] if force else []),

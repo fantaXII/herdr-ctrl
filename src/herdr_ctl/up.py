@@ -177,7 +177,12 @@ def ensure_tab_workspace(ctx: Ctx, tab: TabCfg, main_wid: str, report: UpReport)
         return wt["workspace_id"]
     if wt and wt.get("branch") == tab.worktree["branch"] and wt.get("cwd") and Path(wt["cwd"]).is_dir():
         # `hctrl down` without --remove-worktree closed the workspace but kept the worktree: reopen it.
-        res = h.workspace_create(wt["cwd"], tab.name)
+        try:
+            res = h.worktree_open(str(ctx.project.root), wt["cwd"], tab.name)
+        except HerdrError as e:  # a herdr without `worktree open`, a folder git no longer lists, ...: the tab still opens
+            res = h.workspace_create(wt["cwd"], tab.name)
+            report.notes.append(f"⚠ {tab.name}: herdr worktree open 실패({e.code}). 일반 workspace로 열었습니다 — "
+                                f"사이드바 worktree 표시가 없고 hctrl의 worktree 정리가 실패할 수 있습니다")
         how = "다시 열기"
     else:
         base = tab.worktree.get("base") or git_branch(ctx.project.root)
@@ -188,13 +193,14 @@ def ensure_tab_workspace(ctx: Ctx, tab: TabCfg, main_wid: str, report: UpReport)
     wid = ws.get("workspace_id") or root_pane.get("workspace_id")
     if not wid:
         raise HerdrError("worktree_failed", f"unexpected worktree response: {res}")
-    cwd = root_pane.get("cwd") or ws.get("cwd")
+    # reopened: the folder we asked for (an already open workspace answers with its active pane, which may be elsewhere)
+    cwd = wt["cwd"] if how == "다시 열기" else root_pane.get("cwd") or ws.get("cwd")
     rec = {"workspace_id": wid, "cwd": cwd, "branch": tab.worktree["branch"]}
     base = (wt or {}).get("base") if how == "다시 열기" else base
     if base:
         rec["base"] = base  # what "merged?" is checked against when the tab is cleaned up
     st["worktrees"][tab.name] = rec
-    if res.get("tab"):
+    if res.get("tab") and not res.get("already_open"):  # already open: that tab is someone's, leave it alone
         h.tab_rename(res["tab"]["tab_id"], tab.display + mode_tag(ctx, tab))
         st["tabs"][tab.name] = {"tab_id": res["tab"]["tab_id"], "workspace_id": wid}
     report.created_tabs.append(f"{tab.name} (worktree {tab.worktree['branch']} {how})")

@@ -211,6 +211,51 @@ def test_reopen_existing_worktree_after_down(tmp_path):
     new = ctx.state["worktrees"]["X"]
     assert new["workspace_id"] != wt["workspace_id"] and new["cwd"] == wt["cwd"]
     assert [t["label"] for t in ctx.h.tab_list(new["workspace_id"])] == ["X", "X-build"]
+    # reopened as a worktree workspace (not a plain one): herdr knows it, so it can remove it
+    assert ("worktree_open", "X") in ctx.h.calls and new["workspace_id"] in ctx.h.worktrees
+    ctx.h.worktree_remove(new["workspace_id"])
+
+
+def test_reopen_falls_back_to_plain_workspace_when_worktree_open_fails(tmp_path, monkeypatch):
+    p = make_project(tmp_path, WT)
+    (p.root / ".git").mkdir()
+    ctx = make_ctx(p)
+    up(ctx, start_watch=False)
+    wt = dict(ctx.state["worktrees"]["X"])
+    os.makedirs(wt["cwd"], exist_ok=True)
+    down(ctx, "X")
+    ctx.h.workspace_close(wt["workspace_id"])
+
+    def fail(*a):
+        raise HerdrError("cli_failed", "herdr worktree commands: ...")
+
+    monkeypatch.setattr(ctx.h, "worktree_open", fail)
+    report = up(ctx, start_watch=False)
+    new = ctx.state["worktrees"]["X"]
+    assert new["workspace_id"] != wt["workspace_id"] and new["cwd"] == wt["cwd"]
+    assert new["workspace_id"] not in ctx.h.worktrees  # plain workspace
+    assert [t["label"] for t in ctx.h.tab_list(new["workspace_id"])] == ["X", "X-build"]
+    [warning] = [ln for ln in report.lines() if "worktree open" in ln]
+    assert "cli_failed" in warning and "사이드바 worktree 표시가 없고" in warning and "정리가 실패할 수" in warning
+
+
+def test_reopen_leaves_tabs_of_an_already_open_worktree_workspace(tmp_path):
+    p = make_project(tmp_path, WT)
+    (p.root / ".git").mkdir()
+    ctx = make_ctx(p)
+    up(ctx, start_watch=False)
+    wt = dict(ctx.state["worktrees"]["X"])
+    os.makedirs(wt["cwd"], exist_ok=True)
+    down(ctx, "X")
+    ctx.h.workspace_close(wt["workspace_id"])
+    # someone opened the folder by hand, with a tab of their own that is now in another folder
+    mine = ctx.h.workspace_create(wt["cwd"], "mine")["workspace"]["workspace_id"]
+    ctx.h.tab_create(mine, "notes", str(tmp_path))
+    up(ctx, start_watch=False)
+    new = ctx.state["worktrees"]["X"]
+    assert new["workspace_id"] == mine and new["cwd"] == wt["cwd"]  # adopted; not the active pane's folder
+    assert [t["label"] for t in ctx.h.tab_list(mine)] == ["1", "notes", "X", "X-build"]  # theirs untouched
+    assert mine in ctx.h.worktrees
 
 
 def test_worktree_branch_change_creates_new_worktree(tmp_path):

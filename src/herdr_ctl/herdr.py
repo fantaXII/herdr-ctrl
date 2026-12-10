@@ -401,6 +401,12 @@ class Herdr:
             args += ["--base", base]
         return self.call(*args)
 
+    def worktree_open(self, cwd: str, path: str, label: str) -> dict:
+        """Open an existing worktree as a worktree workspace (`workspace create` on its folder makes a plain one:
+        no sidebar mark, and `worktree remove` refuses it). `already_open` true: a workspace was already on it, and
+        `tab`/`root_pane` are then that workspace's ACTIVE ones, not new ones (herdr 0.9.5)."""
+        return self.call("worktree", "open", "--cwd", cwd, "--path", path, "--label", label, "--no-focus")
+
     def worktree_remove(self, workspace_id: str, force: bool = False) -> None:
         args = ["worktree", "remove", "--workspace", workspace_id]
         if force:
