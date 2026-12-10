@@ -68,3 +68,22 @@ hctrl 알림도 같은 `user`(`"text": "[hctrl] 'w1'가 새 설정으로 재시�
 ## 6. 재현에 쓴 것
 
 `/tmp/hcm`(삭제함)의 `fake_llm2.py`(위 규칙), `bin-e <시나리오> <포트> <명령>`(`env -i` 래퍼, guard `PYTHONPATH`), `hctrl --project … up --no-watch` / `run one --detach` / `watch` / `ask T "…[[OVERFLOW]]"`, claude 준비는 j0057 문서의 `.claude.json` 방식(가짜 키 승인, 폴더 신뢰), `herdr integration install claude|opencode`(분리 HOME).
+
+## 7. hook 실측 (실측 4: 무인 모드 권한 hook의 PYTHONPATH)
+
+측정일: 2026-12-10, commit 09c5862 기준(작업 트리 소스, 코드 변경 없음). 격리는 §0과 같고 상태 guard만 바꿨다: `PYTHONPATH`가 아니라 격리 HOME의 **`usercustomize.py`**가 `HCQ_STATE`를 읽어 `STATE_HOME_OVERRIDE`를 건다(그래야 상속 `PYTHONPATH`를 비워 둔 경우도 격리된다). 같은 `usercustomize`가 `*-hook` 인자로 뜬 파이썬마다 `{argv, 시작 시점의 PYTHONPATH, herdr_ctl.__file__, guard}`를 로그 파일에 남겨 hook 프로세스가 실제로 쓴 값을 증거로 삼았다. 가짜 모델(Anthropic + OpenAI 호환)은 사용자 글의 `[[BASH:<명령>]]`을 Bash 도구 호출로 바꾸고, 도구 결과 뒤에 결과 파일을 Write로 쓴다.
+
+| 확인 | claude | opencode 1.x |
+|---|---|---|
+| 무인 모드 `approve` + hook → 질문 생성(`hctrl pending`) | **확인함** (`q0001 [권한] … Bash: python3 -c "open('ran-allow.txt'…)"`) | **확인함** |
+| `hctrl answer <qid> allow` → 도구 실행 | **확인함** (`ran-allow.txt` 생김, 단계 done) | **확인함** (`ran-allow.txt`, done) |
+| `hctrl answer <qid> deny 사유` → 도구 거절 | **확인함** (`ran-deny.txt` 없음, 모델이 받은 결과 `[hctrl user] 실측: 거절`) | **확인함** (`ran-deny.txt` 없음, 결과 `The user rejected permission to use this specific tool call.`) |
+| hook이 작업 트리 소스를 씀 | **확인함** (`herdr_ctl` = `…/herdr-ctrl/src/herdr_ctl/__init__.py`; 시스템 파이썬에는 `herdr_ctl`이 설치돼 있지 않아 hook 명령의 `PYTHONPATH=`가 없으면 import 자체가 안 됨) | **확인함** (같음) |
+| 상속된 `PYTHONPATH` 유지 | **확인함** (pane에 `PYTHONPATH=…:/tmp/hcm/marker`를 물려 주면 hook 시작 때 `…/src:…/src:…/marker`) | **확인함** (같음) |
+| 상속된 `PYTHONPATH`가 비어 있을 때 | **확인함** (herdr 서버를 `PYTHONPATH` 없는 환경에서 먼저 띄움 → hook의 `PYTHONPATH`는 `…/src` 한 개, 끝에 `:` 없음, 동작) | **확인함** (같음) |
+| `.pyz`(`scripts/build_pyz.py`로 빌드한 배포 형태) | **확인함** (hook 명령 `PYTHONPATH=<pyz>${PYTHONPATH:+:$PYTHONPATH} python3 <pyz> … _perm-hook`, `herdr_ctl`=`<pyz>/herdr_ctl/__init__.py`, allow 동작) | **확인함** (`_oc-hook`, 같은 결과) |
+
+- 발견한 문제: **없음.** 수정한 코드 없음.
+- 부수 관찰(모두 문제 아님): claude는 허용된 Bash가 끝난 뒤 Write 도구 결과를 한 user 행으로 합쳐 보낸다(가짜 서버가 도구 결과 개수를 부분 단위로 세야 했음). opencode는 `permission.bash: ask`를 설정 파일에 두어야 `permission.asked`가 난다(기본은 허용).
+- 확인 못 한 것: opencode 2.x의 bridge가 부르는 `_oc-hook`(이번 범위 아님, bridge는 `PYTHONPATH`를 보존하는 `_clean_env`를 이미 쓴다), `hctrl update`로 pyz가 바뀌는 도중의 hook.
+- 부작용: `scripts/build_pyz.py`는 저장소의 `dist/hctrl.pyz`(git 무시 대상)를 직접 덮어쓴다(scratch 출력 옵션 없음). 실측 중 한 번 실행해 **기존 `dist/hctrl.pyz`가 현재 소스로 다시 빌드된 것으로 바뀌었다**(릴리스 산출물은 따로 만든다면 영향 없음).
