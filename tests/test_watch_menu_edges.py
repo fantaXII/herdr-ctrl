@@ -108,3 +108,54 @@ def test_unknown_key_never_touches_the_screen_or_runs_anything(project, monkeypa
     menu.handle("q")
     out = capsys.readouterr().out
     assert ran == [] and CLEAR not in out
+
+
+# ------------------------------------------------------------ running = recorded pane still live in herdr
+class _PaneHerdr:
+    def __init__(self, panes, fail=False):
+        self.panes, self.fail, self.calls = panes, fail, 0
+
+    def pane_list(self, workspace_id=None):
+        self.calls += 1
+        if self.fail:
+            raise W.HerdrError("cli_failed", "down")
+        return [{"pane_id": p} for p in self.panes]
+
+
+def _record(project, **panes):
+    st = W.State(project)
+    for name, pid in panes.items():
+        st["members"][name] = {"pane_id": pid}
+    st.save()
+
+
+def test_tab_closed_outside_hctrl_is_not_running(project, capsys):
+    # state.json still names X's panes, but herdr no longer has them (tab closed in herdr itself):
+    # the header must not say 실행 중 and [o] must offer to open it instead of refusing.
+    _record(project, x1="w1:p12", x2="w1:p13", y1="w1:p20")
+    ran = []
+    menu = W.Menu(project, run=lambda cmd: ran.append(cmd[cmd.index("--project") + 2:]) or 0,
+                  ask=lambda _p: "c", h=_PaneHerdr(["w1:p20"]))
+    running = {t["name"]: t["running"] for t in menu.tabs()}
+    assert running == {"X": False, "Y": True}
+    menu.target = "X"
+    menu.handle("o")
+    assert "이미 실행 중" not in capsys.readouterr().out
+    assert ran == [["tab", "reopen", "X"]]
+
+
+def test_herdr_unreachable_falls_back_to_state(project):
+    _record(project, x1="w1:p12")
+    menu = W.Menu(project, h=_PaneHerdr([], fail=True))
+    assert {t["name"]: t["running"] for t in menu.tabs()}["X"] is True
+
+
+def test_live_panes_cached_for_header_but_fresh_for_keys(project):
+    h = _PaneHerdr(["w1:p12"])
+    menu = W.Menu(project, h=h)
+    menu.tabs()
+    menu.tabs()
+    assert h.calls == 1
+    menu.target = "X"
+    menu._need_tab()
+    assert h.calls == 2

@@ -8,7 +8,7 @@ import shlex
 import sys
 import time
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .config import CONTROL_TAB, Config, Member, TabCfg, agent_args
@@ -84,6 +84,8 @@ def fingerprint(project: Project, m: Member) -> dict:
         fp["primary_agent"] = m.primary_agent  # absent when unset (same compatibility rule)
     if m.effort:
         fp["effort"] = m.effort  # absent when unset (same compatibility rule)
+    if m.fallback_model and m.kind == "claude":
+        fp["fallback_model"] = m.fallback_model  # in the --settings file; opencode 2.x reads it when a turn fails (no restart)
     if m.tab_cwd is not None:
         fp["tab_cwd"] = m.tab_cwd  # absent when unset (same compatibility rule)
     if m.worktree:
@@ -616,10 +618,12 @@ def deliver_pending_brief(ctx: Ctx, m: Member) -> bool:
 
 
 def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
-                resume: str | None = None) -> str | None:
+                resume: str | None = None, model: str | None = None) -> str | None:
     """Start agent `m` in `pane_id` (continuing conversation `resume` when given).
-    Returns None on success or an attention reason."""
+    Returns None on success or an attention reason. `model`: start on this model instead of the configured one (the
+    fallback, fallback.py); what is recorded as applied is still `m`, so it does not look like a config change."""
     h = ctx.h
+    launch = replace(m, model=model) if model else m
     if m.kind == "opencode" and not resume:  # a new conversation: the LLM record (kept by agent name) is the old one's
         from .ocadapter import OpenCodeV2
         OpenCodeV2().llm_path(ctx.project, m.name).unlink(missing_ok=True)
@@ -644,7 +648,7 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         from . import statusline
         try:
             if m.kind == "claude":
-                settings = statusline.claude_settings(ctx, m, settings, member_cwd(ctx, tab, m) if tab else None)
+                settings = statusline.claude_settings(ctx, launch, settings, member_cwd(ctx, tab, m) if tab else None)
             else:
                 sl_line = statusline.statusline_for(ctx.project, "agy", m.name)
         except OSError:
@@ -653,7 +657,7 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     # claude reads this start's brief (with its handoff) from a private copy as well
     start_brief = _private_write(sealed_brief_path(ctx.project, m, start=True), brief.read_text()) \
         if m.kind == "claude" else None
-    args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin,
+    args = agent_args(launch, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin,
                       opencode_v2=v2, statusline=sl_line)
     if v2:
         from . import oc2
@@ -715,6 +719,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
     if ctx.state.member(m.name) is not None:
         ctx.state["members"][m.name]["started_at"] = time.time()
+    if not model:  # started with the configured model: no fallback is in force any more
+        from . import fallback
+        fallback.clear(ctx.project, m.name)
     return None
 
 
@@ -1371,6 +1378,7 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
     except OSError:
         table = {}
     from . import llmwait
+    from . import fallback
     waits = llmwait.load(ctx.project)
     lines = [f"세션 {ctx.cfg.session}  (프로젝트 {ctx.project.root})"]
     tabs = [ctx.cfg.tab(tab)] if tab else ctx.cfg.tabs
@@ -1407,6 +1415,9 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                     extra.append(prog)
                 if m.name in waits:
                     extra.append(("" if "recovered" in waits[m.name] else "⏳ ") + llmwait.describe(waits[m.name]))
+                fb = fallback.note(ctx.project, m.name) if m.is_agent else None
+                if fb:
+                    extra.append(fb)
                 if m.kind in ("claude", "agy") and m.type in ("agent", "orch") and m.name in live:
                     from . import statusline
                     note = statusline.display(ctx.project, m.name, m.kind)  # 90% or more of a 5h / weekly window (statusLine wrapper)

@@ -121,3 +121,17 @@ def test_the_cursor_on_a_dim_suggestion_is_no_draft():  # captured from claude 2
 ])
 def test_typed_text_is_still_a_draft(line):
     assert O.input_has_text("claude", boxed(line))
+
+
+def test_scrolled_up_holds_a_fallback_orchestrator_too(lv, monkeypatch):  # noqa: F811
+    """The old error further up must not switch the model either."""
+    r = O.OrchResumer(lv.project, lv.h)
+    lv.cfg.tab("X").orchestrator.fallback_model = "haiku"
+    handled = []
+    monkeypatch.setattr(r.fb, "handle", lambda *a, **k: handled.append(a) or True)
+    show(lv, scrolled())
+    run(lv, r, 100, 110, 120)
+    assert not handled and not resumed(lv)
+    show(lv, ERR + TAIL)
+    run(lv, r, 130)
+    assert handled

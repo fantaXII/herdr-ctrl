@@ -1349,6 +1349,7 @@ function editTplMembersView(o, cx) {
         const v = e.target.value.trim(); if (v) orch.goal = v; else delete orch.goal; cx.changed(); } })),
       row("종류", kindSelect(orch, cx, true)),
       row("모델", modelControl(orch, (v) => { if (v === undefined) delete orch.model; else orch.model = v; cx.changed(); }, cx)),
+      hasFallback(orch) ? row("fallback 모델", fallbackControl(orch, cx, true)) : null,
       hasEffort(orch) ? row("effort", effortControl(orch, cx)) : null,
       orch.kind === "opencode" ? row("주 agent", agentControl(orch, cx)) : null,
       row("권한", permSelect(orch, "readonly", PERMS, cx)),
@@ -1886,7 +1887,7 @@ function agyModelState(spec, groups) {
   const conflict = !!(suffixEff && spec.effort && spec.effort !== suffixEff);
   return { group: null, base: "", effort: spec.effort || "", known: false, levels: suffixEff ? [] : EFFORTS, conflict };
 }
-function modelControl(spec, onChange, cx = TAB_CX) {
+function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
   const kind = spec.kind || "claude";
   const value = spec.model || "";
   const providers = S.models.opencode || {};
@@ -1902,7 +1903,7 @@ function modelControl(spec, onChange, cx = TAB_CX) {
     const known = S.models.claude;
     if (typing.has(spec) || (value && !known.includes(value))) return textBox("opus / 전체 모델 ID", true);
     return h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
-      h("option", { value: "" }, "(기본)"),
+      h("option", { value: "" }, none),
       known.map((m) => h("option", { value: m, selected: m === value }, m)),
       h("option", { value: "__custom" }, "직접 입력…"));
   }
@@ -1924,7 +1925,7 @@ function modelControl(spec, onChange, cx = TAB_CX) {
       return h("div", { class: "row" },
         h("select", { "aria-label": "제공자", onchange: (e) => {
           const p = e.target.value; pick(p === "__custom" ? p : p === "" ? "" : providers[p] ? providers[p][0] : value); } },
-          h("option", { value: "" }, "(기본)"),
+          h("option", { value: "" }, none),
           names.sort().map((x) => h("option", { value: x, selected: x === prov }, x)),
           h("option", { value: "__custom" }, "직접 입력…")),
         h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
@@ -1940,7 +1941,7 @@ function modelControl(spec, onChange, cx = TAB_CX) {
     }
     const provSel = h("select", { "aria-label": "제공자", onchange: (e) => {
       const p = e.target.value; pick(p === "__custom" ? p : p ? providers[p][0] : ""); } },
-      h("option", { value: "" }, "(기본)"),
+      h("option", { value: "" }, none),
       Object.keys(providers).sort().map((p) => h("option", { value: p, selected: p === prov }, p)),
       h("option", { value: "__custom" }, "직접 입력…"));
     const modelSel = prov ? h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
@@ -1968,11 +1969,39 @@ function modelControl(spec, onChange, cx = TAB_CX) {
           onChange(v);
         }
       } },
-      h("option", { value: "" }, "(기본)"),
+      h("option", { value: "" }, none),
       groups.map((g) => h("option", { value: g.base, selected: g.base === st.base, title: g.base }, g.label)),
       h("option", { value: "__custom" }, "직접 입력…"));
   }
   return textBox("모델 (선택)", false);
+}
+// fallback_model: the same control as the model. modelControl remembers "typing a value" by object, so each spec keeps one stand-in
+// per kind (another kind starts from the list again).
+const fbSpecs = new WeakMap();
+function fbSpec(spec) {
+  let p = fbSpecs.get(spec);
+  if (!p || p.forKind !== spec.kind) {
+    p = { forKind: spec.kind, get kind() { return spec.kind; }, get model() { return spec.fallback_model; } };
+    fbSpecs.set(spec, p);
+  }
+  return p;
+}
+function hasFallback(spec) { return ["claude", "opencode"].includes(spec.kind || "claude"); }
+function fallbackHelp(spec, orch) {
+  const kind = spec.kind || "claude";
+  const when = orch ? "(요청당 1회, 새 요청을 치면 원래 모델로 복귀)" : "(단계당 1회, 단계가 끝나면 원래 모델로 복귀)";
+  const lines = ["LLM 오류·한도로 멈추면 같은 대화를 이 모델로 이어 갑니다 " + when + ". 전환하면 대화 전체를 새 모델이 다시 읽습니다."];
+  if (kind === "claude") lines.push("claude: 과부하(529/500)는 claude 자체 기능이, 429·한도는 hctrl이 재시작해 전환합니다 (모델을 지정해야 합니다).");
+  else {
+    lines.push("opencode는 2.x만 지원합니다 (1.x는 아직).");
+    const prov = (v) => (v && v.includes("/") ? v.split("/")[0] : "");
+    if (spec.fallback_model && prov(spec.model) && prov(spec.model) === prov(spec.fallback_model)) lines.push("⚠ 같은 제공자라 한도 오류에는 전환하지 않습니다.");
+  }
+  return lines.join(" ");
+}
+function fallbackControl(spec, cx = TAB_CX, orch = false) {
+  const set = (v) => { if (v === undefined) delete spec.fallback_model; else spec.fallback_model = v; cx.changed(); };
+  return h("div", {}, modelControl(fbSpec(spec), set, cx, "(사용 안 함)"), h("div", { class: "muted small" }, fallbackHelp(spec, orch)));
 }
 // kinds that take --effort
 function hasEffort(spec) { return ["claude", "agy"].includes(spec.kind || "claude"); }
@@ -2077,6 +2106,7 @@ function setModel(spec, v) {
 function kindSelect(spec, cx = TAB_CX, orch = false) {
   return h("select", { "aria-label": "종류", onchange: (e) => {
       spec.kind = e.target.value; delete spec.model; typing.delete(spec);
+      delete spec.fallback_model;  // a model name of the old kind
       if (spec.kind !== "opencode") delete spec.primary_agent;  // opencode-only
       if (!hasEffort(spec)) delete spec.effort;  // claude / agy only
       const ok = permModes(spec, orch);
@@ -2578,6 +2608,7 @@ function renderOrch(tname, t) {
   card.append(h("div", { class: "form" },
     frow(["종류 / 모델", markFor(opath + ".kind"), markFor(opath + ".model")], [kindSelect(o, TAB_CX, true), modelControl(o, (v) => setModel(o, v))],
       "판단이 중요하므로 큰 모델(opus 등)을 권합니다."),
+    hasFallback(o) ? frow(["fallback 모델", markFor(opath + ".fallback_model")], fallbackControl(o, TAB_CX, true)) : null,
     hasEffort(o) ? frow(["effort", markFor(opath + ".effort")], effortControl(o), effortHelp(o)) : null,
     frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly", PERMS, TAB_CX, unatt !== "off"), permHelp(o, "readonly")),
     frow("프로젝트 목표",
@@ -2687,6 +2718,7 @@ function agentCard(name, spec, cx) {
       const v = e.target.value.trim(); if (v) spec.role = v; else delete spec.role; cx.changed(); } }), "role"),
     row("종류", kindSelect(spec, cx), "kind"),
     row("모델", modelControl(spec, (v) => { if (v === undefined) delete spec.model; else spec.model = v; cx.changed(); }, cx), "model"),
+    hasFallback(spec) ? row("fallback 모델", fallbackControl(spec, cx), "fallback_model") : null,
     hasEffort(spec) ? row("effort", effortControl(spec, cx), "effort") : null,
     spec.kind === "opencode" ? row("주 agent", agentControl(spec, cx), "primary_agent") : null,
     row("권한", permSelect(spec, "edit", PERMS, cx), "permission"),

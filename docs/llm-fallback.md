@@ -1,7 +1,7 @@
 # LLM 실패 시 대체(fallback) 모델로 전환해 같은 대화 이어 가기
 
-작성일: 2026-12-10. 근거: `fallback-probe.md`(coder5 실측, 2026-12-10) + orchestrator 의견(`fallback-orch-notes.md`).
-환경: WSL2, opencode **1.19.4**(PATH) / **2.4.3**(`opencode2`), claude **2.1.316**(자동 갱신으로 2.1.337에서도 확인), agy **1.5.27**.
+작성일: 2026-12-10. 근거: `fallback-probe.md`(coder5 실측, 2026-12-10) + orchestrator 의견(`fallback-orch-notes.md`) + 실측 5(2026-12-10, 같은 대화를 다른 모델로 재시작, §2.6).
+환경: WSL2, opencode **1.19.4**(PATH) / **2.4.3**(`opencode2`), claude **2.1.316** / **2.1.337**(자동 갱신 뒤; §2.6은 2.1.337), agy **1.5.27**.
 이 문서는 **코드를 고치지 않은 조사·설계 정리**다. 사용자가 이 문서를 바탕으로 plan 문서와 구현 spec을 쓴다.
 표기: **실측** = 가짜 서버로 직접 돌려 확인, **번들** = 바이너리 문자열·코드에서 확인(동작까지는 확인 못 함), **추정** = 읽기에서 끌어낸 것,
 **확인 못 함** = 하지 않았거나 재현하지 못한 것.
@@ -31,15 +31,16 @@ opencode가 LLM 오류로 재시도를 다 쓰고 멈추면, 사용자는 보통
 - claude: 임시 HOME, 가짜 Anthropic 서버, `unshare -rn`(loopback만 있는 네임스페이스) 안에서 실행.
 - agy: 로그인 없이 오프라인 네임스페이스에서 TUI만 띄움(실제 호출·모델 선택은 하지 않음).
 - 사용자 설정·서비스는 건드리지 않았고 외부 전송은 없다. 프로세스는 직접 띄운 PID·tmux 세션 이름으로만 종료했다.
+- 실측 5(§2.6)는 `env -i`와 분리 `HOME`/`XDG_*`/`CLAUDE_CONFIG_DIR`, 별도 tmux 소켓, 가짜 서버(모든 본 요청의 `model`·`messages` 기록, 모델별 429/500 주입)로 돌렸고, 실행 전후에 사용자 설정(`~/.claude`·`~/.config/opencode`·opencode DB)과 격리 설정 파일이 바뀌지 않았음을 확인했다. 종료는 직접 띄운 tmux 서버(자기 소켓)·가짜 서버 PID와 격리 HOME의 자동 생성 프로세스만이다.
 
 ### 2.1 kind별 가능 여부
 
 | kind | 같은 대화로 모델 전환 | 수단 | 이전 기록 | 사용자 설정 변경 | 근거 |
 |---|---|---|---|---|---|
 | opencode 2.x | **가능** | service API `POST /api/session/{id}/model` (hctrl `oc2.sync_session`이 이미 쓰는 API) | 이어짐 (user, tool call/result, reasoning까지) | 없음(세션 상태만) | **실측** |
-| opencode 1.x | **부분** | ① 서버 `POST /session/{id}/message` + `model`(plugin `client`와 같은 엔드포인트) ② TUI `/models` + 이름 + Enter | ①은 이어짐 | 없음 | **실측**(①), ②는 표시 변경만 실측 |
-| claude | **가능(내장)** | `--settings`의 `"fallbackModel": ["haiku"]`(배열) 또는 `--fallback-model` | 이어짐 | 없음(단 `/model`은 **있음** → 사용 금지) | **실측** |
-| agy | **확인 못 함** | TUI `/model` 선택창 | — | 저장될 수 있음(릴리스 노트) | **번들**, 동작 **확인 못 함** |
+| opencode 1.x | **부분** | ① 서버 `POST /session/{id}/message` + `model`(plugin `client`와 같은 엔드포인트) ② TUI `/models` + 이름 + Enter (`--session <id> -m X`는 이어 가는 세션에서 무시됨, §2.6) | ①은 이어짐 | 없음 | **실측**(①), ②는 표시 변경만 실측 |
+| claude | **가능(내장)** | `--settings`의 `"fallbackModel": ["haiku"]`(배열) 또는 `--fallback-model`, 또는 `--resume <id> --model X`로 재시작(429 포함 모든 오류에 쓸 수 있음, §2.6) | 이어짐 | 없음(단 `/model`은 **있음** → 사용 금지) | **실측** |
+| agy | **확인 못 함** | TUI `/model` 선택창 (`--conversation=<id> --model X`는 인자 오류 없이 받아들여지나 효과 확인 못 함, §2.6) | — | 저장될 수 있음(릴리스 노트) | **번들**, 동작 **확인 못 함** |
 
 opencode 1.x·2.x 번들에는 자체 fallback 설정 키가 **없다**(**번들**; `small_model`은 제목 생성용). 재시도는 고정 정책이다.
 
@@ -88,13 +89,53 @@ opencode 1.x·2.x 번들에는 자체 fallback 설정 키가 **없다**(**번들
 
   - settings 키는 **배열**이어야 한다. 문자열 `"haiku"`는 `Expected array, but received string`으로 거부되고 오류가 화면에 남는다.
   - 같은 세션에서 이어지고, 다음 턴에는 주 모델을 다시 시도한다(문서화된 동작).
-- 결론: claude는 hctrl이 `--settings` 파일(statusLine 래퍼 작업으로 모든 claude agent가 이미 받음)에 `fallbackModel` 배열을 넣기만 하면 된다. hctrl 쪽 전환·복귀 로직이 필요 없다. 한계: 과부하(529/500)에서만, Anthropic 모델끼리만.
+- 결론: claude에는 두 수단이 있다. (1) 내장 `fallbackModel`: hctrl이 `--settings` 파일(statusLine 래퍼 작업으로 모든 claude agent가 이미 받음)에 `fallbackModel` 배열을 넣기만 하면 되고 hctrl 쪽 전환·복귀 로직이 필요 없다. 한계: 과부하(529/500)에서만, Anthropic 모델끼리만. (2) `--resume <id> --model X`로 같은 대화를 다른 모델로 재시작: 429·한도를 포함해 어떤 오류에도 쓸 수 있고 사용자 설정을 바꾸지 않으며 이전 기록(thinking 제외)이 이어진다(§2.6, **실측**). 복귀는 설정 모델로 다시 재시작한다.
 
 ### 2.5 agy (1.5.27)
 
 - `--model`은 시작 인자뿐이다. 대화 중에는 TUI `/model` 선택창이 있다(설명: "Set a model, or run a single prompt on another model"). 릴리스 노트(**번들**)에는 `/model`의 `Orchestrator` 행(Planner/Executor 모델·Effort)과 "settings.json의 saved orchestrator choices"가 있어 선택이 사용자 설정에 저장될 가능성이 있다.
 - 로그인 없이 오프라인으로 띄우면 선택창이 `No models available`이라 선택 동작(저장 여부, 이어 가기)을 **확인 못 함**. 모델 id 목록은 `agy models`(agy가 목록을 가져오는 읽기 호출)로 얻을 수 있다.
 - agy는 자체 재시도가 있고 한도(`5-hour…`)는 이미 'limit'으로 알림만 한다. 근거 부족 → 1차 범위에서 제외 권장.
+
+### 2.6 같은 대화를 다른 모델로 재시작(실측)
+
+`watch.restart(resume=True)`에 모델 지정을 더해 "같은 대화 + 다른 모델"로 시작하는 방식을 kind별로 확인했다. 가짜 서버(Anthropic `/v1/messages`·OpenAI 호환, 모든 본 요청의 `model`과 `messages`를 기록, 모델별로 429/500 주입)와 격리 HOME으로 실행했고 유료 호출·사용자 설정 접근은 없다(측정 방법은 §2.0 마지막 항목).
+
+| kind | 시작 인자 | 새 모델 적용 | 이전 기록 | 되돌리기 | 사용자 설정 변경 | 재시작 시간 | 판정 |
+|---|---|---|---|---|---|---|---|
+| claude | `--resume <id> --model haiku` | **첫 요청부터** 새 모델(`claude-haiku-5-5`), 헤더도 `Haiku 5.5` | 이어짐(아래) | `--resume <id> --model sonnet`이면 다시 sonnet(thinking도 복원). **`--model` 없이 `--resume <id>`만 하면 마지막에 쓴 모델(haiku)로 이어진다** | **없음**(`settings.json`은 만들어지지 않음, `.claude.json`에도 model 키 없음) | 헤더+입력창까지 약 2.6초 | **성립** (실측) |
+| opencode 1.x | `--session <id> -m fk/m2` | **적용되지 않음**: 요청은 계속 원래 모델(`m`), 화면도 `Build · model-one`. `OPENCODE_CONFIG_CONTENT='{"model":"fk/m2"}'`를 같이 줘도 같음 | 이어짐 | (바뀌지 않으므로 해당 없음) | 설정 파일 변경 없음 | 헤더까지 약 19초(첫 기동은 격리 HOME에서 5~6분) | **성립 안 함** (실측) |
+| opencode 2.x | 없음 | TUI가 `-m`을 거부: `Unrecognized flag: -m in command opencode`(종료 코드 1). 모델은 API 전환뿐 | (§2.2 참고) | `sync_session`이 설정 모델로 되돌림(**번들**·코드) | 없음 | — | API 전환(이미 실측)이 유일 |
+| agy | `--conversation=<id> --model X` | **확인 못 함** | 확인 못 함 | 확인 못 함 | 확인 못 함 | — | 확인 못 함 |
+
+**claude `--resume <id> --model <다른 모델>` (실측)**
+- **이전 기록**: user, assistant, tool_use/tool_result, 앞선 턴의 assistant 텍스트가 모두 새 모델 요청에 실린다. 단 **thinking 블록은 새 모델로 보내는 요청에서 빠진다**(원래 모델 sonnet: `assistant[thinking, tool_use]` → haiku로 재시작한 첫 요청: `assistant[tool_use]`). 같은 대화를 다시 `--model sonnet`으로 이어 가면 thinking이 **되살아난다**(기록 파일에는 남아 있음). thinking 서명 문제(§3.6)를 claude 자체가 피하는 셈이다.
+- **새 모델 적용**: 재시작 뒤 첫 요청과 그다음 요청 모두 `claude-haiku-5-5`. 화면 상단이 `Haiku 5.5 · API Usage Billing`으로 바뀐다. 응답 `pong-claude-haiku-5-5`.
+- **되돌리기**: 설정 모델을 다시 명시(`--model sonnet`)하면 즉시 복귀한다. hctrl은 `agent_args`가 항상 `--model <설정값>`을 넣으므로 일반 재시작은 자동 복귀하지만, **`model`을 설정하지 않은 claude agent는 복귀 인자가 없어 fallback 모델에 머문다**.
+- **429로 실패한 대화를 이어 가기**: 가짜 서버가 `sonnet`에 429를 주면(`CLAUDE_CODE_MAX_RETRIES=1`로 재시도를 줄임) 화면은 `API Error: Request rejected (429)` + `Resend your message to try again`로 멈춘다. 그 대화를 `--resume <id> --model haiku`로 이어 가 새 입력을 보내면 정상 응답(`pong-claude-haiku-5-5`)이고, 요청의 messages에는 **실패한 턴의 user 글과 새 user 글이 한 user 메시지의 text 블록으로 합쳐져** 간다(연속 user 메시지가 되지 않음). 즉 **내장 `fallbackModel`이 전환하지 않는 429에서도 이 방식이 통한다**.
+- **사용자 설정**: `CLAUDE_CONFIG_DIR/settings.json`은 실행 전후 모두 없다. `/model`(§2.4)과 달리 `--model` 시작 인자는 기본 모델을 저장하지 않는다.
+
+**opencode 1.x `--session <id> -m <다른 모델>` (실측: 성립 안 함)**
+- 같은 세션(모델 `fk/m`으로 두 턴 진행, reasoning + 도구 호출 포함)을 `opencode --session <id> -m fk/m2`로 열고 입력을 보내면 가짜 서버가 받은 요청의 `model`은 **`m`(원래)**이고, 화면 하단과 프롬프트 줄은 `Build · model-one`이다. `-m`은 새 세션을 만들 때만 쓰이고 이어 가는 세션은 그 세션의 마지막 모델을 쓰는 것으로 **추정**한다. 환경변수 `OPENCODE_CONFIG_CONTENT`로 `model`을 덮어도 같다(요청 모델 `m`).
+- 이전 기록은 이어진다: 요청 messages에 user, assistant(reasoning_content + tool_calls), tool, assistant, user가 모두 있었다(OpenAI 호환 provider끼리). 그러나 모델이 안 바뀌므로 fallback 수단이 못 된다.
+- 실패 뒤: `m`에 500을 주고 재시도 중(`fake 500 [retrying in 10s attempt #4]`)이던 세션을 `--session <id> -m fk/m2`로 다시 열어 입력을 보냈지만 요청 모델은 계속 `m`이었고 같은 재시도가 이어졌다. 이때 요청 messages 끝은 **`user, user`**(실패한 턴의 user 글 + 새 글; 1.x는 합치지 않고 그대로 보낸다. 다른 provider가 연속 user를 받는지는 **확인 못 함**).
+- 사용자 설정: 격리 `opencode.json`의 md5가 전후 동일, 모델 키 추가 없음.
+- 따라서 1.x에서 확인된 수단은 §2.3의 서버 `POST /session/{id}/message` + `model`(메시지 한 건 단위)뿐이다.
+
+**opencode 2.x**: `opencode2 -m fk/m2 -s ses_x` → `Unrecognized flag: -m in command opencode`, 종료 코드 1(도움말 FLAGS에는 `--standalone --server --auto --continue --session --prompt`뿐). 모델은 세션에 있다(`config.agent_args` 주석: "its TUI refuses -m / --agent"). 코드(`oc2.sync_session`)는 이어 가는 대화를 시작할 때 `POST /api/session/{id}/model`로 **설정 모델(`m.model`)로 되돌린다**. 그래서 2.x에서 fallback으로 바꾼 모델은 hctrl 재시작 때 자동 복귀하고(§3.3과 일치), "fallback 모델로 재시작"은 시작 인자가 아니라 `switch_model` API로만 할 수 있다.
+
+**agy (1.5.27)**: `--conversation <id>`(별칭 `--resume`, `-r`)와 `--model`은 도움말에 함께 있고, 함께 줘도 인자 오류가 없다(`agy --conversation=abc --model foo` → `warning: conversation "abc" not found`, `--resume abc --model gemini-x --print hi` → `error: conversation "abc" not found`). `--settings`는 도움말에 "Settings for this session only, never saved"로 적혀 있다. **번들** 단서: `UserSettings.GetLastSelectedModel`/`GetLastSelectedModelName`(사용자 설정에 마지막 선택 모델이 저장되는 필드), `Print mode: resuming conversation %s`. `--model`의 도움말은 "Model for the current CLI session"이다. **`--model` 시작 인자가 마지막 선택 모델로 저장되는지, 이어 가는 대화의 모델을 실제로 바꾸는지, 이전 기록이 새 모델로 가는지는 로그인·서버가 없어 확인 못 함**(세션 한정일 가능성이 높다는 것은 도움말에 따른 **추정**).
+
+**hctrl 연결 지점 (코드 읽기, 수정 안 함)**
+- `config.agent_args`가 claude는 `["--model", m.model]`, opencode 1.x는 `["-m", m.model]`, agy는 `["--model", m.model]`을 만들고, `up.start_agent`는 이어 가기일 때 `resume_args(kind, rid) + args`(claude `--resume <id>`, opencode `--session <id>`, agy `--conversation=<id>`)를 앞에 붙인다. 모델 덮어쓰기는 `m.model` 대신 fallback 값을 `agent_args`에 넘기는 작은 변경이다(claude 한정으로 유효).
+- 충돌 없음: claude `--settings`(statusLine 래퍼·hook)는 모델과 독립이고 `--model`은 별도 인자다. opencode 1.x의 `OPENCODE_CONFIG`(`instructions`/`plugin`만 담음)에는 `model`이 없다.
+- `up.fingerprint`는 `m.model`을 포함한다. 덮어쓴 모델을 지문에 넣으면 재시작이 "설정 변경"으로 보이므로 넣지 않는다. 복귀는 같은 인자로 설정 모델을 다시 주는 재시작이다. `runner._ctx_restart`가 이미 쓰는 `watch.restart(lock_owner=…)` 흐름에 얹을 수 있다.
+
+**측정 근거 (요약)**
+- claude A(sonnet): 요청 `[user, system]` → `[assistant{thinking,tool_use}, user{tool_result}]` → 응답 → 둘째 질문. haiku로 재시작한 첫 요청: `[u(첫 질문), s, a{tool_use}, u{tool_result}, a{text}, u(둘째), a{text}, u{text,text}, s]`, model `claude-haiku-5-5`. sonnet으로 재시작한 첫 요청은 `a{thinking,tool_use}`가 복원됨. 모델 인자 없이 재시작(마지막 모델이 haiku인 대화): model `claude-haiku-5-5`.
+- claude 429: `sonnet`에 429 → `API Error: Request rejected (429) · fake 429` + `Resend your message to try again`; haiku 재시작 첫 요청 `[u{text,text,text,text}, s]`.
+- opencode 1.x: `-m fk/m2` 재시작 요청 `model: m`, `[s,u,a{reasoning,tool_calls},t,a,u,a,u]`; 실패 뒤 `… u, u`.
+- 설정 전후: claude `settings.json` 없음(전후 동일), opencode `opencode.json` md5 전후 동일.
 
 ---
 
@@ -126,6 +167,7 @@ OpenAI `insufficient_quota`처럼 계정 단위 한도는 **같은 provider의 �
 - opencode **1.x**는 메시지 단위 지정이라 다음 TUI 입력은 자동으로 원래 모델로 돌아간다(실측: TUI 표시 그대로). 다만 같은 step 안의 이어 하기도 원래 모델로 가지 않도록 hctrl이 API 메시지로 보내야 한다.
 - 되돌릴 때 사용자가 중간에 모델을 직접 바꿨다면 덮어쓰지 않는다("hctrl이 바꾼 값일 때만 복귀").
 - 같은 step 안에서 전환 횟수 상한을 둔다(원래 모델이 계속 실패해도 왕복하지 않게).
+- claude의 재시작 방식(§2.6)에서는 `--model`을 주지 않으면 마지막에 쓴 모델로 이어지므로, 복귀할 때 설정 모델을 `--model`로 **명시**해야 한다. 설정에 `model`이 없는 claude agent는 복귀 값이 없어 fallback 모델에 머문다.
 
 ### 3.4 알림·표시
 
@@ -141,6 +183,7 @@ fallback 모델의 context가 작으면 긴 대화를 넘기는 순간 context �
 
 - 실측: OpenAI 호환 ↔ OpenAI 호환은 tool call·reasoning까지 문제없이 이어짐. 번들: 저장은 provider 중립, 요청 시 변환.
 - **확인 못 함**: Anthropic thinking 서명, 연속 user 메시지(실패한 턴이 빠져 `user, user`가 됨), 한쪽에만 있는 tool 형식. 형식이 다른 provider로 전환했을 때 첫 요청이 400류로 실패할 수 있으므로, 전환 뒤 첫 응답이 또 실패하는 경우를 "fallback 실패"로 처리해야 한다.
+- 실측(§2.6): claude는 `--model`을 바꿔 이어 가면 요청에서 thinking 블록을 빼고(원래 모델로 돌아가면 되살림), 실패한 턴의 user 글을 새 user 글과 한 메시지로 합쳐 보낸다. opencode 1.x는 연속 user 메시지를 합치지 않고 그대로 보낸다.
 
 ### 3.7 2.x 세션 설정 보존
 
@@ -182,6 +225,7 @@ fallback 모델이 더 비쌀 수 있고, 같은 context를 새 모델이 다시
 | 표시 | `up.status`(agent 줄, 기존 llmwait·한도 표시처럼), `llmwait` | `fallback 중: provider/model` |
 | 복귀 | step 종료 처리(`runner`), 재시작은 `sync_session` | step 끝에 원래 모델로 복귀 |
 | claude | `statusline.claude_settings`와 같은 settings 파일 생성 경로(`up.start_agent`) | `fallbackModel` 배열 추가, fingerprint |
+| 시작 인자로 모델 바꿔 재시작 | `config.agent_args`(model 인자), `up.start_agent`(`resume_args + args`), `watch.restart(resume=True)` | claude 한정: 설정 모델 대신 fallback 모델을 `--model`로 넘기는 재시작(지문에는 넣지 않음). 복귀는 설정 모델로 재시작 |
 
 ---
 
@@ -196,9 +240,10 @@ fallback 모델이 더 비쌀 수 있고, 같은 context를 새 모델이 다시
 | fallback도 실패 | 종료하고 두 오류를 함께 보고 |
 | 표시 | 알림 1회, audit, `hctrl status`, orchestrator 대화창 안내 |
 | opencode 2.x | hctrl이 `oc2.switch_model()`로 전환하고 같은 이어 하기 지시 전송 (실측으로 가능 확인) |
-| opencode 1.x | 2.x 다음 단계(plugin 변경·TUI 표시 불일치) |
-| claude | 내장 `fallbackModel` 배열을 settings에 넣기만 함(`/model` 사용 금지). 529/500만 해당 |
+| opencode 1.x | 2.x 다음 단계(plugin 변경·TUI 표시 불일치) (시작 인자 `-m`은 이어 가는 세션에서 무시되므로 재시작 방식은 쓸 수 없음) |
+| claude | 내장 `fallbackModel` 배열(529/500) **+ 429·한도에는 `--resume <id> --model X` 재시작**(`/model` 사용 금지, §2.6) |
 | agy | 제외(근거 부족) |
+| 시작 인자 재시작 | claude에서만 성립(실측). 1.x는 `-m` 무시, 2.x는 TUI가 `-m` 거부, agy는 확인 못 함 (§2.6) |
 | fingerprint | opencode는 넣지 않음(실행 중 읽기). claude는 settings 내용이라 재시작 필요 |
 | 기본값 | 꺼짐(설정한 agent만) |
 
@@ -215,12 +260,13 @@ fallback 모델이 더 비쌀 수 있고, 같은 context를 새 모델이 다시
 ### 6.2 1차 범위
 - (a) opencode 2.x만 (실측으로 확실, 가장 작음)
 - (b) opencode 1.x + 2.x (사용자 구상 그대로, 1.x는 plugin 변경·TUI 표시 불일치 비용)
-- (c) opencode + claude 내장 키(구현 거의 없음, 사용자 구상 밖). 조사 의견: 2.x + claude 키 → 1.x 후속.
+- (c) opencode 2.x + claude(내장 키 + `--resume --model` 재시작). claude의 429·한도 전환이 같은 대화로 가능해져 범위가 넓어진다(§2.6). 1.x는 plugin의 메시지 단위 모델 지정만 가능해 후속. 조사 의견: 2.x + claude(키·재시작 방식) → 1.x 후속.
 - agy는 제외 권장.
 
 ### 6.3 한도류(`limit`)를 전환 대상에 넣을지
 - 현재: 한도류는 알림만 하고 재개하지 않음. 포함하면 "한도 걸린 provider에서 다른 provider로 계속"이 되지만 사용자가 원치 않을 수 있고 비용이 든다.
 - orchestrator 의견: 한도·인증은 **즉시 전환**하되 같은 provider면 전환 안 함. 조사 의견: 포함하되 설정한 agent만, `auth`는 제외(후보도 같은 인증 문제일 수 있음). → 인증 오류를 전환 대상에 넣을지 의견이 갈린다. 열어 둔다.
+- claude는 내장 `fallbackModel`이 429에서 전환하지 않으므로, 한도·429 전환은 `--resume --model` 재시작(§2.6)으로만 가능하다.
 
 ### 6.4 전환 시점
 - (a) opencode의 10회 재시도가 끝나면 즉시 (사용자 구상·orchestrator 권장, hctrl `llm_retry_max` 건너뜀).
@@ -244,11 +290,13 @@ fallback 모델이 더 비쌀 수 있고, 같은 context를 새 모델이 다시
 ## 7. 확인 못 한 것 / 추가 실측 필요
 
 - **Anthropic·Google 형식 provider 사이 전환**: 가짜 서버로 재현하지 못함(thinking 서명, 연속 user 메시지, tool 형식). 형식이 다른 provider로의 전환 뒤 첫 요청 성공 여부.
-- **opencode 1.x TUI 이후 프롬프트**: `/models`로 표시를 바꾼 뒤 TUI에서 친 프롬프트가 새 모델로 나가는지는 재현하지 못했다(임시 새 데이터 폴더에서 1.x TUI가 CPU 100%로 멈춤, 환경 문제로 추정). 실사용 1.x 세션에서 재확인 필요.
-- **agy**: 로그인 없이는 `/model` 선택 동작·저장 여부를 볼 수 없었다. 선택이 `settings.json`에 저장되는지가 핵심(저장되면 claude `/model`과 같은 이유로 비권장).
+- **opencode 1.x TUI 이후 프롬프트**: `/models`로 표시를 바꾼 뒤 TUI에서 친 프롬프트가 새 모델로 나가는지는 재현하지 못했다(임시 새 데이터 폴더에서 1.x TUI가 CPU 100%로 멈춤, 환경 문제로 추정). 실사용 1.x 세션에서 재확인 필요. 또 `--session <id> -m X`는 이어 가는 세션에서 `-m`이 무시되는 것을 실측했다(§2.6). `-m`이 어떤 조건에서 쓰이는지(새 세션만인지, 세션에 모델이 없을 때인지)는 확인 못 함.
+- **agy**: `--conversation`과 `--model`을 함께 주면 인자 오류가 없는 것까지만 확인했다(§2.6). 이어 가는 대화의 모델이 바뀌는지, 시작 인자가 `UserSettings`의 마지막 선택 모델로 저장되는지, 이전 기록이 새 모델로 가는지, 그리고 TUI `/model` 선택이 `settings.json`에 저장되는지(저장되면 claude `/model`과 같은 이유로 비권장)는 로그인 없이는 확인 못 함.
 - **context 압축**: fallback 모델의 context가 작을 때 opencode가 자동 압축으로 넘어가는지, 실패하는지.
 - **2.x 세션 설정 보존**: 전환 뒤 agent·권한 규칙·brief가 그대로인지(추정만).
 - **한도류 전환**: 실제 한도 응답(Google/Anthropic 형식 포함)을 2.x가 어떻게 분류하는지는 `cli-gap-probe.md` §6의 남은 일과 같다(Google 형식 429는 rate-limit으로 분류될 수 있음).
 - claude 내장 fallback의 429 비전환은 가짜 서버 실측이며, 실제 구독 한도 응답에서의 동작은 확인하지 못했다.
 - claude 5시간/주간 한도에서 `/model`만이 해결책일 수 있으나 사용자 설정을 바꾸므로 다루지 않았다.
+- **claude `--resume --model`의 실제 Anthropic 응답**: 가짜 서버 실측이다. 서명을 검증하는 실제 서버에서 모델 변경 때 thinking이 어떻게 되는지(claude가 빼서 보내므로 문제없을 것으로 **추정**), 이어 가는 대화의 cache 재독 비용은 확인 못 함.
+- **opencode 1.x 격리 첫 기동 지연**: 새 HOME에서 TUI가 입력을 받기까지 5~6분 걸렸다(이어 가기 창은 약 19초). 실사용 영향은 확인 못 함.
 - 실제 `hctrl` 경로(runner/orchresume)에서 end-to-end로 돌려 본 것은 없다(조사만; 구현 없음).

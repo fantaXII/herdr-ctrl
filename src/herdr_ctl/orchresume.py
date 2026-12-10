@@ -30,7 +30,7 @@ import re
 import time
 from datetime import datetime
 
-from . import llmwait
+from . import fallback, llmwait
 from .herdr import HerdrError, read_screen
 
 ORCH_CHECK_S = 5.0
@@ -38,7 +38,7 @@ ORCH_RESUME_TEXT = "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이�
 THINK_RESUME_TEXT = "[hctrl] 응답이 생각 도중 끊겼습니다. 하던 일을 이어서 진행하세요."
 THINK_MAX = 2  # in a row; a turn that only thought is not an error, so it gets fewer tries than llm_retry_max
 READY = ("idle", "done")
-_MARKERS = "●⎿∷"
+_MARKERS = "●⎿∷"  # ∷: Claude Code 2.1.337 prints `∷ API Error: …` (measured)
 HOLD = ("hold", "", "", None)  # the user has scrolled up in claude: nothing is judged until they are back
 STATUS_LAG_S = 15.0  # herdr may still say `working` after the error was recorded
 LOOKBACK_S = 600.0  # a restarted watcher still sees the recent error of an orchestrator that is stopped on it
@@ -226,6 +226,8 @@ class OrchResumer:
         self.st: dict[str, dict] = {}
         from .orchctx import CtxGuard  # a conversation the context limit broke is restarted, not resumed
         self.ctxg = CtxGuard(project, h, self.t0, on_restart=lambda name: self.st.pop(name, None))
+        from .orchfallback import OrchFallback  # `fallback_model`: another model instead of "continue" (fallback.py)
+        self.fb = OrchFallback(project, h, self)
 
     def _skip(self, s: dict, who: dict, reason: str, ts: float | None = None, status: str | None = None, **extra) -> None:
         """Audit why nothing is resumed; the same reason again is silent until the agent's state changes."""
@@ -277,6 +279,7 @@ class OrchResumer:
             try:
                 if self.ctxg.one(ctx, tab, o, a, now, said):
                     continue  # (the finally below still runs)
+                self.fb.revert_if_new(ctx, tab, o, a, said)
                 self._one(ctx, tab, o, a, now, said)
             except HerdrError as e:
                 if o.name in self.st:
@@ -463,6 +466,10 @@ class OrchResumer:
         hit = self._hit(ctx, tab, o, a, status, s)
         if hit is HOLD:
             return  # a wait in progress stays as it is: neither "the error is gone" nor "the user did something"
+        rec = fallback.record(self.project, o.name)
+        if hit is not None and rec is not None and o.kind == "claude" \
+                and fallback.claude_turn_failed(ctx, o.name, float(rec.get("at") or 0)) is False:
+            hit = None  # restarted on the fallback model: the screen replays the old error
         if hit is None:
             s["wait_told"] = False  # the wait (if any) is over: a later one is told again
             if o.kind == "opencode":
@@ -479,6 +486,8 @@ class OrchResumer:
             return
         kind, reason, screen, ts = hit
         if kind == "wait":  # claude's auto-continue after a usage limit: nothing to resume, one notice per wait
+            if (o.fallback_model or rec) and self.fb.handle(ctx, tab, o, a, status, s, kind, reason, screen, ts, now, said):
+                return
             s["pending"], s["settle"] = None, None
             if not s.get("wait_told"):
                 s["wait_told"] = True
@@ -494,6 +503,9 @@ class OrchResumer:
         dig = None if o.kind == "opencode" else screen_digest(screen, o.kind or "claude")
         if (ts is not None and ts <= s["consumed_ts"]) or (ts is None and s["consumed_flag"]):
             s["pending"], s["settle"] = None, None  # this very error was already given up on because of user activity: only a NEW one counts
+            return
+        if kind in ("limit", "retry", "auth") and (o.fallback_model or rec) \
+                and self.fb.handle(ctx, tab, o, a, status, s, kind, reason, screen, ts, now, said):
             return
         if kind == "limit":
             if not s["auth_told"]:

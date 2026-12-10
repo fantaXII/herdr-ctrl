@@ -72,7 +72,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask", "agy", "sl",
+            diffs = [k for k in ("kind", "model", "effort", "fallback_model", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask", "agy", "sl",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded
@@ -290,13 +290,16 @@ def _nothing_open(ctx: Ctx, m) -> bool:
 
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
-            timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None) -> str:
+            timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None,
+            model: str | None = None) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
     resume: continue the same conversation (reloads skills/MCP/settings, keeps the context); when the
     agent's CLI cannot, falls back to a handoff (or a fresh start with handoff=False).
     tell: let the tab's orchestrator know.
     lock_owner: the caller (a run's step, runner.py) already holds the agent's lock under this owner and keeps it: restart
-    neither takes nor drops the lock then (dropping and retaking it would let another run in between)."""
+    neither takes nor drops the lock then (dropping and retaking it would let another run in between).
+    model: continue the conversation on this model instead of the configured one (resume only: refused before anything is
+    stopped when there is no conversation to continue)."""
     m = ctx.cfg.member(name)
     if m is None or not m.is_agent:
         raise KeyError(f"'{name}'는 설정된 agent가 아닙니다")
@@ -345,6 +348,8 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if st is None and ctx.state["attention"].get(name) == FOREIGN_TUI.format(name=name):
             sess = load_sessions(ctx.project).get(name)  # not the TUI's conversation: back to the member's own
         rid = resume_id(ctx, m, sess) if resume else None
+        if model and not rid:
+            raise RuntimeError(f"'{name}'의 이어 갈 대화를 찾지 못해 다른 모델로 이어 갈 수 없습니다")
         if rid:
             update_sessions(ctx.project, lambda rec: rec.update({name: {"agent": m.kind, "id": rid, "at": time.time()}}))
         handoff_path = None
@@ -374,12 +379,13 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
                                "창에서 직접 종료한 뒤 다시 반영하세요")
         _wait_agent_gone(ctx, name, pane)
-        why = start_agent(ctx, m, pane, handoff_path, resume=rid)
+        other = {"model": model} if model else {}
+        why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
         if why and why.startswith("시작 실패"):  # one more try: herdr may still be settling the pane
             _sleep(2.0)
             if ctx.h.pane_shell_idle(pane):
                 _wait_agent_gone(ctx, name, pane)
-                why = start_agent(ctx, m, pane, handoff_path, resume=rid)
+                why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
         if why is None and not _started_alive(ctx, name, pane):
             if rid and ctx.h.pane_shell_idle(pane):
                 # the conversation could not be continued (e.g. past the context limit): a new one
@@ -831,8 +837,11 @@ class Menu:
     pinned at the top of the pane (a terminal scroll region keeps command output below it)."""
 
     def __init__(self, project, cooked=None, run: Callable[[list[str]], int] = subprocess.call,
-                 fixed: bool = False, ask: Callable[[str], str] = input):
+                 fixed: bool = False, ask: Callable[[str], str] = input, h=None):
         self.project = project
+        self.h = h  # herdr client: a member counts as running only while its recorded pane is still live
+        self._live: set[str] | None = None
+        self._live_at = -1e9
         self.cooked = cooked
         self.run = run
         self.ui = None
@@ -846,17 +855,35 @@ class Menu:
         self._set_default_target()
 
     # ---------------------------------------------------------- target tab
+    LIVE_TTL_S = 5.0
+
+    def live_panes(self, fresh: bool = False) -> set[str] | None:
+        """Pane ids herdr has now (cached LIVE_TTL_S; the header is drawn every tick). None: unknown (no client,
+        herdr not answering), so state.json alone decides, as before."""
+        if self.h is None:
+            return None
+        if fresh or time.monotonic() - self._live_at >= self.LIVE_TTL_S:
+            try:
+                self._live = {p["pane_id"] for p in self.h.pane_list() if p.get("pane_id")}
+            except (HerdrError, OSError, KeyError, TypeError):
+                self._live = None
+            self._live_at = time.monotonic()
+        return self._live
+
     def tabs(self) -> list[dict]:
-        """[{name, closed, running, worktree, changes}] from the saved config and state (no herdr call)."""
+        """[{name, closed, running, worktree, changes}] from the saved config and state, with `running` checked
+        against herdr's live panes: a tab closed outside hctrl leaves its pane ids in state.json."""
         cfg, _ = check_file(self.project.config_path, which=lambda _k: "found")
         if cfg is None:
             return []
         st = State(self.project)
         pending = load_pending(self.project)
+        live = self.live_panes()
         out = []
         for t in cfg.tabs:
             names = {m.name for m in t.members}
-            running = any((st.member(n) or {}).get("pane_id") for n in names)
+            pids = [(st.member(n) or {}).get("pane_id") for n in names]
+            running = any(pid and (live is None or pid in live) for pid in pids)
             out.append({"name": t.name, "closed": t.closed, "running": running,
                         "members": [m.name for m in t.members],
                         "worktree": (t.worktree or {}).get("branch"),
@@ -1021,6 +1048,7 @@ class Menu:
     def _need_tab(self, action: str = "선택") -> dict | None:
         """The target tab for a key that needs one. With target '전체' ask for it here (number, Enter cancels)
         instead of ending: the user would otherwise not know whether the menu is stuck or waiting."""
+        self._live_at = -1e9  # a key acts on what herdr has now, not on the header's cached look
         tabs = self.tabs()
         by_name = {t["name"]: t for t in tabs}
         if self.target in by_name:

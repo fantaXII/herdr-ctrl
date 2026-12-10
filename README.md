@@ -488,6 +488,7 @@ claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이
 ### 모델 지정
 
 - `model`: agent의 모델을 지정합니다. claude는 `opus`, `sonnet`, `haiku` 또는 전체 모델 ID를 쓰고, opencode는 `제공자/모델` 형식, agy는 `agy models`의 id입니다.
+- `fallback_model` (작업 agent·orchestrator, 선택): LLM 오류·한도로 멈추면 **같은 대화**를 이어 갈 다른 모델입니다. claude와 opencode 2.x만 지원합니다([아래](#llm-fallback-fallback_model)). 비우면 쓰지 않습니다.
 - `primary_agent` (opencode 전용): opencode의 주 agent를 `--agent`로 지정합니다. 표시 이름(`Sisyphus - ultraworker`)과 키(`sisyphus`) 모두 대소문자 구분 없이 쓸 수 있습니다. OMO가 있으면 Sisyphus 등, 없으면 build/plan이 주 agent입니다. subagent나 없는 이름을 주면 opencode가 경고만 내고 기본 agent로 대체합니다. 설정 화면의 'agent' 목록은 `opencode agent list`(12~20초)를 백그라운드로 받아 하루 동안 저장합니다(↻로 새로 받음). `hctrl check`는 저장된 목록에 없는 이름을 경고합니다(목록이 없으면 검사 생략). claude 등 다른 종류에 쓰면 경고하고 적용하지 않습니다.
 - `effort` (claude, agy): 추론 노력 수준을 `--effort`로 지정합니다. `low`, `medium`, `high`, `xhigh`, `max` 중 하나이고, 비우면 claude 설정을 따릅니다. 높을수록 깊게 생각하지만 느리고 사용량이 늘어납니다. 설정 화면에서는 claude 카드의 모델 아래에서 고릅니다. 바꾸면 재시작해야 적용됩니다(반영 창에서 "재시작"). 다른 값은 오류이고, opencode 등 다른 종류에 쓰면 경고하고 적용하지 않습니다.
 - `args`: 그 밖의 agent 실행 옵션입니다. agent 프로그램에 그대로 전달됩니다.
@@ -965,6 +966,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
     ```json
     { "provider": { "<provider id>": { "options": { "chunkTimeout": 300000 } } } }
     ```
+- `fallback_model`을 설정한 작업 agent·orchestrator는 위의 "같은 모델 재개" 대신 [LLM fallback](#llm-fallback-fallback_model)이 적용됩니다.
 - **context 한도로 대화가 망가진 작업 agent**(opencode 1.x·2.x, claude)는 위의 "이어서 하라" 재개로 낫지 않습니다(같은 대화는 다시 같은 오류). CLI가 스스로 요약(compaction)해 회복하는 동안은 건드리지 않고, **회복 불가가 확실할 때만** `hctrl restart <agent> --no-handoff`와 같은 새 대화로 다시 시작해 같은 단계를 이어 갑니다. 판정: opencode 1.x는 plugin의 최종 표지(요약마저 한도를 넘음, 또는 한도 초과가 연속 5번이라 plugin이 끊음) 또는 마지막 오류가 `ContextOverflowError`인 채 `done` 없이 20초 쉼, opencode 2.x는 최종 실패(`compaction.failed`/`provider.invalid-request`)의 메시지가 한도 초과, claude는 대화 기록의 마지막 답이 `Prompt is too long`/`Request too large` 오류이고 20초 동안 정상 답이 없음(`HC_CTX_SETTLE_S`). 새 대화의 첫 지시는 안내문 + 원래 단계 지시문 + 결과 파일 경로 + `git status --short`(최대 40줄)입니다(이전 대화 내용과 파일 내용은 붙이지 않습니다). **단계당 1회**이고, 새 대화에서도 넘치면 `failed`("새 대화에서도 context 한도 초과 — 모델 한도/brief 크기 확인 필요")로 끝나며 알림이 옵니다. orchestrator에는 재시작 알림을 보내지 않습니다. `llm_context_restart: false`면 재시작하지 않고 바로 실패 처리합니다. 기록은 단계의 `ctx_restart_log`와 `answers.jsonl`(`ctx_restart`/`ctx_giveup`)에 남습니다. agy는 대상이 아닙니다(판정 불가).
 
   **orchestrator도 같은 판정**(opencode 1.x plugin 기록·2.x bridge 기록·claude 대화 기록)을 씁니다. `hctrl watch`(orchresume 점검)가 망가진 대화를 보면 "이어서 하라"는 재개는 보내지 않고(같은 대화는 같은 오류), `hctrl restart <orchestrator> --no-handoff`와 같은 새 대화로 다시 시작해 하던 일을 이어 가게 첫 지시를 넣습니다. 첫 지시(작게: 경로와 요약만, 파일 내용 없음)는 안내문("이전 대화 내용은 없다, 이미 끝난 일이면 결과만 보고, 같은 지시를 작업자에게 중복으로 보내지 말라") + **사용자가 마지막으로 한 요청**(이전 대화 기록에서 사람이 친 글만 읽음: `[hctrl]` 알림·결과 통지·CLI 래퍼 제외, 마지막 3건·합계 약 4KB, 잘리면 표시, 읽지 못하면 그렇다고 적음) + 탭 작업 폴더(`.herdr-flow/work/<탭>/`)의 최근 수정 파일 경로 + 이 orchestrator가 시작한 job/run(id·상태·결과 파일, 실행 프로세스가 없는 것은 `hctrl resume <id>` 필요) + 대기 중인 질문 + `git status --short`(최대 40줄)입니다. **같은 사용자 요청(같은 "마지막 사람 글")당 1회**이고, 새 대화에서 사용자가 새로 치기 전에 또 망가지면 재시작하지 않고 알림(`hctrl notify`)과 `orch_ctx_giveup`만 남깁니다. `llm_context_restart: false`면 알림만 합니다. 입력창에 보내지 않은 글이 있으면 재시작하지 않고(글이 지워지므로) 알림 뒤 글이 없어지면 재시작합니다. 시작 때 10분보다 오래된 망가짐은 건드리지 않습니다(재개와 같은 규칙). 기록은 `answers.jsonl`의 `orch_ctx_restart`/`orch_ctx_giveup`. 대화가 망가진 동안 작업 agent의 재시작 알림과 `hctrl ask`는 그 orchestrator에게 가지 않습니다(같은 오류로 끝나므로 알림만 띄움).
@@ -972,6 +974,29 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
   - claude orchestrator는 답변 본문이 "429", "rate limit", "too many requests" 같은 문구를 인용할 수 있어서, 화면 맨 아래(입력창 위)의 **마지막 블록이 `API Error`로 시작할 때만** 오류로 봅니다(회사 고유 문구는 `llm_error_patterns`가 그 블록의 시작과 일치할 때). 답변 문단 안의 인용은 무시합니다. opencode는 adapter의 오류 기록(`statusCode`, `isRetryable`)만 믿고 화면 문구는 보지 않습니다. 이 기록은 1.x는 orchestrator의 plugin이, 2.x는 bridge가 남기며(작업 agent와 같은 `<이름>-llm.json`), orchestrator의 권한·질문 처리는 기록과 무관하게 그대로입니다. 승인·질문을 기다리는 `blocked`는 건드리지 않습니다. 마지막 기록이 중단(`MessageAbortedError`)이면 사람이 Esc로 멈춘 것과 구분할 수 없어 재개하지 않습니다(`llm_skip`의 `previous`에 그 앞 오류를 적습니다). `hctrl watch`를 시작할 때 idle/done이거나 LLM 오류로 `blocked`인 opencode orchestrator는 시작 전 10분 안의 오류 기록까지 봅니다(이미 재개했거나 포기한 오류는 제외). 그보다 오래된 오류로 멈춰 있으면 재개하지 않고 알림을 한 번 보냅니다. 오류 뒤에 정상 종료(`done`) 기록이 있으면 끝난 오류로 보고, opencode agent를 새 대화로 시작하면 이전 대화의 오류 기록은 지웁니다.
 - hctrl은 **입력창에 보내지 않은 글이 있으면 그 창에 입력하지 않습니다**(합쳐져 하나의 지시로 전송됩니다. opencode 2.x는 Esc로 멈춘 지시를 입력창에 되돌립니다). orchestrator에게 보내는 알림(재시작 등)은 herdr 알림으로 대신하고, 역할 변경 알림과 `hctrl ask`는 이유를 알리고 멈춥니다(글을 보내거나 지운 뒤 다시). `hctrl restart`는 `/exit`를 입력하는 대신 Ctrl+C로 종료하며, 그 글은 지워집니다. `hctrl run`/`send`의 지시와 `restart --fresh`의 인수인계 요청도 보내지 않고 실패로 알립니다. claude 입력창의 흐린 안내문·다음 지시 제안은 글로 보지 않습니다.
 - orchestrator에게는 "`hctrl wait`가 timeout이면 `hctrl status`로 판단하고, working이 오래 지속되면 사용자에게 보고하며, 재전송은 하지 않는다"고 안내되어 있습니다.
+
+### LLM fallback (`fallback_model`)
+
+작업 agent나 orchestrator에 `fallback_model`을 두면, 설정 모델이 LLM 오류·한도로 멈췄을 때 **같은 대화를 그 모델로 이어 갑니다**. 작업 agent는 `hctrl send`/flow 단계 안에서만, orchestrator는 `hctrl watch`(`_hc` 탭)가 돌고 있을 때입니다.
+
+```yaml
+x1: { kind: claude,   model: sonnet, fallback_model: haiku }
+x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, fallback_model: openai/gpt-5 }
+```
+
+| 오류 | 동작 |
+|---|---|
+| 사용 한도(quota·잔액·구독 한도) | 바로 전환. opencode는 fallback이 **같은 제공자**면 전환하지 않습니다(계정 한도는 그 제공자 전체가 막힘). claude의 5시간·주간 한도는 대부분 계정 공통이라 전환을 시도하되, fallback도 한도면 실패로 끝내지 않고 **리셋까지 기다립니다**(알림 1회) |
+| 일시 오류(rate limit, 5xx, 연결 끊김) | CLI 자체 재시도가 끝나 hctrl이 처음 본 때 바로 전환(`llm_retry_max`의 같은 모델 재개는 하지 않음) |
+| 인증 오류, 사용자 Esc, 잘못된 요청(400)·콘텐츠 정책 | 전환하지 않음(기존 처리) |
+| context 한도 | 전환하지 않음(위의 새 대화 재시작이 처리) |
+
+- **claude**: 과부하(529/500)는 claude의 자체 `fallbackModel`(hctrl이 `--settings`에 넣음, 값을 바꾸면 재시작 필요)이 처리하고, 429·한도는 hctrl이 `--resume <대화> --model <fallback>`로 다시 시작해 이어 하라고 지시합니다. `model`이 없으면 돌아올 값이 없어 429·한도 전환은 하지 않습니다.
+- **opencode 2.x**: 서비스 API로 그 대화의 모델만 바꿉니다. **1.x와 agy는 아직 지원하지 않습니다.**
+- 작업 agent는 **단계당 1회**입니다. fallback 모델에서도 hctrl이 판정하는 오류가 나면 두 오류를 함께 적어 `failed`로 끝내고(원래 모델로 다시 시도하지 않음, 단계 재시도 없음) 알립니다.
+- **복귀**: 단계가 끝나면(성공·실패·중단) 설정 모델로 되돌립니다. 2.x에서 그 사이 사용자가 모델을 직접 바꿨으면 덮어쓰지 않습니다. claude는 같은 대화를 설정 모델로 다시 시작합니다. agent가 아직 작업 중이면 "복귀 대기"로 남기고 다음 단계 시작 전에 되돌립니다. `hctrl restart`나 `hctrl up`으로 시작하면 항상 설정 모델입니다.
+- **orchestrator**는 단계가 없어 **사용자 요청(마지막으로 직접 친 글)당 1회**입니다. 전환하면 대화창의 지시 첫 줄이 `[hctrl] LLM 오류(…)로 모델을 <모델>로 바꿔 이어 갑니다`입니다. fallback에서도 오류가 나면 두 오류를 알리고 더 재개하지 않습니다(claude 한도는 위처럼 기다림). 입력창에 보내지 않은 글이 있으면 전환을 보류합니다. **복귀**는 새 요청이 들어올 때입니다: `hctrl ask`는 지시를 보내기 전에, 창에 직접 친 경우에는 watcher가 감지한 다음 점검에서 되돌립니다(claude가 작업 중이면 끊지 않고 쉴 때). context 한도 재시작이나 `hctrl restart`는 설정 모델로 시작합니다.
+- 전환하면 **새 모델이 대화 전체를 다시 읽으므로** 비용이 듭니다. `hctrl status`에 `fallback 중: <모델>`이 보이고, 전환 때 알림, `answers.jsonl`에 `llm_fallback` / `llm_fallback_giveup` / `llm_fallback_revert`가 남습니다.
 
 ### opencode 2.x에서의 차이
 

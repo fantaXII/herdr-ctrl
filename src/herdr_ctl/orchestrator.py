@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -511,6 +512,14 @@ def ask(ctx, tab_name: str, text: str) -> None:
     if ctxlimit.broken(ctx, name, st):
         raise RuntimeError(f"orchestrator '{name}'의 대화가 context 한도로 망가졌습니다. 곧 새 대화로 재시작합니다(watcher). "
                            f"급하면 hctrl restart {name} --no-handoff")
+    from . import fallback
+    if fallback.record(ctx.project, name):  # a new request starts on the configured model again
+        result = fallback.revert(ctx, name)
+        if result == "reverted" and tab.orchestrator.kind == "claude":
+            from .runner import wait_ready_grace
+            wait_ready_grace(ctx, name)  # it was restarted
+        elif result == "pending":
+            print(f"[hctrl] {name}: 설정 모델로 되돌리지 못했습니다. 이번 지시는 fallback 모델이 처리하고, 쉬면 되돌립니다", file=sys.stderr)
     start_ask(ctx, tab)
     pb = pending_brief_path(ctx, name)
     if pb:

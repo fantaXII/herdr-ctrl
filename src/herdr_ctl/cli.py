@@ -1247,7 +1247,7 @@ def cmd_watch(args) -> int:
     again: Reexec | None = None
     resume = None
     with TtyKeys() as keys:  # _hc tab: key menu (settings UI, changes, status, pending)
-        menu = Menu(project, cooked=keys.cooked, fixed=True)  # target tab pinned at the top of the pane
+        menu = Menu(project, cooked=keys.cooked, fixed=True, h=h)  # target tab pinned at the top of the pane
         try:
             reopen = os.environ.pop(REOPEN_UI_ENV, None)
             port, _, secret = os.environ.pop(RESUME_UI_ENV, "").partition(":")

@@ -6,6 +6,7 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -57,6 +58,12 @@ def wait_plugin_ready(ctx, m, started: float) -> bool:
             return True
         time.sleep(0.5)
     return True
+
+
+def _since(step: dict) -> float:
+    """LLM error records older than this are not about the prompt in flight: a few seconds of slack before it was sent,
+    none before a switch to the fallback model (that error is why we switched)."""
+    return max(float(step.get("sent_at") or 0) - 5, float(step.get("llm_floor") or 0))
 
 
 def wait_ready_grace(ctx, name: str) -> None:
@@ -141,9 +148,10 @@ def claude_limit_after_retries(project, name: str, line: str, since: float) -> s
 
 
 def claude_limit(marker: str, body: str) -> bool:
-    """`body` (a block's first line, marker stripped) is Claude Code's own limit / balance message. `marker`: `●`, `∷` or `⎿`."""
+    """`body` (a block's first line, marker stripped) is Claude Code's own limit / balance message. `marker`: `●`, `⎿` or
+    `∷` (2.1.337 prints its API errors and notices under it, measured)."""
     body = body.strip()
-    if marker == "⎿":
+    if marker == "⎿" or (marker == "∷" and not body.startswith("API Error")):
         return bool(CLAUDE_LIMIT_RE.match(body))
     return body.startswith("API Error") and bool(CLAUDE_LIMIT_RE.search(body))
 
@@ -459,6 +467,7 @@ class Runner:
                 except HerdrError as e:
                     return "timeout", f"agent '{name}'가 이전 작업을 끝내지 않았습니다: {e}"
             wait_ready_grace(self.ctx, name)
+            self._fallback_revert(name)  # left over from a step that could not go back (busy agent, killed worker)
             text = _expand(step["prompt"], out, prev)
             parts = [text, "", f"[hctrl] 작업이 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
             pb = pending_brief_path(self.ctx, name)
@@ -482,6 +491,8 @@ class Runner:
                 return err
             return self._finish_turn(step, name, out, blocked, deadline)
         finally:
+            if step.get("fallback"):  # success, failure or stop: the next use starts on the configured model
+                self._fallback_revert(name)
             self._unlock(name)
 
     def _start_blocked(self, step: dict, name: str):
@@ -492,6 +503,10 @@ class Runner:
         hit = self._stuck(step, name, since=0.0)
         if hit is None:
             return (None, None) if self._status(name) != "blocked" else (None, self._blocked_msg(step, name))
+        if hit[0] == "limit":
+            from . import fallback
+            if fallback.target(self.ctx, name, *hit):  # an old limit does not stop the step: if it still holds, switch again
+                return hit, None
         if hit[0] in ("auth", "limit"):
             return None, self._blocked_msg(step, name)
         return hit, None
@@ -518,7 +533,7 @@ class Runner:
         no approval wait. None: a real wait, no opencode agent, or not certain (then blocked keeps its old meaning)."""
         from .ocadapter import llm_blocked_now
         if since is None:
-            since = float(step.get("sent_at") or 0) - 5
+            since = _since(step)
         return llm_blocked_now(self.ctx, name, since)
 
     def _stale_blocked(self, name: str, wait: bool = True) -> bool:
@@ -1083,12 +1098,17 @@ class Runner:
 
     def _limit_wait(self, step: dict, name: str, out: Path, deadline: float, line: str, who: dict):
         """claude says `Usage limit reached · continuing automatically`: no failure, no resume text typed. One notification per
-        wait, then a short look every LIMIT_WAIT_POLL_S (the step's own time limit still ends it). ("busy", False) / ("final", ...)."""
-        if not step.get("limit_wait_told"):
-            step["limit_wait_told"] = True
+        wait, then a short look every LIMIT_WAIT_POLL_S (the step's own time limit still ends it). ("busy", False) / ("final", ...).
+        Also for a claude on its fallback model that hit the limit too (a subscription limit is the account's): told once per
+        step, and the step waits on that model."""
+        switched = bool(step.get("fallback")) and not step["fallback"].get("failed")
+        told = "fallback_limit_told" if switched else "limit_wait_told"
+        if not step.get(told):
+            step[told] = True
             self._save()
-            ua.audit(self.project, "llm_limit_wait", who, reason=line[:200])
-            self._notify("LLM 사용 한도", f"agent '{name}': {line[:160]} — 한도가 풀리면 claude가 스스로 이어 갑니다. 이 단계는 계속 기다립니다")
+            ua.audit(self.project, "llm_limit_wait", who, reason=line[:200], **({"model": step["fallback"]["to"]} if switched else {}))
+            what = "fallback 모델도 한도입니다. 리셋까지 기다립니다" if switched else "한도가 풀리면 claude가 스스로 이어 갑니다. 이 단계는 계속 기다립니다"
+            self._notify("LLM 사용 한도", f"agent '{name}': {line[:160]} — {what}")
         end = min(time.time() + float(os.environ.get("HC_LIMIT_WAIT_S", LIMIT_WAIT_POLL_S)), deadline)
         while time.time() < end:
             self._check_stop()
@@ -1182,7 +1202,7 @@ class Runner:
         tab = self.ctx.cfg.tab_of(name)
         pol = tab.policy if tab else {**DEFAULT_POLICY, "llm_error_patterns": []}
         rec = self.ctx.state.member(name) or {}
-        since = float(step.get("sent_at") or 0) - 5
+        since = _since(step)
         from_blocked = hit is not None
         if self._aborted(name, since):
             if not from_blocked:
@@ -1203,6 +1223,10 @@ class Runner:
                 hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
             who0 = {"agent": name, "tab": tab.name if tab else "?"}
             line = claude_auto_continue(screen) if hit is None and m is not None and (m.kind or "claude") == "claude" else None
+            if line is not None and m.fallback_model and not step.get("fallback"):  # a limit: try the other model first
+                from . import fallback
+                if fallback.target(self.ctx, name, "limit", line):
+                    hit, line = ("limit", line), None
             if line is not None:  # claude waits for the reset and goes on by itself: the step waits too, the user is told once
                 return self._limit_wait(step, name, out, deadline, line, who0)
             step.pop("limit_wait_told", None)
@@ -1221,6 +1245,9 @@ class Runner:
         who = {"agent": name, "tab": tab.name if tab else "?"}
         if kind == STALE:
             return self._stale_resume(step, name, out, deadline, who, since)
+        r = self._fallback(step, name, out, deadline, kind, reason, who, pol, from_blocked)
+        if r is not None:
+            return r if r[0] else None
         done = step.setdefault("llm_resumes", [])
         if kind == "limit":
             self.no_retry = True
@@ -1281,6 +1308,76 @@ class Runner:
             return "final", err[0], err[1]
         step["llm_worked"] = True  # the prompt was delivered and the turn ran (agent_prompt --wait)
         return "sent", blocked
+
+    def _fallback(self, step: dict, name: str, out: Path, deadline: float, kind: str, reason: str, who: dict, pol: dict,
+                  from_blocked: bool):
+        """Go on in the same conversation on `fallback_model` (fallback.py), once per step. None: no fallback for this
+        error, handle it as usual. (None,): what looked like an error on the screen was not one of the new turn.
+        Else what _llm_recover returns."""
+        from . import fallback
+        m = self.ctx.cfg.member(name)
+        used = step.get("fallback")
+        if used:
+            if used.get("failed"):
+                return None
+            if m is not None and m.kind == "claude" and not from_blocked \
+                    and fallback.claude_turn_failed(self.ctx, name, float(step.get("llm_floor") or 0)) is False:
+                return (None,)  # an old error line replayed on the restarted screen
+            if m is not None and m.kind == "claude" and kind == "limit":  # the account's limit: waiting is what is left
+                return self._limit_wait(step, name, out, deadline, reason, who)
+            self.no_retry = True
+            both = f"원래 모델 {used.get('from') or '(기본)'}: {used['first']} / fallback {used['to']}: {reason[:160]}"
+            ua.audit(self.project, "llm_fallback_giveup", who, to=used["to"], reason=reason[:200], first=used["first"])
+            self._notify("LLM fallback 실패", f"agent '{name}': {both[:300]}")
+            return "final", "failed", f"fallback 모델에서도 LLM 오류입니다. {both}"
+        to = fallback.target(self.ctx, name, kind, reason, pol.get("llm_error_patterns"))
+        if to is None:
+            return None
+        refused = self._draft_refusal(name)
+        if refused:
+            return "final", *refused
+        try:
+            fallback.switch(self.ctx, name, to, lock_owner=self.rec["id"])
+        except fallback.Unavailable as e:  # nothing was touched
+            step["fallback"] = {"to": to, "failed": True}
+            ua.audit(self.project, "llm_fallback_giveup", who, to=to, reason=str(e)[:200], first=reason[:200])
+            return None
+        except fallback.SwitchFailed as e:
+            self.no_retry = True
+            ua.audit(self.project, "llm_fallback_giveup", who, to=to, reason=str(e)[:200], first=reason[:200])
+            self._notify("LLM fallback 실패", f"agent '{name}': {to}로 전환하지 못했습니다 — {e}")
+            return "final", "failed", f"fallback 모델({to})로 전환하지 못했습니다: {e} (원래 오류: {reason[:160]})"
+        step["fallback"] = {"to": to, "from": m.model, "first": reason[:200], "kind": kind, "at": time.time()}
+        step["llm_floor"] = time.time()
+        self._save()
+        ua.audit(self.project, "llm_fallback", who, reason=reason[:200], to=to, **{"from": m.model})
+        self._notify("LLM fallback 전환", f"agent '{name}': {m.model or '(기본 모델)'} → {to} ({reason[:120]}). "
+                                          "대화 전체를 새 모델이 다시 읽습니다")
+        if m.kind == "claude":
+            wait_ready_grace(self.ctx, name)
+        text = f"[hctrl] LLM 오류로 중단됐습니다. 이어서 작업하고 결과를 {out}에 쓰세요"
+        step["sent_at"] = time.time()
+        typed = m.kind == "opencode" and self._status(name) == "blocked"  # 2.x stays blocked until new input
+        blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step,
+                                    llm_since=step["llm_floor"], typed=typed)
+        if err:
+            if err[0] == "failed":  # a turn that fails at once looks like no reaction to herdr: judge the error itself
+                again = self._llm_recover(step, name, out, deadline)
+                if again is not None:
+                    return again
+            return "final", err[0], err[1]
+        return "sent", blocked
+
+    def _fallback_revert(self, name: str) -> None:
+        """Back to the configured model (the step is over, or one starts and an earlier revert is still pending)."""
+        from . import fallback
+        try:
+            result = fallback.revert(self.ctx, name, lock_owner=self.rec["id"])
+            m = self.ctx.cfg.member(name)
+            if result == "reverted" and m is not None and m.kind == "claude":
+                wait_ready_grace(self.ctx, name)  # it was restarted
+        except Exception as e:  # noqa: BLE001 - the step's own result must not be lost to this
+            print(f"[hctrl] {name}: fallback 모델에서 되돌리지 못했습니다: {e}", file=sys.stderr)
 
     def _stale_resume(self, step: dict, name: str, out: Path, deadline: float, who: dict, since: float):
         """The agent is `blocked` with nothing open behind it and no result file: nobody is going to answer, so (after no
