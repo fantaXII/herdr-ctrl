@@ -136,6 +136,17 @@ def support_notes(cfg, project: Project) -> list[str]:
     return [("" if ok else "⚠ ") + text]
 
 
+QUOTA_MSG_RE = re.compile(r"insufficient_quota|exceeded your current quota|Insufficient credits", re.I)
+
+
+def is_quota_error(e: dict) -> bool:
+    """An error record no retry changes (measured docs/cli-gap-probe.md 1.2/1.3): 2.x `provider.quota`, 1.x/2.x status 402,
+    or a quota/credit message. A plain 429 (rate limit) is not one."""
+    if e.get("name") == "provider.quota" or e.get("statusCode") == 402:
+        return True
+    return bool(QUOTA_MSG_RE.search(f"{e.get('message') or ''} {e.get('responseBody') or ''}"))
+
+
 class _AdapterBase:
     """What 1.x and 2.x share: where hctrl keeps its per-agent files, and how an LLM failure record is read."""
     uses_plugin = True
@@ -148,8 +159,9 @@ class _AdapterBase:
         return self.dir(project) / f"{name}-llm.json"
 
     def llm_status(self, project: Project, name: str, since: float) -> tuple[str, str] | None:
-        """('auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
-        5xx is 'retry'; 401/403 is 'auth'; non-retryable errors are not for hctrl to resume. An error followed by a turn
+        """('limit'|'auth'|'retry', reason) from the last record newer than `since`, or None. A retryable API error, 429, or
+        5xx is 'retry'; 401/403 is 'auth'; 402, 2.x `provider.quota` and a quota/credit message are 'limit' (told, never
+        resumed); other non-retryable errors are not for hctrl to resume. An error followed by a turn
         that ended normally (`done`) is over."""
         rec = read_json(self.llm_path(project, name))
         events = rec.get("events") if isinstance(rec, dict) else None
@@ -164,6 +176,8 @@ class _AdapterBase:
         reason = f"{e.get('name') or 'error'} {code or ''} {msg}".strip()
         if e.get("type") == "stall":  # a loop hctrl's plugin cut; a turn that only thought is think_stall's, not an error
             return ("retry", reason) if e.get("name") == LOOP_STALL else None
+        if is_quota_error(e):
+            return "limit", reason  # retrying cannot help: the quota / balance is used up
         if code in (401, 403):
             return "auth", reason
         if (e.get("final") and e.get("name") in STALL_ERRORS) or e.get("isRetryable") or (isinstance(code, int) and (code == 429 or code >= 500)):

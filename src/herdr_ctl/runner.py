@@ -99,6 +99,28 @@ def is_auth_line(ln: str) -> bool:
 LLM_AUTH_MSG = "LLM 인증 오류 — 사용자 확인 필요"
 # an answer no retry changes: the quota / usage limit is used up (agy prints these; they stop its own retries too)
 LLM_LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached", re.I)
+# Claude Code's limit / balance texts (docs/cli-gap-probe.md 1.1: `Credit balance too low` and `spend limit reached` measured, the rest
+# from the binary's strings). Only counted inside a block Claude Code marks as an error, never in text an agent printed: a `⎿` line
+# (starts with it) or an `API Error` block (anywhere in it). A plain `Request rejected (429)` / `Rate limited` is a retry, not a limit.
+CLAUDE_LIMIT_RE = re.compile(r"credit balance (is )?too low|spend limit reached|you've hit your|you've reached your|you're out of (extra )?usage|"
+                             r"out of usage credits|your org is out of usage|usage limit reached|weekly usage limit|monthly spend limit|"
+                             r"shared budget|budget limit reached", re.I)
+
+
+def claude_limit(marker: str, body: str) -> bool:
+    """`body` (a block's first line, marker stripped) is Claude Code's own limit / balance message. `marker`: `●` or `⎿`."""
+    body = body.strip()
+    if marker == "⎿":
+        return bool(CLAUDE_LIMIT_RE.match(body))
+    return body.startswith("API Error") and bool(CLAUDE_LIMIT_RE.search(body))
+
+
+def claude_limit_line(ln: str) -> bool:
+    """A screen line (marker still on) that is Claude Code's limit message, see claude_limit."""
+    s = ln.strip()
+    return bool(s) and s[0] in "●⎿" and claude_limit(s[0], s[1:])
+
+
 LLM_LIMIT_MSG = "LLM 사용 한도 도달 — 사용자 확인 필요"
 LLM_STREAK_RESET_S = 300.0  # a new error this long (or 2x the interval, if more) after the last resume, with the agent having worked, starts a new streak
 
@@ -131,7 +153,7 @@ def classify_llm_error(screen: str, extra: list[str] | None = None) -> tuple[str
     tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-LLM_TAIL_LINES:]
     tail = [ln for ln in tail if "Retrying in" not in ln]
     for ln in reversed(tail):
-        if LLM_LIMIT_RE.search(ln):
+        if LLM_LIMIT_RE.search(ln) or claude_limit_line(ln):
             return "limit", ln  # before the rest: retrying cannot help
     for ln in reversed(tail):
         if is_auth_line(ln) and (LLM_ERR_RE.search(ln) or LLM_CONTEXT_RE.search(ln)):
@@ -1061,7 +1083,7 @@ class Runner:
         from .ocadapter import adapter_for
         from .orchresume import claude_interrupted, opencode_interrupted
         m = self.ctx.cfg.member(name)
-        if m is None or m.kind not in ("claude", "opencode"):
+        if m is None or m.kind not in ("claude", "opencode", "agy"):
             return False
         try:
             screen = self.h.pane_read(self.ctx.state.member(name)["pane_id"], lines=80, source="visible")
@@ -1069,12 +1091,25 @@ class Runner:
             screen = ""
         if m.kind == "claude":
             return claude_interrupted(screen)
+        if m.kind == "agy":
+            from . import agy
+            if agy.interrupted(screen):
+                return True
+            sess = self._agy_session(name)
+            return bool(sess) and agy.transcript_canceled(sess, since)
         ad = adapter_for(self.project)
         if ad is not None and ad.own_abort(self.project, name, since):
             return False  # the screen's `interrupted` is hctrl's plugin cutting a loop
         if opencode_interrupted(screen):
             return True
         return ad is not None and ad.interrupted(self.project, name, since)
+
+    def _agy_session(self, name: str) -> str | None:
+        try:
+            sess = self.h.agent_get(name).get("agent_session")
+        except (HerdrError, KeyError):
+            return None
+        return str(sess.get("value") or "") or None if isinstance(sess, dict) else None
 
     def _noresult_resume(self, step: dict, name: str, out: Path, deadline: float):
         """The turn is over without {out} and nothing explains it (e.g. an answer cut off midway): ask the agent to go on
@@ -1084,11 +1119,13 @@ class Runner:
         done = step.get("noresult_resumes") or []
         tab = self.ctx.cfg.tab_of(name)
         pol = tab.policy if tab else DEFAULT_POLICY
-        if m is None or m.kind not in ("claude", "opencode") or len(done) >= noresult_max() \
+        if m is None or m.kind not in ("claude", "opencode", "agy") or len(done) >= noresult_max() \
                 or time.time() + llm_interval(pol) > deadline \
                 or self._status(name) not in READY_STATES \
                 or self._aborted(name, float(step.get("sent_at") or 0) - 5):
             return None
+        if m.kind == "agy" and self._agy_dialog(name):
+            return None  # a dialog is open: text typed now would answer it
         refused = self._draft_refusal(name)
         if refused:
             return "final", *refused

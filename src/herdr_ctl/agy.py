@@ -116,6 +116,36 @@ def last_user_prompt(conversation_id: str) -> float | None:
     return None
 
 
+def transcript_canceled(conversation_id: str, since: float) -> bool:
+    """The newest transcript row is a step the user cancelled (`status: CANCELED`, measured: Esc at a tool dialog) created at or
+    after `since`. Esc while the model only thinks leaves no row: the screen (`interrupted`) is the main signal."""
+    path = transcript_path(conversation_id)
+    if path is None:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - TAIL_BYTES))
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("status") != "CANCELED":
+            return False
+        try:
+            return datetime.fromisoformat(str(row.get("created_at")).replace("Z", "+00:00")).timestamp() >= since
+        except ValueError:
+            return False
+    return False
+
+
 # ------------------------------------------------------------------ screen
 BORDER_RE = re.compile(r"^\s*[─━╌╍┄]{10,}\s*$")
 MODE_HINT_RE = re.compile(r"^(auto|plan|accept-edits) mode:.*\(shift\+tab to cycle\)\s*$", re.I)
@@ -149,6 +179,21 @@ def input_has_text(screen: str) -> bool:
     if footer.startswith("? for shortcuts"):
         return False
     return True
+
+
+INTERRUPTED_PREFIX = "Interrupted · What should Antigravity CLI do instead?"
+
+
+def interrupted(screen: str) -> bool:
+    """The last turn was stopped by the user: the block above the input box ends with `⎿  Interrupted · What should
+    Antigravity CLI do instead?` (measured on 1.5.27, Esc at a tool dialog and while the model thought)."""
+    lines = screen.splitlines()
+    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    if not borders:
+        return False
+    above = lines[:borders[-2] if len(borders) >= 2 else borders[-1]]
+    last = next((ln.strip() for ln in reversed(above) if ln.strip()), "")
+    return last.startswith("⎿") and last.lstrip("⎿ \t").startswith(INTERRUPTED_PREFIX)
 
 
 # the answers an LLM gives that no retry fixes (j0050 7: changelog texts, not provoked): shown for the user to act on

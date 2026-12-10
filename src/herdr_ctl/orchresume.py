@@ -46,6 +46,12 @@ def check_interval_s() -> float:
 
 def _last_block(screen: str) -> str | None:
     """The first line (marker stripped) of the last block Claude Code printed above the input box."""
+    got = _last_block_marked(screen)
+    return None if got is None else got[1]
+
+
+def _last_block_marked(screen: str) -> tuple[str, str] | None:
+    """(marker, first line with the marker stripped) of the last block Claude Code printed above the input box."""
     from .progress import BORDER_RE
     lines = screen.splitlines()
     border = max((i for i, ln in enumerate(lines) if BORDER_RE.match(ln)), default=None)
@@ -53,7 +59,7 @@ def _last_block(screen: str) -> str | None:
         lines = lines[:border]
     tail = [ln.strip() for ln in lines if ln.strip()][-12:]
     starts = [ln for ln in tail if ln[0] in _MARKERS]
-    return starts[-1].lstrip(_MARKERS + " \t") if starts else None
+    return (starts[-1][0], starts[-1].lstrip(_MARKERS + " \t")) if starts else None
 
 
 def claude_interrupted(screen: str) -> bool:
@@ -76,11 +82,15 @@ def opencode_interrupted(screen: str) -> bool:
 
 
 def claude_screen_error(screen: str, extra: list[str] | None = None) -> tuple[str, str] | None:
-    """('auth'|'retry', line) when the last block Claude Code printed above the input box is an API error, else None."""
-    from .runner import is_auth_line
-    body = _last_block(screen)
-    if body is None or "Retrying in" in body:
+    """('limit'|'auth'|'retry', line) when the last block Claude Code printed above the input box is an API error, or
+    the `⎿ Credit balance too low` kind of limit message (told, never resumed), else None."""
+    from .runner import claude_limit, is_auth_line
+    got = _last_block_marked(screen)
+    if got is None or "Retrying in" in got[1]:
         return None  # Claude Code's own retry: the agent is (about to be) working again
+    marker, body = got
+    if claude_limit(marker, body):
+        return "limit", body
     low = body.lower()
     if body.startswith("API Error") or any(p.strip() and low.startswith(p.strip().lower()) for p in (extra or [])):
         return ("auth" if is_auth_line(body) else "retry"), body

@@ -1,0 +1,201 @@
+# claude·opencode·agy 공통 기능 격차 실측
+
+측정일: 2026-12-10. 환경: WSL2, claude **2.1.316**, opencode **1.19.4**(PATH) / **2.4.3**(`opencode2`), agy **1.5.27**.
+이 문서는 코드를 고치지 않고 측정만 한 기록이다. 표기: **실측** = 직접 돌려 본 것, **번들** = 바이너리 `strings`에서 찾은 문구
+(화면에 어떻게 조립되어 나오는지는 확인 못 함), **추정** = 읽기에서 끌어낸 것, **확인 못 함** = 하지 않은 것.
+
+## 0. 측정 방법과 안전 조치
+
+- claude: `HOME`을 임시 폴더로 돌리고(`.claude.json`에 온보딩·폴더 신뢰·가짜 키 승인만 적음) `ANTHROPIC_BASE_URL=http://127.0.0.1:<포트>` +
+  가짜 `ANTHROPIC_API_KEY`로 가짜 서버(`/v1/messages`에 지정한 HTTP 상태·본문·헤더를 돌려줌)에 붙였다. 별도 tmux 창(140×40)에서 `hello` 입력.
+  `~/.claude`는 건드리지 않았다. 외부 전송 없음(로컬 포트만).
+- opencode: `HOME`·`XDG_CONFIG/DATA/STATE/CACHE_HOME`을 임시 폴더로 분리, provider `@ai-sdk/openai-compatible`의 baseURL을 가짜 OpenAI 호환 서버로.
+  2.x는 `opencode2 --standalone`(사용자의 서비스는 건드리지 않음). 기록은 임시 `opencode.db`(`message`/`session_message`)를 읽었다.
+- agy: **가짜 서버를 붙일 방법을 찾지 못했다**(§2). Esc 측정(§3)만 실제 agy를 `--mode plan`으로 띄워 짧은 프롬프트 3개를 보냈다
+  (agy는 Google 로그인이 `~/.gemini`에 있어 `HOME`을 분리할 수 없었다. 폴더 신뢰·설정은 바꾸지 않았고, 대화 1개가
+  `~/.gemini/antigravity-cli/brain/8a637814-…`에 남았다).
+- 실제 계정 한도는 건드리지 않았다. 한도 응답은 모두 가짜 서버가 만들었다. 가짜 서버는 측정 뒤 모두 껐다.
+- 측정용 스크립트는 저장소에 넣지 않았다(임시 폴더). 필요하면 1단계 결과에서 `scripts/`로 옮길 수 있다(`fake_anth.py`: 모드 429/credit/unified/billing/529/503).
+
+---
+
+## 1. 격차 1 — 사용 한도(quota/usage limit) 감지
+
+### 1.1 claude
+
+**실측** (가짜 Anthropic 서버). 입력 `hello` 뒤 화면. claude는 429·5xx를 **자체 재시도 10번**(약 3분, 간격 0.5→…→32초) 한 뒤 멈춘다.
+
+| 서버 응답 | 재시도 중 줄 (`✻`) | 재시도가 끝난 뒤 마지막 블록 |
+|---|---|---|
+| 429 `rate_limit_error` "Number of request tokens has exceeded your per-minute rate limit" | `✻ 429 Number of request tokens has exceeded your per-minute rate limit · Retrying in 6s · attempt 6/10` | `● API Error: Request rejected (429) · Number of request tokens has exceeded your per-minute rate limit` |
+| 429 `billing_error` "spend limit reached (daily; resets 2026-12-11 00:00 UTC)" | `✻ 429 spend limit reached (daily; resets 2026-12-11 00:00 UTC) · Retrying in 2s · attempt 5/10` | `● API Error: Request rejected (429) · spend limit reached (daily; resets 2026-12-11 00:00 UTC)` |
+| 429 + `anthropic-ratelimit-unified-status: rejected`, `…-5h-status: rejected`, `…-representative-claim: five_hour`, `…-reset`(API 키 모드) | `✻ 5-hour limit reached · Retrying in 2s (1:52pm) · attempt 5/10` ← 헤더를 읽어 문구가 바뀜 | `● API Error: Request rejected (429) · Rate limited` (본문 메시지만 남고 한도 문구는 사라짐) |
+| 400 `invalid_request_error` "Your credit balance is too low to access the Anthropic API…" | 재시도 없음 | `  ⎿  Credit balance too low · Add funds: https://platform.claude.com/settings/billing` (`API Error` 접두사 **없음**, 마커 `⎿`) |
+| 529 `overloaded_error` | `✻ 529 Overloaded · Retrying in 19s · attempt 6/10` + `  ⎿  If it persists, check your inference gateway (127.0.0.1:18813).` | `● API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your` / `  inference gateway (…).` |
+
+- 재시도 중에는 `esc to interrupt`가 푸터에 있고(작업 중), 끝나면 `✻ <동사> for 3m 8s · done HH:MM AM` 줄과 빈 입력창.
+- **현재 코드에 대어 본 결과(실측, 위 화면을 그대로 넣어 `orchresume.claude_screen_error` / `runner.classify_llm_error` 호출)**:
+  - credit 화면 → 둘 다 `None`. **잔액 부족은 감지되지 않는다.**
+  - 429 4가지(일반·billing·unified·한도) → 모두 `('retry', …)`. 일반 429와 spend limit 429가 **같은 'retry'**로 분류되어 재개가 계속 반복된다.
+  - 529 → `('retry', …)` (맞음).
+
+**번들 문자열** (claude.exe `strings`, 조립 방식은 확인 못 함 — 구독 계정의 실제 한도 화면은 못 봤다):
+`You've hit your ` / `You've reached your ` / `You're out of usage credits` / `You're out of extra usage` / `Out of usage credits` /
+`usage credit limit reached` / `Usage limit reached` / `5-hour usage limit` / `you have reached your weekly usage limit` /
+`You've hit your monthly spend limit.` / `You've hit your team's shared budget.` / `You've hit your channel's monthly spend limit.` /
+`You've reached your Fable limit.` / `Credit balance is too low` / `Credit balance too low ` / `Budget limit reached ($` /
+`Your org is out of usage ` / `Your usage allocation has been disabled by your admin` / `Your group's usage limit is set to $0` /
+`new messages wait for your usage limit to reset` / `Automatic continue stopped after repeated usage limit hits` /
+`/upgrade to increase your usage limit.` / `Fast limit reached and temporarily disabled` /
+`Server is temporarily limiting requests (not your usage limit)` (이건 한도가 **아닌** 429 — 구분 필요).
+- 자체 안내 문구(번들): `Anthropic API: "401", "Invalid API key", "Please run /login", "rate limited", "overloaded", "529", "credit balance too low", "usage limit reached"`.
+- 구독 한도는 claude가 직접 기다렸다 이어 가는 기능(`Continue automatically at usage limit`, `wait for the limit to reset`)이 있다 — 켜져 있으면 화면이 "대기"로 보일 수 있다(**확인 못 함**).
+
+### 1.2 opencode 1.x (1.19.4)
+
+**실측** (가짜 OpenAI 호환 서버, TUI + `opencode.db`).
+
+| 서버 응답 | 화면 | 기록 (`message.error`) | 동작 |
+|---|---|---|---|
+| 429 `rate_limit_exceeded` "Rate limit reached for requests", `retry-after: 2` | 입력 아래에 빨간 줄 `Rate limit reached for requests` (≈5번 재시도 뒤 멈춤) | `{"name":"APIError","data":{"message":"Rate limit reached for requests","statusCode":429,"isRetryable":true,"responseHeaders":{…"retry-after":"2"…},"responseBody":"{…rate_limit_exceeded…}"}}` | 재시도 ≈5번 후 오류로 끝 |
+| 429 `insufficient_quota` "You exceeded your current quota, please check your plan and billing details." | `You exceeded your current quota, please check your plan and billing details. [retrying attempt #4]` (끝나지 않고 간격이 길어지며 계속 재시도, 5분 넘게 `error`가 안 생김) | `error` 없음(진행 중). 로그에 `AI_APICallError`가 반복 | **끝없이 재시도.** 429라서 `llm_status`는 'retry'로 본다 |
+| 402 "Insufficient credits. Add more using https://openrouter.ai/settings/credits" | 빨간 줄 `Insufficient credits. Add more using https://openrouter.ai/settings/credits` | `APIError`, `statusCode:402`, **`isRetryable:false`**, 재시도 없음 | 즉시 오류로 끝 |
+
+- 한도는 본문 `error.type/code`가 `insufficient_quota`여도 1.x는 429 + `isRetryable:true`로만 내보내 **일반 429와 구분되지 않는다**(`responseBody`에는 남음).
+- 현재 `ocadapter.llm_status`: 402(non-retryable)는 `None`(재개 안 함, 알리지도 않음), 429는 모두 'retry' (한도 429도 재개 대상).
+- plugin 기록(`<name>-llm.json`)에는 위 `APIError` 항목(`statusCode`, `isRetryable`, `message`)이 남는다(`ocadapter.py:704`가 그렇게 적는다 — 이번에 plugin을 켜 보지는 **못했다**).
+
+### 1.3 opencode 2.x (2.4.3)
+
+**실측**.
+
+| 서버 응답 | 화면 | 기록 (`session_message`) |
+|---|---|---|
+| 429 rate limit (`retry-after: 2`) | `⚠ Retrying in 1s · attempt 6 · Rate limit reached for requests` (`attempt 11`까지 확인, **끝없이 재시도**) | assistant `retry:{attempt:11, at, error:{type:"provider.rate-limit", message, status:429, retryAfterMs:2000}}` |
+| 429 `insufficient_quota` | `Error: You exceeded your current quota, please check your plan and billing details.` (재시도 없이 2.8초 만에 끝) | assistant `finish:"error", error:{type:"provider.quota", message, status:429, response:{body}}` + `idle {outcome:"failed", error:{type:"provider.quota",…}}` |
+| 402 "Insufficient credits…" | `Error: Insufficient credits. Add more using https://openrouter.ai/settings/credits` (1.6초) | 동일하게 **`type:"provider.quota"`**, `status:402` + `idle {outcome:"failed"}` |
+
+- **2.x는 한도류를 `error.type == "provider.quota"`로 구분해 준다** (재시도 없음, 429든 402든). 일반 429는 `provider.rate-limit`(+`retryAfterMs`)로 재시도 중.
+- 푸터 `Build · m1 · 2.8s`(실패한 턴은 `interrupted`가 아님).
+- 현재 `oc2.py`에는 `provider.quota`를 다루는 코드가 없다(grep 결과 없음). `llm_status`가 2.x 오류를 어떻게 'retry'/None으로 가르는지는 이번에 호출해 보지 않았다(**확인 못 함**).
+
+### 1.4 agy (참고, 번들·기록)
+
+`agy.LIMIT_RE`의 세 문구(`exhausted your quota`, `prepaid balance is insufficient`, `5-hour usage limit reached`)는 이번에도 **화면에서 재현하지 못했다**
+(번들에서 `5-hour usage limit reached`는 changelog 문구로만 보임: "…showing an upgrade prompt instead of `"5-hour usage limit reached"` with a `"Select another model"` action…").
+번들에는 `RESOURCE_EXHAUSTED`, 내장 가이드의 `Do not retry quota or capacity errors; report them.` / `**quota** (RESOURCE_EXHAUSTED, 429, quota …)`가 있다.
+푸터 상단 한도 막대(`current ○○○○○○○○○○ 0% ⟳ 5:01pm` / `weekly ●○○○○○○○○○ 18% ⟳ dec 13, 1:20pm`)는 정상 화면에 늘 있으므로 **한도 판정에 쓰면 안 된다**.
+
+### 1.5 권장 판정 규칙 초안 (격차 1)
+
+"한도"는 **재시도해도 풀리지 않는 것** = 알리고(`LLM_LIMIT_MSG`) 재개하지 않음. 일반 429/5xx는 지금처럼 재개.
+
+1. 판정 입력은 화면 끝(`LLM_TAIL_LINES`) 한 블록이며, **재시도 중인 줄(`Retrying in`, `retrying attempt`, `⚠ Retrying`)은 제외**한다(지금도 그렇다).
+2. claude: 마지막 블록이 `API Error`로 시작하지 않아도 **`⎿`/`●` 블록 본문**이 아래 한도 패턴이면 'limit' (credit 화면이 `⎿ Credit balance too low`).
+   - 확정(실측): `Credit balance too low`, `spend limit reached`(429 본문), `5-hour limit reached`(재시도 줄에서만 보임 — 최종 줄엔 없음).
+   - 번들 근거(확정은 아님, 조립 확인 필요): `You've hit your`, `You've reached your`, `out of usage credits`, `usage limit reached`, `weekly usage limit`, `monthly spend limit`, `shared budget`, `Budget limit reached`, `out of extra usage`.
+   - 일반 `Request rejected (429)` + `rate limit`(소문자, `per-minute`, `Rate limited`)는 'retry'로 둔다. `Server is temporarily limiting requests (not your usage limit)`는 한도 **아님**.
+3. claude 재시도 중 줄의 `5-hour limit reached · Retrying in`은 지금처럼 "일하는 중"으로 두되, **같은 줄이 attempt 10/10 후 최종 `API Error … (429)`로 끝나면 'limit' 후보**임에 유의(최종 줄에는 한도 문구가 없으므로 재시도 중 줄을 한 번 기억해 두는 방법은 `decide`에 속한다).
+4. opencode 1.x: 한도는 `statusCode 402` 또는 응답 본문(`responseBody`)·메시지에 `insufficient_quota|exceeded your current quota|Insufficient credits|billing` 이 있으면 'limit'. 429 + `isRetryable`만 있는 것은 'retry'. (402는 지금은 아무 일도 하지 않는데, 알려야 한다.)
+5. opencode 2.x: **`error.type == "provider.quota"`** 이면 'limit'(402·429 모두). `provider.rate-limit`·`provider.transport` 등은 'retry'.
+6. agy: 지금 정규식 유지 + 아래 §2의 오류 블록 형태를 알게 되면 추가. 한도 막대 줄은 제외.
+7. 'limit'이면 재개 없이 한 번 알린다(`consumed` 처리해서 같은 한도를 반복 알림하지 않기).
+
+---
+
+## 2. 격차 2 — agy orchestrator의 LLM 오류 자동 재개
+
+**실측 결과: 재현하지 못했다.**
+- 가짜 서버로 503을 돌리는 방법이 없다: `agy --help`에 base URL/endpoint 플래그가 없고, 번들 `strings`에서도 API 주소를 바꾸는 환경변수(`*_BASE_URL`, `*_ENDPOINT`)를 찾지 못했다.
+  agy는 Google 로그인(`~/.gemini/antigravity-cli/…oauth`)으로 자체 서버에 붙는다. 로그인 정보를 임시 HOME으로 복사해 다른 서버를 쓰게 하는 것은 이번 범위(계정 보호)에서 하지 않았다.
+- 기존 `cli.log`, 7개의 `brain/*/transcript.jsonl`에는 LLM 오류 사례가 없다(로그의 오류는 `You are not logged into Antigravity` 계열뿐).
+- 번들에서 찾은 것(오류 **형태**의 단서, 화면 문구는 아님): `Got an error:`, `Maybe retrying, last error: `, `Not retrying due to error type`, `ContinuationInterruptedError`, `capacityRetryProvider`,
+  `retry_model_capacity_exhausted` 설정, transcript 상태 값 `"ERROR": Execution terminated due to an error.`.
+
+**transcript로 "정상으로 끝난 턴"을 판정할 수 있나 — 실측(`brain/<id>/.system_generated/logs/transcript.jsonl`)**:
+행 형태 `{step_index, source, type, status, created_at, …}`. 형태별로 본 것:
+
+| 상황 | 마지막 행 |
+|---|---|
+| 정상 종료 (`Reply with just: ok`) | `{"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"ok","input_tokens":…,"output_tokens":…}` — **`tool_calls` 없음, `content` 있음** |
+| 도구 호출 중 (같은 PLANNER_RESPONSE에 `tool_calls:[…]`가 있음) | 뒤에 `GENERIC` 행이 이어짐(`DONE`/`RUNNING`/`ERROR`/`CANCELED`) |
+| 도구 단계 오류 | `GENERIC` + `status:"ERROR"`, `error:"<문구>"` (예: 권한 거부 `permission check failed …`) |
+| 사용자 취소(도구 대화상자에서) | `GENERIC` + `status:"CANCELED"`, `content:"…Step was canceled"` |
+| 모델 응답 전에 Esc(생각 중) | **새 행 없음** — 마지막이 사용자 입력 `USER_INPUT`뿐 |
+- LLM 호출 자체가 실패했을 때 행이 생기는지는 **확인 못 함**(재현 불가). 위 표대로면 "마지막 `USER_INPUT` 뒤에 `PLANNER_RESPONSE`가 없음"이 오류·중단·진행 중 모두에서 같아 보일 것이다.
+- herdr 상태(idle/done/blocked)는 agy 오류 상태에서 **확인 못 함**(재현 못 함). 정상 종료 직후는 idle(화면 `>` 입력창 + `? for shortcuts` 푸터).
+
+### 2.1 권장 판정 규칙 초안 (격차 2)
+
+실제 오류 화면을 못 봤으므로 **구현 전에 근거를 더 모아야 한다**(아래 "결정 필요" 참고). 그래도 초안:
+1. `_turn_succeeded(agy)`: transcript 마지막 `USER_INPUT`(`since` 이후) 뒤에 `PLANNER_RESPONSE`(`DONE`)가 있고 그 행에 `tool_calls`가 없고 이후 행이 없으면 True. 그 외 False(지금과 같은 보수적 동작).
+2. 재개 대상은 "idle(READY)이고, 마지막 사용자 입력 뒤에 모델 응답이 없는데 `CANCELED`·Esc 표식(`Interrupted ·`)이 화면에 없고, 화면 끝에 오류 블록이 있는 경우"로 한정한다. 화면 오류 블록 정규식은 실제 문구를 본 뒤에 정한다.
+3. 한도(`screen_limit`)는 지금처럼 알림만, 재개 안 함.
+4. 같은 입력에 대해 재개 횟수 상한·간격은 claude orchestrator와 같은 `llmwait` 틀을 쓴다.
+
+---
+
+## 3. 격차 3 — agy 작업 agent의 noresult resume + 사용자 Esc 감지
+
+실제 agy(`--mode plan`)를 tmux(140×40)에서 띄워 두 가지로 Esc를 눌렀다. **둘 다 같은 한 줄이 나온다.**
+
+**(a) 도구 승인 대화상자에서 Esc** (plan 모드는 `wc -l …` 실행 승인을 묻는다 — 이 상태에서 눌렀다):
+```
+> /plan Read src/herdr_ctl/runner.py in chunks of 100 lines, one read_file call per chunk, …
+▸ Thought for 8s, 637 tokens
+  Checking the location and line count of src/herdr_ctl/runner.py before drafting the plan.
+● Ran (wc -l src/herdr_ctl/runner.py) (ctrl+o to expand)
+  ⎿  Interrupted · What should Antigravity CLI do instead?
+──────────────────
+>
+──────────────────
+Gemini 4 Neon │   1% │ herdr-ctrl (main*) │ plan │ ● high
+```
+(Esc 직전 화면: `> 1. Yes, run command` … `4. No, cancel` / `↑/↓ Navigate · tab Amend · ctrl+g edit/expand command` — herdr가 `blocked`로 보는 shell 대화상자.)
+transcript: `{"type":"GENERIC","status":"CANCELED","content":"…Step was canceled"}` 행이 생김.
+
+**(b) 모델이 생각 중(`⡿  Working...`, 도구 없음)일 때 Esc**:
+```
+> /plan Without using any tools, write a very long detailed essay (about 1500 words) on the history of the bicycle.
+  ⎿  Interrupted · What should Antigravity CLI do instead?
+```
+transcript: **새 행 없음**(마지막이 `USER_INPUT`).
+
+- 중단 표시 문구 원문: **`Interrupted · What should Antigravity CLI do instead?`** (앞에 `  ⎿  `, claude의 `Interrupted · What should Claude do instead?`와 같은 모양). 마커 `⎿`가 같아서
+  `orchresume._last_block`/`claude_interrupted`와 같은 방식으로 읽을 수 있다. 푸터는 정상 화면과 같은 입력창 + 모델 줄.
+- 비교: claude `Interrupted · What should Claude do instead?`(기존 코드의 가정; 이번엔 다시 재현하지 않음).
+- 다음 정상 프롬프트(`Reply with just: ok`)는 평소처럼 처리됨(Esc 상태가 남지 않음).
+- **한계**: (1) 장시간 도구 실행·스트리밍 중 Esc는 해 보지 않았다. (2) herdr 창 안에서 agy를 띄워 `agent_status`가 Esc 뒤 idle인지 done인지는 **확인 못 함**(tmux에서만 측정).
+  (3) transcript로는 (b)를 구분할 수 없고 (a)만 `CANCELED` 행이 남는다 → **화면 판정이 주**가 되어야 한다.
+
+### 3.1 권장 판정 규칙 초안 (격차 3)
+
+1. `_aborted(agy)`: 화면(`pane_read` 80줄, 입력창 위 마지막 블록)이 `Interrupted · What should Antigravity CLI do instead?`로 시작하면 True. `agy`는 `("claude","opencode")` 제한을 풀어 이 분기를 추가.
+   - 보조: transcript의 마지막 행이 `CANCELED`이고 `created_at ≥ sent_at-5`이면 True (화면을 못 읽었을 때).
+2. `_noresult_resume(agy)`: 결과 파일이 없고 READY이고 `_aborted`가 False이고, 입력창에 사용자가 쓰던 글이 없을 때(`agy.input_has_text` 재사용 → `_draft_refusal`) "결과 파일이 아직 없습니다…" 문구를 보낸다. 횟수 상한은 기존 `noresult_max()`.
+3. agy는 `agent_status`가 READY인데 도구 승인 대화상자(파일 쓰기류)는 idle로 보이는 경우(`agy.py` 주석: "herdr sees only the shell dialog as blocked")가 있다 → noresult resume 전에
+   `agy.parse_dialog(screen)`이 None인지 확인해 대화상자 위에 문구를 타이핑하지 않도록 한다.
+
+---
+
+## 4. 결정과 남은 일
+
+### 결정 (orchestrator)
+1. **격차 2(agy orchestrator LLM 오류 자동 재개, agy `_turn_succeeded`): 보류(A).** 오류 화면을 재현하지 못해 근거가 없고, 근거 없는 정규식은 오탐 위험이 크다.
+   agy 오류 화면을 실제로 만나면 캡처해서 §2.1 초안으로 구현한다.
+2. claude unified 5시간 한도(최종 줄에서 한도 문구가 사라짐)는 잡지 않는다.
+3. opencode 1.x `insufficient_quota` 429(끝없이 재시도, error 기록 없음)는 plugin(JS) 변경이 필요해 범위 밖이다. 402와 2.x `provider.quota`, 그리고 plugin 기록 메시지에
+   `insufficient_quota|exceeded your current quota|Insufficient credits`가 있는 경우만 한도로 본다.
+4. claude 한도 문구는 **오류 표식이 있는 블록**에서만 본다: `API Error`로 시작하는 블록(어디든) 또는 `⎿`로 **시작하는** 줄(credit 화면). agent가 대화 중 출력한 본문(이 저장소 코드를 읽는 agent 등)은 한도가 아니다.
+   번들 근거 패턴(`You've hit your` 등)도 같은 조건으로만 쓴다.
+
+### 구현됨 (이 문서의 근거 → 코드)
+- `runner.CLAUDE_LIMIT_RE`/`claude_limit`/`claude_limit_line` → `runner.classify_llm_error`(작업 agent), `orchresume.claude_screen_error`(orchestrator, 이제 `'limit'`도 냄).
+- `ocadapter.is_quota_error` → `llm_status`(1.x/2.x 공통): `provider.quota`, `statusCode 402`, 메시지 패턴 → `'limit'`. 일반 429·5xx는 `'retry'` 그대로.
+- `agy.interrupted`(화면), `agy.transcript_canceled`(transcript) → `runner._aborted`(agy 추가). `runner._noresult_resume`에 agy 추가, 승인 대화상자(`agy.parse_dialog`)가 열려 있으면 재개하지 않음. 입력창 초안은 기존 `_draft_refusal`이 막는다.
+- 단위 테스트: `tests/test_cli_gap.py`(위 실측 화면·기록 원문).
+
+### 남은 일
+- agy orchestrator 오류 재개(격차 2), claude 5시간 한도 최종 줄 승격, opencode 1.x `insufficient_quota` 429(plugin이 재시도 메시지/`responseBody`를 기록해야 함).
+- 구독 계정의 실제 claude 한도 화면 캡처(번들 조각만 확인, 위 패턴은 실제 조립을 못 봤다).
+- herdr 창 안에서의 agy `agent_status`(Esc 뒤 idle/done), opencode plugin `-llm.json` 실제 내용.
