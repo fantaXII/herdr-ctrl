@@ -215,6 +215,8 @@ class OrchResumer:
         self.project, self.h = project, h
         self.t0 = time.time()
         self.st: dict[str, dict] = {}
+        from .orchctx import CtxGuard  # a conversation the context limit broke is restarted, not resumed
+        self.ctxg = CtxGuard(project, h, self.t0, on_restart=lambda name: self.st.pop(name, None))
 
     def _skip(self, s: dict, who: dict, reason: str, ts: float | None = None, status: str | None = None, **extra) -> None:
         """Audit why nothing is resumed; the same reason again is silent until the agent's state changes."""
@@ -264,6 +266,8 @@ class OrchResumer:
                 llmwait.clear(self.project, o.name, llmwait.HCTRL)
                 continue
             try:
+                if self.ctxg.one(ctx, tab, o, a, now, said):
+                    continue  # (the finally below still runs)
                 self._one(ctx, tab, o, a, now, said)
             except HerdrError as e:
                 if o.name in self.st:

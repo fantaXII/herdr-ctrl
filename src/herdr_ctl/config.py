@@ -27,7 +27,7 @@ SHELL_KEYS = {"cwd"}
 WORKTREE_KEYS = {"branch", "base"}
 LIMIT_KEYS = {"max_steps_per_ask", "max_minutes_per_ask", "max_retries_per_agent"}
 POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny", "answer_work_timeout", "flood_guard",
-               "llm_retry_max", "llm_retry_interval", "llm_error_patterns", "stall_notice"}
+               "llm_retry_max", "llm_retry_interval", "llm_error_patterns", "stall_notice", "llm_context_restart"}
 FLOW_KEYS = {"steps", "tab"}
 STEP_KEYS = {"agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout"}
 
@@ -46,7 +46,9 @@ DEFAULT_FLOOD_GUARD = {"window": 600.0, "max": 20}
 DEFAULT_POLICY = {"answer_timeout": 600.0, "max_answers_per_ask": 30, "deny": [],
                   "answer_work_timeout": 1800.0, "flood_guard": dict(DEFAULT_FLOOD_GUARD),
                   # PLAN 2-7/2-8 (always on, unattended or not): auto-resume after an LLM error, stall notice
-                  "llm_retry_max": 10, "llm_retry_interval": 60.0, "llm_error_patterns": [], "stall_notice": 600.0}
+                  "llm_retry_max": 10, "llm_retry_interval": 60.0, "llm_error_patterns": [], "stall_notice": 600.0,
+                  # a work agent whose conversation the context limit broke is restarted in a new one (ctxlimit.py)
+                  "llm_context_restart": True}
 # args that collide with what hctrl itself passes (permission flags, injected hook settings)
 # opencode 1.x: --agent / --auto come from primary_agent / permission (2.x: the session, see oc2.py)
 OPENCODE_MANAGED_ARGS = ("--agent", "--auto")
@@ -569,6 +571,11 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     policy["llm_retry_interval"] = t
                 except ValueError as e:
                     c.err(f"{tpath}.unattended_policy.llm_retry_interval", str(e))
+            if "llm_context_restart" in pol:
+                if not isinstance(pol["llm_context_restart"], bool):
+                    c.err(f"{tpath}.unattended_policy.llm_context_restart", "true 또는 false여야 합니다")
+                else:
+                    policy["llm_context_restart"] = pol["llm_context_restart"]
             if "llm_error_patterns" in pol:
                 d = pol["llm_error_patterns"]
                 if not isinstance(d, list) or not all(isinstance(x, str) and x.strip() for x in d):
