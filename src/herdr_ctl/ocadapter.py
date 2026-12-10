@@ -139,10 +139,17 @@ def support_notes(cfg, project: Project) -> list[str]:
 QUOTA_MSG_RE = re.compile(r"insufficient_quota|exceeded your current quota|Insufficient credits", re.I)
 
 
+# 2.x error types that are a usage limit no retry changes (2.4.3 bundle, docs/cli-gap-probe.md 2.x 한도): QuotaExceeded maps to
+# provider.quota, or to free-limit (FreeUsageLimitError), go-limit (GoUsageLimitError), budget-limit / model-budget-limit
+# (BudgetLimitError); a ChatGPT subscription's sharing limit to chatgpt-limit / chatgpt-workspace-limit.
+QUOTA_TYPES = frozenset({"provider.quota", "provider.free-limit", "provider.go-limit", "provider.budget-limit",
+                         "provider.model-budget-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit"})
+
+
 def is_quota_error(e: dict) -> bool:
-    """An error record no retry changes (measured docs/cli-gap-probe.md 1.2/1.3): 2.x `provider.quota`, 1.x/2.x status 402,
-    or a quota/credit message. A plain 429 (rate limit) is not one."""
-    if e.get("name") == "provider.quota" or e.get("statusCode") == 402:
+    """An error record no retry changes (measured docs/cli-gap-probe.md 1.2/1.3): a 2.x limit type (QUOTA_TYPES), 1.x/2.x
+    status 402, or a quota/credit message. A plain 429 (rate limit) is not one."""
+    if e.get("name") in QUOTA_TYPES or e.get("statusCode") == 402:
         return True
     return bool(QUOTA_MSG_RE.search(f"{e.get('message') or ''} {e.get('responseBody') or ''}"))
 

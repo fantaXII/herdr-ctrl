@@ -432,3 +432,102 @@ def test_orchestrator_quota_retry_is_told_once_and_never_interrupted(tmp_path, m
     put(ctx, [{"ts": now + 9, "type": "retry", "attempt": 1, "message": QUOTA_MSG}])
     r._quota_stuck(ctx, o, s, {"agent": "o1", "tab": "T"}, now + 10, said)
     assert len(said) == 2
+
+
+# ------------------------------------------------------------------ F: opencode 2.x limit (oc2-quota-probe.md, 2.4.3)
+# The measured event payloads (data of session.step.failed / session.execution.failed / session.retry.scheduled).
+OC2_QUOTA_429 = {"type": "provider.quota", "message": QUOTA_MSG, "status": 429,
+                 "response": {"body": '{"error": {"message": "You exceeded your current quota", "type": "insufficient_quota"}}'}}
+OC2_QUOTA_402 = {"type": "provider.quota", "message": "Insufficient credits. Add more credits to continue.", "status": 402,
+                 "response": {"body": '{"error": {"type": "insufficient_credits"}}'}}
+OC2_RATE_429 = {"type": "provider.rate-limit", "message": "Rate limit reached for requests", "status": 429,
+                "response": {"body": '{"error": {"code": "rate_limit_exceeded"}}'}}
+
+
+def write_oc2(ctx, events, name="o1"):
+    from herdr_ctl.oc2bridge import Bridge
+    bridge = Bridge(ctx.project, spawn_hook=lambda *a, **k: None, sleep=lambda s: None)
+    ad = oa.OpenCodeV2()
+    path = ad.llm_path(ctx.project, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"events": []}))
+
+    def record(sid, rec, cfg):
+        cur = json.loads(path.read_text())
+        cur["events"].append({"ts": time.time(), **rec})
+        path.write_text(json.dumps(cur))
+    bridge._record = record
+    for typ, err in events:
+        bridge._record_llm(typ, {"sessionID": "ses_o1", "error": err}, None)
+    return ad
+
+
+@pytest.mark.parametrize("typ", sorted(oa.QUOTA_TYPES))
+def test_opencode_2x_limit_types_are_a_limit(typ):
+    assert oa.is_quota_error({"name": typ, "statusCode": 429, "isRetryable": False, "message": "x"})
+    assert oa.QUOTA_TYPES == {"provider.quota", "provider.free-limit", "provider.go-limit", "provider.budget-limit",
+                              "provider.model-budget-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit"}
+
+
+@pytest.mark.parametrize("typ", ["provider.rate-limit", "provider.transport", "provider.internal", "provider.auth", "provider.timeout"])
+def test_opencode_2x_other_types_are_not_a_limit(typ):
+    assert not oa.is_quota_error({"name": typ, "statusCode": 429, "isRetryable": True, "message": "Rate limit reached for requests"})
+
+
+@pytest.mark.parametrize("err,code", [(OC2_QUOTA_429, 429), (OC2_QUOTA_402, 402)])
+def test_opencode_2x_measured_events_record_as_a_limit(occtx, err, code):
+    ad = write_oc2(occtx, [("session.step.failed", err), ("session.execution.failed", err)])
+    events = json.loads(ad.llm_path(occtx.project, "o1").read_text())["events"]
+    assert [(e["type"], e["name"], e["statusCode"], e.get("final", False)) for e in events] == [
+        ("error", "provider.quota", code, False), ("error", "provider.quota", code, True)]
+    kind, reason = ad.llm_status(occtx.project, "o1", time.time() - 5)
+    assert kind == "limit" and "provider.quota" in reason
+
+
+def test_opencode_2x_measured_rate_limit_stays_a_retry(occtx):
+    ad = write_oc2(occtx, [("session.retry.scheduled", OC2_RATE_429)] * 10
+                   + [("session.step.failed", OC2_RATE_429), ("session.execution.failed", OC2_RATE_429)])
+    assert ad.llm_status(occtx.project, "o1", time.time() - 5)[0] == "retry"
+    assert ad.quota_retry(occtx.project, "o1", time.time() - 5) is None  # the message is no limit text
+
+
+def test_opencode_2x_blocked_limit_is_told_not_resumed(tmp_path, monkeypatch, fake_opencode):
+    """herdr keeps a failed 2.x turn `blocked`: llm_blocked_now gives 'limit', the work agent's step ends with the limit
+    message (one notification, one audit row, never typed into) and no resume."""
+    from test_llm_blocked import audit, make as make_oc, run_one as run_oc, typed, FakeService  # noqa: F401
+    ctx, svc = make_oc(tmp_path, monkeypatch, fake_opencode, 2, "off")
+
+    def cb(agent, text):
+        write_oc2(ctx, [("session.step.failed", OC2_QUOTA_429), ("session.execution.failed", OC2_QUOTA_429)])
+        return "blocked"
+    ctx.h.on_prompt["o1"] = cb
+    rec = run_oc(ctx)
+    s = rec["steps"][0]
+    assert rec["status"] == "failed" and rn.LLM_LIMIT_MSG in s["error"], rec
+    assert len(ctx.h.agents["o1"].prompts) == 1 and not typed(ctx)  # never resumed
+    assert len([r for r in audit(ctx) if r["event"] == "llm_limit"]) == 1
+    assert len([n for n in ctx.h.notifications if n[0].endswith("LLM 사용 한도")]) == 1  # (the other one is the run's failed notice)
+    assert not [r for r in audit(ctx) if r["event"] == "llm_retry"]
+    hit = oa.llm_blocked_now(ctx, "o1", 0.0)
+    assert hit is not None and hit[0] == "limit"
+
+
+from test_orch_resume import ORCH, audit_rows, oc, resumed  # noqa: E402,F401
+from test_orch_resume import run as orch_run, show as orch_show  # noqa: E402
+
+
+def test_opencode_2x_blocked_orchestrator_limit_is_told_once(oc):
+    """A 2.x orchestrator left `blocked` by provider.quota: the verdict comes from the real record (Bridge._record_llm ->
+    llm_status), orchresume._hit's blocked branch tells it once and never resumes or types."""
+    ctx, rec = oc
+    write_oc2(ctx, [("session.step.failed", OC2_QUOTA_402), ("session.execution.failed", OC2_QUOTA_402)], name=ORCH)
+    rec["blocked"] = oa.OpenCodeV2().llm_status(ctx.project, ORCH, 0.0)
+    assert rec["blocked"][0] == "limit"
+    rec["ts"] = time.time()
+    r = orchresume.OrchResumer(ctx.project, ctx.h)
+    orch_show(ctx, "error", status="blocked")
+    said = orch_run(ctx, r, 100, 110, 120, 130)
+    assert len([x for x in said if rn.LLM_LIMIT_MSG in x]) == 1 and "Insufficient credits" in " ".join(said)
+    assert not resumed(ctx) and not [c for c in ctx.h.calls if c[0] == "typed_prompt"]
+    assert len([x for x in audit_rows(ctx) if x["event"] == "llm_limit"]) == 1
+    assert len([n for n in ctx.h.notifications if n[0] == "LLM 사용 한도"]) == 1

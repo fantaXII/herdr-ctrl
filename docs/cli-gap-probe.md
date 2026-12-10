@@ -273,3 +273,18 @@ transcript: **새 행 없음**(마지막이 `USER_INPUT`).
    선택지: (a) 지금처럼 두기(추천: 사용자 설정·reset까지의 시간에 따라 달라 정책 결정 필요), (b) 알림만 한 번 주고 step은 계속 대기, (c) limit으로 보고 step 실패.
 2. 5.B의 plugin 경로 실사용 확인(격리 환경 plugin 멈춤 원인) — 실제 hctrl이 띄운 1.x 창에서 한 번 확인 필요.
 3. 한도 대화상자(`What do you want to do?`)가 herdr에서 blocked로 보이는지 — 확인 못 함.
+
+## 6. opencode 2.x 한도 (2026-12-10, opencode 2.4.3)
+
+실측 원문은 `oc2-quota-probe.md`(격리 환경 + 가짜 OpenAI 호환 서버, 외부 전송 없음). 요약:
+
+| 가짜 응답 | 2.x 이벤트 | 재시도 | hctrl 판정 |
+|---|---|---|---|
+| 429 `insufficient_quota` | `session.step.failed` → `session.execution.failed`, 둘 다 `error.type:"provider.quota"`, `status:429` | 없음(요청 1회) | `limit` |
+| 402 `Insufficient credits…` | 같은 두 이벤트, `provider.quota`, `status:402` | 없음 | `limit` |
+| 429 `rate_limit_exceeded` | `session.retry.scheduled` ×10(attempt 2…11, 약 80초) 뒤 `provider.rate-limit` 최종 실패 | 10회 | `retry`(`quota_retry`는 메시지가 한도 문구가 아니라 반응 없음) |
+
+- 경로: `oc2bridge._record_llm`(이벤트 `error.type` → 기록 `name`, `execution.failed`는 `final`) → `ocadapter.is_quota_error` → `llm_status` `'limit'` → 작업 agent는 재개하지 않고 한 번 알림(`runner` blocked/noresult 경로), orchestrator는 `orchresume._hit`의 `'limit'` 1회 알림. 2.x는 실패 뒤 herdr가 `blocked`로 두므로 `llm_blocked_now`(session `outcome: failed` 확인)를 거쳐 같은 판정을 받는다.
+- 2.4.3 번들의 분류: `QuotaExceeded`(status 402, 한도 코드 집합 `insufficient_quota`·`billing_error`·`budgetlimiterror` 등, 429 + 한도 문구 정규식)는 재시도 불가로 `provider.quota`가 된다. 본문에 따라 다른 type이 된다: `FreeUsageLimitError` → `provider.free-limit`, `GoUsageLimitError` → `provider.go-limit`, `BudgetLimitError` → `provider.budget-limit`(본문에 `"coverage":"models"`면 `provider.model-budget-limit`), ChatGPT 구독 공유 한도 → `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit`.
+- 적용: `ocadapter.QUOTA_TYPES`에 위 7개 type을 두고 `is_quota_error`가 모두 `limit`로 본다(재시도해도 소용없는 사용 한도).
+- **남은 일 / 확인 못 함**: (1) Google 형식 429(`Resource has been exhausted (e.g. check quota).`)는 한도 문구 정규식에 걸리지 않아 2.x가 `RateLimit`으로 분류해 10회 재시도 뒤 `provider.rate-limit`으로 끝날 수 있다 — 번들 코드 추론일 뿐 실측이 없어 구현하지 않았다(hctrl은 `retry`로 본다). (2) Anthropic 형식 `billing_error`는 `provider.quota`로 갈 것으로 추정(코드). (3) 실제 `hctrl _oc2-bridge` 프로세스가 서비스 SSE에서 같은 기록 파일을 쓰는지는 함수 단위 재생으로만 확인. (4) 2.x가 일반 429 재시도를 10회에서 멈추는 조건(횟수/시간)은 미확인.
