@@ -831,8 +831,11 @@ class Menu:
     pinned at the top of the pane (a terminal scroll region keeps command output below it)."""
 
     def __init__(self, project, cooked=None, run: Callable[[list[str]], int] = subprocess.call,
-                 fixed: bool = False, ask: Callable[[str], str] = input):
+                 fixed: bool = False, ask: Callable[[str], str] = input, h=None):
         self.project = project
+        self.h = h  # herdr client: a member counts as running only while its recorded pane is still live
+        self._live: set[str] | None = None
+        self._live_at = -1e9
         self.cooked = cooked
         self.run = run
         self.ui = None
@@ -846,17 +849,35 @@ class Menu:
         self._set_default_target()
 
     # ---------------------------------------------------------- target tab
+    LIVE_TTL_S = 5.0
+
+    def live_panes(self, fresh: bool = False) -> set[str] | None:
+        """Pane ids herdr has now (cached LIVE_TTL_S; the header is drawn every tick). None: unknown (no client,
+        herdr not answering), so state.json alone decides, as before."""
+        if self.h is None:
+            return None
+        if fresh or time.monotonic() - self._live_at >= self.LIVE_TTL_S:
+            try:
+                self._live = {p["pane_id"] for p in self.h.pane_list() if p.get("pane_id")}
+            except (HerdrError, OSError, KeyError, TypeError):
+                self._live = None
+            self._live_at = time.monotonic()
+        return self._live
+
     def tabs(self) -> list[dict]:
-        """[{name, closed, running, worktree, changes}] from the saved config and state (no herdr call)."""
+        """[{name, closed, running, worktree, changes}] from the saved config and state, with `running` checked
+        against herdr's live panes: a tab closed outside hctrl leaves its pane ids in state.json."""
         cfg, _ = check_file(self.project.config_path, which=lambda _k: "found")
         if cfg is None:
             return []
         st = State(self.project)
         pending = load_pending(self.project)
+        live = self.live_panes()
         out = []
         for t in cfg.tabs:
             names = {m.name for m in t.members}
-            running = any((st.member(n) or {}).get("pane_id") for n in names)
+            pids = [(st.member(n) or {}).get("pane_id") for n in names]
+            running = any(pid and (live is None or pid in live) for pid in pids)
             out.append({"name": t.name, "closed": t.closed, "running": running,
                         "members": [m.name for m in t.members],
                         "worktree": (t.worktree or {}).get("branch"),
@@ -1021,6 +1042,7 @@ class Menu:
     def _need_tab(self, action: str = "선택") -> dict | None:
         """The target tab for a key that needs one. With target '전체' ask for it here (number, Enter cancels)
         instead of ending: the user would otherwise not know whether the menu is stuck or waiting."""
+        self._live_at = -1e9  # a key acts on what herdr has now, not on the header's cached look
         tabs = self.tabs()
         by_name = {t["name"]: t for t in tabs}
         if self.target in by_name:
