@@ -290,11 +290,13 @@ def _nothing_open(ctx: Ctx, m) -> bool:
 
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
-            timeout_s: float = 1800, resume: bool = False, tell: bool = True) -> str:
+            timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
     resume: continue the same conversation (reloads skills/MCP/settings, keeps the context); when the
     agent's CLI cannot, falls back to a handoff (or a fresh start with handoff=False).
-    tell: let the tab's orchestrator know."""
+    tell: let the tab's orchestrator know.
+    lock_owner: the caller (a run's step, runner.py) already holds the agent's lock under this owner and keeps it: restart
+    neither takes nor drops the lock then (dropping and retaking it would let another run in between)."""
     m = ctx.cfg.member(name)
     if m is None or not m.is_agent:
         raise KeyError(f"'{name}'는 설정된 agent가 아닙니다")
@@ -307,7 +309,12 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         from . import agy
         if agy.handoff_blocked(m):  # it could not write the handoff: start without one and say so
             handoff, notice = False, agy.NO_HANDOFF_NOTICE
-    acquire(ctx.project, name, "restart")
+    if lock_owner is None:
+        acquire(ctx.project, name, "restart")
+    else:
+        held = lock_holder(ctx.project, name)
+        if not held or held.get("owner") != lock_owner or int(held.get("pid") or 0) != os.getpid():
+            raise RuntimeError(f"'{name}'의 잠금을 {lock_owner}가 쥐고 있지 않습니다")
     try:
         from .up import adopt_agent
         st = agent_status(ctx.h, name)
@@ -388,7 +395,8 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             raise RuntimeError(f"'{name}' {why}. 창은 쉘 상태입니다. 다시 반영하면 "
                                + ("이미 써 둔 인수인계 파일로 " if handoff_path else "") + "시작합니다")
     finally:
-        release(ctx.project, name, "restart")
+        if lock_owner is None:
+            release(ctx.project, name, "restart")
     if tell:
         _tell_orchestrator(ctx, m, f"[hctrl] '{name}'가 " + ("같은 대화로 다시 시작됐습니다 (설정·skill·MCP 다시 불러옴)."
                                                              if rid else "새 설정으로 재시작됐습니다.") +
@@ -500,7 +508,12 @@ def _tell_orchestrator(ctx: Ctx, m, text: str) -> None:
     oname = tab.orchestrator.name
     pane = (ctx.state.member(oname) or {}).get("pane_id")
     try:
-        if agent_status(ctx.h, oname) in READY_STATES \
+        st = agent_status(ctx.h, oname)
+        from . import ctxlimit
+        if st in READY_STATES and ctxlimit.broken(ctx, oname, st):  # a conversation the context limit broke fails on this too
+            ctx.h.notify("hctrl: orchestrator에게 전달 못 함", f"(context 한도로 대화가 망가져 보내지 않음) {text}")
+            return
+        if st in READY_STATES \
                 and not orchresume.draft_in_pane(ctx.h, pane, tab.orchestrator.kind):
             ctx.h.agent_prompt(oname, text, wait=False)
             return

@@ -948,7 +948,8 @@ def hook_settings(ctx, tab, m) -> Path | None:
     if not hook_wanted(tab, m):
         return None
     src = str(Path(__file__).resolve().parent.parent)
-    cmd = (f"PYTHONPATH={shlex.quote(src)} {shlex.join(self_cmd())} "
+    # in front of, not instead of, the PYTHONPATH the agent inherited (a guard/sitecustomize there must stay)
+    cmd = (f"PYTHONPATH={shlex.quote(src)}${{PYTHONPATH:+:$PYTHONPATH}} {shlex.join(self_cmd())} "
            f"--project {shlex.quote(str(ctx.project.root))} _perm-hook {shlex.quote(m.name)}")
     timeout = int(MAX_INTERVAL_S + 3600)  # the longest interval + margin: a late answer must still find the hook alive
     data = {"hooks": {HOOK_EVENT: [{"matcher": "*",

@@ -180,8 +180,8 @@ def _user_text(row: dict) -> str | None:
             return None
         p = att.get("prompt")
         return p if isinstance(p, str) and p.strip() else None
-    if row.get("type") != "user" or row.get("isMeta"):
-        return None
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary"):
+        return None  # (a compaction's summary is written as a user row: measured 2.1.316)
     c = (row.get("message") or {}).get("content")
     if isinstance(c, list):
         if any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
@@ -192,11 +192,22 @@ def _user_text(row: dict) -> str | None:
     return c
 
 
+_PASTED_RE = re.compile(r"\A\s*<pasted_content\b[^>]*>\s*(.*?)\s*(?:</pasted_content\b[^>]*>)?\s*\Z", re.S)
+
+
+def unwrap_pasted(text: str) -> str:
+    """claude shows a long multi-line input as `<pasted_content id=..>...</pasted_content ..>` (measured 2.1.316: the restart
+    prompt of hctrl came back this way): the text inside is what was typed or sent."""
+    m = _PASTED_RE.match(text)
+    return m.group(1) if m else text
+
+
 def _typed_by_user(text: str) -> bool:
-    """hctrl's own prompts start with "[hctrl]"; claude's wrappers (<task-notification>, <command-name>,
-    <bash-input>, ...) start with "<" — except pasted text, which is the user's instruction."""
-    t = text.lstrip()
-    return not t.startswith("[hctrl]") and (not t.startswith("<") or t.startswith("<pasted_content"))
+    """hctrl's own prompts start with "[hctrl]" (also inside a pasted_content wrapper); claude's wrappers
+    (<task-notification>, <command-name>, <bash-input>, ...) start with "<" — except pasted text, which is the user's
+    instruction."""
+    t = unwrap_pasted(text).lstrip()
+    return not t.startswith("[hctrl]") and (not t.startswith("<") or text.lstrip().startswith("<pasted_content"))
 
 
 def last_user_prompt(ctx, name: str) -> float | None:
@@ -496,6 +507,10 @@ def ask(ctx, tab_name: str, text: str) -> None:
     from .orchresume import draft_in_pane
     if draft_in_pane(ctx.h, (ctx.state.member(name) or {}).get("pane_id"), tab.orchestrator.kind):
         raise RuntimeError(f"orchestrator '{name}'의 입력창에 보내지 않은 글이 있습니다. 화면에서 보내거나 지운 뒤 다시 지시하세요")
+    from . import ctxlimit
+    if ctxlimit.broken(ctx, name, st):
+        raise RuntimeError(f"orchestrator '{name}'의 대화가 context 한도로 망가졌습니다. 곧 새 대화로 재시작합니다(watcher). "
+                           f"급하면 hctrl restart {name} --no-handoff")
     start_ask(ctx, tab)
     pb = pending_brief_path(ctx, name)
     if pb:

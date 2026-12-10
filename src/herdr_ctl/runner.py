@@ -326,6 +326,7 @@ class Runner:
         self.no_retry = False
         self._q_wait = 0.0  # seconds spent waiting on questions (the step's deadline moves by it)
         self._answering = False  # the text being sent is the answer to a question
+        self._prev: Path | None = None  # the previous step's result of the agent step in progress
 
     # --------------------------------------------------------------- utils
     def _check_stop(self) -> None:
@@ -399,6 +400,7 @@ class Runner:
                 tab = self.ctx.cfg.tab_of(name)
                 ua.audit(self.project, "stuck_start", {"agent": name, "tab": tab.name if tab else "?"},
                          kind=unstick[0], reason=unstick[1][:200])
+            self._prev = prev  # for the first instruction of a new conversation (_ctx_restart)
             blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms, step=step, typed=unstick is not None)
             if pb and (err is None or err[0] == "timeout"):
                 clear_pending_brief(self.ctx, name)
@@ -853,6 +855,18 @@ class Runner:
         while True:
             deadline_ = deadline + (self._q_wait - w_base)  # time spent on questions does not count against the step
             llm = None
+            if (blocked or not _nonempty(out)) and self._ctx_dead_pending(step, name, out):
+                r = self._ctx_restart(step, name, out, deadline_)
+                if r[0] == "final":
+                    return r[1], r[2]
+                blocked = r[1]  # "sent": the first instruction of the new conversation was typed and its turn is over
+                if not blocked:
+                    try:
+                        w = self.h.agent_wait(name, timeout_ms=int(max(1.0, deadline_ - time.time()) * 1000))
+                        blocked = (w.get("agent") or {}).get("agent_status") == "blocked"
+                    except HerdrError as e:
+                        return "timeout", f"agent가 끝나지 않았습니다: {e}"
+                continue
             if blocked:
                 # an opencode agent that is `blocked` by an LLM error, or with nothing open at all, is no approval wait:
                 # it is handled like an agent that stopped (the file is judged, else the resume policy), in every tab mode
@@ -934,6 +948,80 @@ class Runner:
             blocked, err = self._deliver_text_answer(step, name, out, q, answer, deadline_)
             if err:
                 return err
+
+    # ---- the conversation hit the context limit (ctxlimit.py): restart the agent in a new one, once per step
+    def _ctx_dead_pending(self, step: dict, name: str, out: Path) -> bool:
+        """The agent's conversation cannot go on because of the context limit (reason kept in step["ctx_reason"]). A
+        candidate that may still be recovering (opencode/claude compact by themselves) is watched until it settles."""
+        from . import ctxlimit
+        since = float(step.get("sent_at") or 0) - 5
+        while True:
+            self._check_stop()
+            reason, wait = ctxlimit.check(self.ctx, name, since, lambda: self._status(name))
+            if reason:
+                step["ctx_reason"] = reason
+                return True
+            if wait is None:
+                return False
+            time.sleep(min(1.0, max(0.05, wait)))
+
+    def _ctx_restart(self, step: dict, name: str, out: Path, deadline: float):
+        """Start `name` in a new conversation (what `hctrl restart --no-handoff` does) and give it the step again. Once per
+        step: a second overflow, or policy llm_context_restart: false, ends the step as failed. Returns ("final", status,
+        error) or ("sent", blocked) like _llm_recover.
+        The agent's lock stays with this run: watch.restart takes it as `lock_owner` instead of acquiring it (releasing
+        and re-acquiring it would let another run send to the agent in between, into the half-started pane)."""
+        from . import ctxlimit
+        from .up import clear_pending_brief, pending_brief_path
+        tab = self.ctx.cfg.tab_of(name)
+        pol = tab.policy if tab else DEFAULT_POLICY
+        who = {"agent": name, "tab": tab.name if tab else "?"}
+        reason = str(step.get("ctx_reason") or "context 한도 초과")
+        done = int(step.get("ctx_restarts") or 0)
+        if not pol.get("llm_context_restart", True) or done >= 1:
+            self.no_retry = True
+            msg = ctxlimit.GIVEUP_MSG if done >= 1 else ctxlimit.OFF_MSG
+            ua.audit(self.project, "ctx_giveup", who, reason=reason[:200], restarts=done, policy=bool(pol.get("llm_context_restart", True)))
+            self._notify("context 한도", f"agent '{name}': {msg}")
+            return "final", "failed", f"{msg}: {reason[:160]}"
+        step["ctx_restarts"] = done + 1
+        step.setdefault("ctx_restart_log", []).append({"at": time.time(), "reason": reason[:200]})
+        self._save()
+        ua.audit(self.project, "ctx_restart", who, reason=reason[:200], n=done + 1)
+        from .watch import restart
+        ctxlimit.wait_unblocked(self.h, name)
+        try:
+            res = restart(self.ctx, name, handoff=False, wait_working=False, resume=False, tell=False, lock_owner=self.rec["id"])
+        except Exception as e:  # noqa: BLE001 - whatever stops the restart ends the step with its reason
+            self.no_retry = True
+            ua.audit(self.project, "ctx_giveup", who, reason=f"재시작 실패: {e}"[:200], restarts=done + 1)
+            self._notify("context 한도", f"agent '{name}': 새 대화로 재시작하지 못했습니다 — {e}")
+            return "final", "failed", f"context 한도 초과 뒤 새 대화로 재시작하지 못했습니다: {e}"
+        if "확인 필요" in res:
+            self.no_retry = True
+            ua.audit(self.project, "ctx_giveup", who, reason=res[:200], restarts=done + 1)
+            return "final", "failed", f"context 한도 초과 뒤 재시작이 끝나지 않았습니다: {res}"
+        wait_ready_grace(self.ctx, name)
+        text = _expand(step["prompt"], out, self._prev)
+        pb = pending_brief_path(self.ctx, name)
+        prompt = ctxlimit.new_conversation_prompt(text, out, self._prev, ctxlimit.git_status_lines(self.project.root), brief=pb,
+                                                  safety_note=SAFETY_NOTE)
+        step["sent_at"] = time.time()
+        timeout_ms = int(max(1.0, deadline - time.time()) * 1000)
+        blocked, err = self._prompt(name, prompt, out, timeout_ms, step=step)
+        if pb and (err is None or err[0] == "timeout"):
+            clear_pending_brief(self.ctx, name)
+        if err and err[0] == "failed" and self._ctx_dead_pending(step, name, out):
+            # measured live (claude): a new conversation that overflows again fails in under a second, herdr never sees it
+            # `working` and the prompt reads as "no reaction" (a long input is shown as [Pasted text], so it is not found
+            # on screen either). That is the second overflow, whatever the prompt call said.
+            self.no_retry = True
+            ua.audit(self.project, "ctx_giveup", who, reason=str(step.get("ctx_reason") or reason)[:200], restarts=done + 1, policy=True)
+            self._notify("context 한도", f"agent '{name}': {ctxlimit.GIVEUP_MSG}")
+            return "final", "failed", f"{ctxlimit.GIVEUP_MSG}: {str(step.get('ctx_reason') or reason)[:160]}"
+        if err:
+            return "final", err[0], err[1]
+        return "sent", blocked
 
     def _llm_recover(self, step: dict, name: str, out: Path, deadline: float, hit: tuple[str, str] | None = None):
         """The agent stopped (idle/done) without a result. When the end of its screen shows an LLM error, tell it

@@ -34,7 +34,7 @@ from .state import read_json, write_json
 LOOP_STALL, THINK_STALL = "unknown-finish", "reasoning-only"  # `stall` records of the 1.x plugin / 2.x bridge
 # 2.x gives these up as `execution.failed` without calling them retryable: a stream that broke off (measured, probe doc)
 STALL_ERRORS = ("provider.invalid-output", "provider.transport")
-ADAPTER_VERSION = 3  # part of the work agents' fingerprint: bump when the generated plugin changes
+ADAPTER_VERSION = 4  # part of the work agents' fingerprint: bump when the generated plugin changes
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # permission kinds an orchestrator may decide (everything else, e.g. external_directory, webfetch, goes to the user)
 DECIDABLE = {"bash": "Bash", "edit": "Edit", "write": "Write", "patch": "Edit", "multiedit": "Edit"}
@@ -186,7 +186,7 @@ class _AdapterBase:
     def own_abort(self, project: Project, name: str, since: float) -> bool:
         """The newest record is a loop hctrl's own plugin cut: the `interrupted` on screen is not the user's."""
         e = self._newest(project, name, since)
-        return e.get("type") == "stall" and e.get("name") == LOOP_STALL
+        return (e.get("type") == "stall" and e.get("name") == LOOP_STALL) or (e.get("type") == "error" and bool(e.get("loop")))
 
     def think_stall(self, project: Project, name: str, since: float) -> float | None:
         """ts of the newest record when it says the last turn ended with thinking only (recorded for orchestrators)."""
@@ -264,8 +264,9 @@ class OpenCodeV1(_AdapterBase):
         """The JS file loaded through OPENCODE_CONFIG. It lives in the private state home (never in the project or
         ~/.config/opencode) and is rewritten at every agent start."""
         p = ctx.project
-        hook = ["env", f"PYTHONPATH={PKG_PARENT}", *self_cmd(), "--project", str(p.root), "_oc-hook", m.name]
-        cfg = {"agent": m.name, "hook": hook, "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
+        hook = [*self_cmd(), "--project", str(p.root), "_oc-hook", m.name]
+        # pypath goes IN FRONT of the PYTHONPATH the agent inherited (a guard/sitecustomize there must stay)
+        cfg = {"agent": m.name, "hook": hook, "pypath": str(PKG_PARENT), "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
                "llm_file": str(self.llm_path(p, m.name)), "ready_file": str(self.ready_path(p, m.name)),
                "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
         return PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
@@ -654,7 +655,10 @@ const errored = new Set();  // sessions whose running turn reported an error (un
 const finished = new Set(); // answers already recorded as done
 const cut = new Map();      // session this plugin aborted -> "aborting", then "idle" (until its next turn)
 const children = new Set(); // sub-agent sessions: their end is not the end of the agent's turn
+const ctxErrs = new Map();  // session -> ContextOverflowError session.errors in a row without a normal answer in between
+const ctxFinal = new Set(); // compaction answers already recorded as the end of a conversation
 const LOOP_MAX = 3;
+const CTX_MAX = (CFG && CFG.ctx_loop_max) || 5;
 let client = null;
 
 // opencode 1.x takes a stream that ended without finish_reason for a finished step and asks again, without end
@@ -664,6 +668,21 @@ function cutLoop(sid) {
   retried.delete(sid);
   if (!client) return;
   if (!children.has(sid)) record({ type: "stall", name: "unknown-finish", message: "finish=unknown " + LOOP_MAX + "회 반복" });
+  abortTurn(sid);
+}
+
+// opencode compacts and retries an overflowing request without end when even the compacted conversation does not fit
+// (a limit below the system prompt, measured): after CTX_MAX errors in a row the turn is aborted and the end is written down
+// as a final marker (hctrl restarts the agent in a new conversation, ctxlimit.py).
+function cutContext(sid, message) {
+  ctxErrs.delete(sid);
+  retried.delete(sid);
+  if (!client) return;
+  record({ type: "error", name: "ContextOverflowError", final: true, loop: true, message: message });
+  abortTurn(sid);
+}
+
+function abortTurn(sid) {
   cut.set(sid, "aborting");
   const failed = (e) => { cut.delete(sid); log("abort failed: " + e); };  // a later abort is the user's again
   try {
@@ -684,6 +703,14 @@ function observe(t, p) {
   } else if (t === "message.updated" && p.info && p.info.role === "assistant") {
     const m = p.info;
     answers.set(sid, m);
+    if ((m.mode === "compaction" || m.summary) && m.error && m.error.name === "ContextOverflowError") {
+      if (!ctxFinal.has(m.id) && !children.has(sid)) {  // the summary itself did not fit: the conversation cannot go on
+        ctxFinal.add(m.id);
+        if (ctxFinal.size > 50) ctxFinal.delete(ctxFinal.values().next().value);
+        record({ type: "error", name: "ContextOverflowError", final: true, compaction: true,
+                 message: m.error.data && m.error.data.message });
+      }
+    } else if (!m.summary && !m.error && m.finish && m.finish !== "unknown" && m.finish !== "error") ctxErrs.delete(sid);
     if (m.finish === "unknown" && !counted.has(m.id)) {
       counted.add(m.id);
       const tool = kinds.has(m.id) && kinds.get(m.id).has("tool");
@@ -702,6 +729,11 @@ function observe(t, p) {
     if (cut.has(sid) && p.error && p.error.name === "MessageAbortedError") return;  // our own abort, not the user's Esc
     if (p.error) record({ type: "error", name: p.error.name, message: p.error.data && p.error.data.message,
                           statusCode: p.error.data && p.error.data.statusCode, isRetryable: p.error.data && p.error.data.isRetryable });
+    if (p.error && p.error.name === "ContextOverflowError" && !children.has(sid)) {
+      const n = (ctxErrs.get(sid) || 0) + 1;
+      ctxErrs.set(sid, n);
+      if (n >= CTX_MAX) cutContext(sid, p.error.data && p.error.data.message);
+    }
   } else if (t === "session.idle" || (t === "session.status" && p.status && p.status.type === "idle")) {
     const m = answers.get(sid);
     loops.delete(sid);
@@ -716,6 +748,7 @@ function observe(t, p) {
     if (!children.has(sid) && m && m.finish && m.finish !== "unknown" && m.finish !== "error" && !m.error && !m.summary
         && !onlyThought && !errored.has(sid) && !cut.has(sid) && !finished.has(m.id)) {
       finished.add(m.id);
+      ctxErrs.delete(sid);
       record({ type: "done" });
     }
   }
@@ -764,7 +797,8 @@ export default {
       let proc;
       try {
         proc = Bun.spawn(CFG.hook, { stdin: new Blob([JSON.stringify({ kind, properties: props, directory: input.directory })]),
-                                      stdout: "pipe", stderr: "ignore", env: process.env });
+                                      stdout: "pipe", stderr: "ignore",
+                                      env: { ...process.env, PYTHONPATH: CFG.pypath + (process.env.PYTHONPATH ? ":" + process.env.PYTHONPATH : "") } });
         waiting.set(id, proc);
         const out = (await new Response(proc.stdout).text()).trim();
         await proc.exited;
