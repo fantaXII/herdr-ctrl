@@ -217,7 +217,8 @@ def test_start_continues_the_conversation_and_puts_it_before_the_flags(agyctx):
     from herdr_ctl.up import start_agent
     assert start_agent(agyctx, m, rec["pane_id"], resume="ecdb7f94-161c-464f-9edf-17b610bc4fb0") is None
     call = [c for c in agyctx.h.calls if c[0] == "agent_start" and c[1] == "a2"][-1]
-    assert call[4] == ("--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0", "--mode", "accept-edits")
+    assert call[4][:3] == ("--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0", "--mode", "accept-edits")
+    assert call[4][3] == "--settings" and '"statusLine"' in call[4][4] and len(call[4]) == 5  # the statusLine wrapper (hctrl statusline)
 
 
 def test_resume_id_needs_a_conversation_agy_knows(agyctx, tmp_path, monkeypatch):
@@ -252,7 +253,7 @@ def test_agy_started_by_herdr_without_hctrl_flags_is_detected(agyctx):
 
 
 def test_fingerprint_marks_agy_members_only(agyctx):
-    assert fingerprint(agyctx.project, agyctx.cfg.member("a2"))["agy"] == 1
+    assert fingerprint(agyctx.project, agyctx.cfg.member("a2"))["agy"] == 2
     claude = make_ctx(make_project(agyctx.project.root.parent, "session: c\ntabs:\n  T:\n    orchestrator: none\n    agents:\n      c1: { kind: claude }\n", name="clP"))
     assert "agy" not in fingerprint(claude.project, claude.cfg.member("c1"))
 

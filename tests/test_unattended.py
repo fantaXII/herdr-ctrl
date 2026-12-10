@@ -161,7 +161,9 @@ def test_permission_args_are_explicit():
 def test_hook_injected_only_for_claude_workers(tmp_path):
     ctx = make(tmp_path, "questions")
     starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
-    assert "--settings" not in starts["y1"] and "--plugin-dir" not in starts["x1"]
+    assert "--plugin-dir" not in starts["x1"]
+    y = starts["y1"]  # a claude agent with no hook still gets a settings file: only the statusLine wrapper (hctrl statusline)
+    assert list(json.loads(Path(y[y.index("--settings") + 1]).read_text())) == ["statusLine"]
     i = starts["x1"].index("--settings")
     path = Path(starts["x1"][i + 1])
     assert ctx.project.root not in path.parents  # outside every agent cwd
@@ -179,7 +181,8 @@ def test_hook_matcher_approve_and_off(tmp_path):
     assert json.loads(path.read_text())["hooks"]["PermissionRequest"][0]["matcher"] == "*"
     ctx = make(tmp_path / "o", "off")  # installed even when off: `hctrl auto on` needs no restart
     starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
-    assert "--settings" in starts["x1"] and "--settings" not in starts["y1"]
+    y = starts["y1"]
+    assert "--settings" in starts["x1"] and list(json.loads(Path(y[y.index("--settings") + 1]).read_text())) == ["statusLine"]  # no hook
 
 
 def test_fingerprint_has_hook_marker_not_mode(tmp_path):

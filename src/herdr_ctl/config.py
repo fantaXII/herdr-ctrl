@@ -782,7 +782,7 @@ PERMISSION_ARGS = {
 
 def agent_args(m: Member, system_prompt_file: Path | None = None,
                settings_file: Path | None = None, handoff_file: Path | None = None,
-               plugin_dir: Path | None = None, opencode_v2: bool = False) -> list[str]:
+               plugin_dir: Path | None = None, opencode_v2: bool = False, statusline: dict | None = None) -> list[str]:
     """Native CLI args passed after `--` to `herdr agent start`. opencode 2.x gets only the user's args here:
     model, agent and permission live in its session (oc2.py), and its TUI refuses -m / --agent."""
     if opencode_v2 and m.kind == "opencode":
@@ -790,7 +790,7 @@ def agent_args(m: Member, system_prompt_file: Path | None = None,
     if m.kind == "agy":
         from . import agy
         args = (["--model", m.model] if m.model else []) + (["--effort", m.effort] if m.effort else []) + list(m.args)
-        return args + agy.permission_args(m.permission, m.type)
+        return args + agy.permission_args(m.permission, m.type, statusline)
     args: list[str] = []
     if m.model:
         if m.kind == "claude":

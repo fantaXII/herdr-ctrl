@@ -288,3 +288,20 @@ transcript: **새 행 없음**(마지막이 `USER_INPUT`).
 - 2.4.3 번들의 분류: `QuotaExceeded`(status 402, 한도 코드 집합 `insufficient_quota`·`billing_error`·`budgetlimiterror` 등, 429 + 한도 문구 정규식)는 재시도 불가로 `provider.quota`가 된다. 본문에 따라 다른 type이 된다: `FreeUsageLimitError` → `provider.free-limit`, `GoUsageLimitError` → `provider.go-limit`, `BudgetLimitError` → `provider.budget-limit`(본문에 `"coverage":"models"`면 `provider.model-budget-limit`), ChatGPT 구독 공유 한도 → `provider.chatgpt-limit` / `provider.chatgpt-workspace-limit`.
 - 적용: `ocadapter.QUOTA_TYPES`에 위 7개 type을 두고 `is_quota_error`가 모두 `limit`로 본다(재시도해도 소용없는 사용 한도).
 - **남은 일 / 확인 못 함**: (1) Google 형식 429(`Resource has been exhausted (e.g. check quota).`)는 한도 문구 정규식에 걸리지 않아 2.x가 `RateLimit`으로 분류해 10회 재시도 뒤 `provider.rate-limit`으로 끝날 수 있다 — 번들 코드 추론일 뿐 실측이 없어 구현하지 않았다(hctrl은 `retry`로 본다). (2) Anthropic 형식 `billing_error`는 `provider.quota`로 갈 것으로 추정(코드). (3) 실제 `hctrl _oc2-bridge` 프로세스가 서비스 SSE에서 같은 기록 파일을 쓰는지는 함수 단위 재생으로만 확인. (4) 2.x가 일반 429 재시도를 10회에서 멈추는 조건(횟수/시간)은 미확인.
+
+## 7. statusLine 래퍼로 5시간·주간 한도 알기 (2026-12-10, claude 2.1.316 / agy 1.5.27)
+
+실측 원문은 `statusline-probe.md`(가짜 Anthropic 서버 + 임시 HOME, loopback만 있는 네임스페이스, agy는 오프라인에서 프롬프트 없이 기동). 요약:
+- claude `rate_limits.{five_hour,seven_day}.{used_percentage,resets_at}`는 **구독처럼 보이는 OAuth 로그인에서만** 채워진다(API 키 모드는 같은 헤더에도 키가 없음). 첫 호출(응답 전)엔 없고, rejected(5h-utilization 1.0)면 `used_percentage:100`. 새 응답이 오기 전엔 갱신되지 않는다.
+- claude `--settings`의 statusLine이 local > project > user를 객체째 덮는다(managed는 미확인). `type: command`만 있다. 종료 코드가 0이 아니면 출력을 표시하지 않는다. 여러 줄·ANSI는 그대로 보인다.
+- agy: 래퍼만 넣으면 기본 하단 줄이 사라지고, `stack_with_default:true`면 유지된다. 출력이 없고 stack도 없으면 상태줄이 통째로 사라진다. `quota.{gemini,3p}-{5h,weekly}.remaining_fraction`(남은 비율, 0~1) + `gemini-*`의 `reset_time`/`reset_in_seconds`, 모델은 `model.id`.
+- 호출: claude는 이벤트 구동, agy는 한 턴에 ~7회·0.3초 간격. sh 래퍼 ≈13ms/호출.
+
+적용(`statusline.py`):
+- 래퍼 `sh <secure_dir>/statusline/wrap.sh <agent>.json <agent>.cmd`: stdin을 tmp + mv로 원문 저장(기록 먼저, 실패해도 화면은 깨지지 않음) → 시작 시점에 고정한 사용자 명령(`<agent>.cmd`)을 같은 입력으로 실행해 출력·종료 코드를 그대로 낸다.
+- 모든 claude agent는 `--settings` 파일을 받는다(기존 hook/ask 설정에 `statusLine` 키 추가, 없던 agent는 statusLine만 든 파일). 모든 agy agent는 `--settings` 인라인 JSON을 받는다(orch readonly 권한과 병합; 사용자 statusLine이 없으면 `stack_with_default:true`, 있으면 그 명령 + 사용자의 `stack_with_default` 승계). fingerprint: claude/agy `sl`=1, agy `agy` 1→2(다음 `hctrl changes`에서 재시작 필요로 나타나며 강제 재시작 없음).
+- 판정(`statusline.limit`): 기록이 10분 이내고 5h 또는 주간 창이 다 쓰였으면(claude used_percentage ≥ 100, agy remaining_fraction ≤ 0.001, 리셋 시각이 지난 창은 새 창이라 제외) 'limit'. agy는 `model.id`가 claude|opus|sonnet|haiku|gpt|openai면 `3p-*`, 아니면 `gemini-*` 창을 쓴다. 작업 agent(`runner._llm_recover`: 화면에 오류가 없거나 retry일 때)와 orchestrator(`orchresume._hit`)가 화면 문구 판정보다 뒤에 보조로 쓴다.
+- 표시: `hctrl status`에 90% 이상 쓴 창만 `5h 한도 95% · 15:01 리셋`.
+- claude 자동 이어가기 화면(`● Usage limit reached · continuing automatically at …`, 5.C/5.D 결정 5): 작업 agent 단계는 실패시키지 않고 계속 기다리며(`HC_LIMIT_WAIT_S`마다 상태 확인) 한 번만 알림, orchestrator는 재개하지 않고 한 번만 알림.
+- agy 한도 문구에 `5-hour third-party usage limit reached` 추가(번들).
+- 미확인/남은 일: managed 정책 statusLine이 있으면 래퍼가 무시될 수 있음(화면 문구 판정이 대안), 실제 agy quota 값·인라인 `--settings` 실기동(herdr 경유 인자 전달)과 실제 claude 구독 계정에서의 end-to-end는 확인하지 않았다.

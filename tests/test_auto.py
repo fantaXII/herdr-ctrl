@@ -478,7 +478,9 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     args = starts["x-orch"]
     settings = args[args.index("--settings") + 1]
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
-    assert json.loads(open(settings).read()) == {"permissions": {"ask": ua.ASK_RULES}}
+    data = json.loads(open(settings).read())
+    assert data.pop("statusLine")["type"] == "command"  # the statusLine wrapper (hctrl statusline) rides in the same file
+    assert data == {"permissions": {"ask": ua.ASK_RULES}}
     assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and len(ua.ASK_RULES) == 2  # one prefix per command name
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
     assert plugin == ctx.project.secure_dir / "plugin"
@@ -486,7 +488,9 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     cmd = (plugin / "commands" / "auto.md").read_text()
     assert "disable-model-invocation: true" in cmd and "hctrl auto on" in cmd and "AskUserQuestion" in cmd
     assert "approve 6h" in cmd and "--answers" in cmd and "확인창" in cmd and "hctrl auto`를 실행" in cmd
-    assert "--settings" not in starts["y1"] and "--plugin-dir" not in starts["x1"]  # only the orchestrator, and only claude
+    y = starts["y1"]
+    assert list(json.loads(open(y[y.index("--settings") + 1]).read())) == ["statusLine"]  # a worker: no ask rule, only the wrapper
+    assert "--plugin-dir" not in starts["x1"]  # only the orchestrator, and only claude
 
 
 def test_orchestrator_fingerprint_marker_restarts_older_state_once(tmp_path):

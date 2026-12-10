@@ -304,9 +304,20 @@ class OrchResumer:
         screen = self.h.pane_read(pane, lines=80)
         if o.kind == "agy":  # agy retries by itself; only an answer no retry changes (quota / usage limit) is told to the user
             from .agy import screen_limit
-            line = screen_limit(screen)
+            from . import statusline
+            line = screen_limit(screen) or statusline.limit(ctx.project, o.name, "agy")  # the screen, else the statusLine record
             return None if line is None else ("limit", line, screen, None)
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
+        from .runner import claude_auto_continue
+        from . import statusline
+        if hit is None:
+            wait = claude_auto_continue(screen)
+            if wait is not None:  # claude waits for the reset and continues by itself: told once, never resumed
+                return "wait", wait, screen, None
+        if hit is None or hit[0] == "retry":
+            used_up = statusline.limit(ctx.project, o.name, "claude")
+            if used_up:
+                return "limit", used_up, screen, None
         if hit is not None and hit[0] == "retry" and (o.kind or "claude") == "claude":
             from .runner import claude_limit_after_retries
             seen = claude_limit_after_retries(ctx.project, o.name, hit[1], s["since"])  # `5-hour limit reached · Retrying` ended as a plain 429
@@ -413,7 +424,7 @@ class OrchResumer:
         if s is None:  # opencode may stay `blocked` after an LLM error (llm_blocked answers only when nothing is open)
             back = status in READY or (status == "blocked" and o.kind == "opencode")
             s = self.st[o.name] = {"since": self.t0 - (LOOKBACK_S if back else 0), "streak": 0, "think_streak": 0, "last": None,
-                                   "worked": False, "pending": None, "gave_up": False, "auth_told": False,
+                                   "worked": False, "pending": None, "gave_up": False, "auth_told": False, "wait_told": False,
                                    "consumed_ts": self._handled_ts(o.name), "consumed_flag": False}
         who = {"agent": o.name, "tab": tab.name}
         if status == "working":  # it is going: the error (if any) is over, a pending resume is moot
@@ -436,6 +447,7 @@ class OrchResumer:
         s["status"] = status
         hit = self._hit(ctx, tab, o, a, status, s)
         if hit is None:
+            s["wait_told"] = False  # the wait (if any) is over: a later one is told again
             if o.kind == "opencode":
                 self._tell_too_old(ctx, o, who, status, s, said)
             why = self._why_none(ctx, o, a, status, s)
@@ -449,6 +461,14 @@ class OrchResumer:
                 self._got_going(o, s, now)  # no error on its screen and a turn ended normally: no need to wait for the next error to know
             return
         kind, reason, screen, ts = hit
+        if kind == "wait":  # claude's auto-continue after a usage limit: nothing to resume, one notice per wait
+            s["pending"], s["settle"] = None, None
+            if not s.get("wait_told"):
+                s["wait_told"] = True
+                ua.audit(self.project, "llm_limit_wait", who, role="orchestrator", reason=reason[:200])
+                self.h.notify("LLM 사용 한도", f"orchestrator '{o.name}': {reason[:160]} — 한도가 풀리면 claude가 스스로 이어 갑니다")
+                said.append(f"[hctrl watch] orchestrator '{o.name}': 사용 한도 — 자동으로 이어집니다 ({reason[:100]})")
+            return
         if o.kind == "opencode" and opencode_interrupted(screen) and not self._own_abort(ctx, o, s):  # stopped by the user: never resumed
             s["pending"], s["settle"] = None, None
             self._skip(s, who, "aborted", ts, status, error=reason[:200])

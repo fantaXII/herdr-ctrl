@@ -33,12 +33,17 @@ def home() -> Path:
     return Path(os.environ.get("HC_AGY_HOME") or Path.home() / ".gemini" / "antigravity-cli")
 
 
-def permission_args(permission: str | None, mtype: str) -> list[str]:
-    """Start flags for a permission. An orchestrator's default (readonly) is the allow-hctrl / deny-write set."""
+def permission_args(permission: str | None, mtype: str, statusline: dict | None = None) -> list[str]:
+    """Start flags for a permission. An orchestrator's default (readonly) is the allow-hctrl / deny-write set. `statusline`
+    (statusline.statusline_for) joins the same one `--settings` object."""
     perm = permission or ("readonly" if mtype == "orch" else "edit")
-    if perm == "readonly" and mtype == "orch":
-        return ["--mode", "accept-edits", "--settings", json.dumps(ORCH_READONLY_SETTINGS, separators=(",", ":"))]
-    return list(MODE_FLAGS.get(perm, []))
+    settings: dict = json.loads(json.dumps(ORCH_READONLY_SETTINGS)) if perm == "readonly" and mtype == "orch" else {}
+    if statusline:
+        settings["statusLine"] = statusline
+    args = ["--mode", "accept-edits"] if perm == "readonly" and mtype == "orch" else list(MODE_FLAGS.get(perm, []))
+    if settings:
+        args += ["--settings", json.dumps(settings, separators=(",", ":"))]
+    return args
 
 
 NO_HANDOFF_NOTICE = ("agy orchestrator(readonly)는 인수인계 파일을 쓸 수 없어 인수인계 없이 시작합니다 "
@@ -197,7 +202,7 @@ def interrupted(screen: str) -> bool:
 
 
 # the answers an LLM gives that no retry fixes (j0050 7: changelog texts, not provoked): shown for the user to act on
-LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached", re.I)
+LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached|5-hour third-party usage limit reached", re.I)
 
 
 def screen_limit(screen: str, tail_lines: int = 20) -> str | None:

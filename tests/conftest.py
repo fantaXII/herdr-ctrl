@@ -88,6 +88,7 @@ def isolate(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HC_LATE_RESULT_S", "0")  # runner: no extra watch for a result that is late (tests opt in)
     monkeypatch.setenv("HC_NORESULT_MAX", "0")  # runner: no "continue" request after a turn without a result (tests opt in)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-home"))  # never read real transcripts
+    monkeypatch.setenv("HC_AGY_HOME", str(tmp_path / "agy-home"))  # nor the real agy settings / transcripts
     for var, sub in (("XDG_DATA_HOME", "xdg-data"), ("XDG_STATE_HOME", "xdg-state"), ("XDG_CACHE_HOME", "xdg-cache")):
         monkeypatch.setenv(var, str(tmp_path / sub))  # never read the real opencode db/service.json/cache
     # The live tests start a real herdr (its sockets live under XDG_CONFIG_HOME, which must stay short: sun_path holds ~107

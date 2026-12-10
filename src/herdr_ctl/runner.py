@@ -99,7 +99,7 @@ def is_auth_line(ln: str) -> bool:
 
 LLM_AUTH_MSG = "LLM 인증 오류 — 사용자 확인 필요"
 # an answer no retry changes: the quota / usage limit is used up (agy prints these; they stop its own retries too)
-LLM_LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached", re.I)
+LLM_LIMIT_RE = re.compile(r"exhausted your quota|prepaid balance is insufficient|5-hour usage limit reached|5-hour third-party usage limit reached", re.I)
 # Claude Code's limit / balance texts (docs/cli-gap-probe.md 1.1: `Credit balance too low` and `spend limit reached` measured, the rest
 # from the binary's strings). Only counted inside a block Claude Code marks as an error, never in text an agent printed: a `⎿` line
 # (starts with it) or an `API Error` block (anywhere in it). A plain `Request rejected (429)` / `Rate limited` is a retry, not a limit.
@@ -110,6 +110,21 @@ CLAUDE_LIMIT_RE = re.compile(r"credit balance (is )?too low|spend limit reached|
 # followed by `API Error: Request rejected (429) · Rate limited` (API-key mode with unified-rejected headers, measured). A plain
 # `rate limit` is no limit: the name must be a plan / spend one.
 CLAUDE_LIMIT_RETRY_RE = re.compile(r"(5-hour|weekly|opus|sonnet|fable|usage|spend|monthly|credit)[\w\s'-]*limit reached", re.I)
+
+
+# claude's subscription limit with auto-continue (the default): `● Usage limit reached · continuing automatically at 3:33pm · esc to cancel`,
+# status line `Continuing automatically at 3:33pm · Esc to cancel` (docs/cli-gap-probe.md 5.C). claude waits for the reset and goes on by itself.
+CLAUDE_AUTO_CONTINUE_RE = re.compile(r"^[●⚠]?\s*(usage limit reached\b.*)?continuing automatically at\s+\S+", re.I)
+LIMIT_WAIT_POLL_S = 15.0  # how long one wait for claude's auto-continue lasts before the step looks again
+
+
+def claude_auto_continue(screen: str, tail_lines: int = 20) -> str | None:
+    """The line when the end of a claude screen says the usage limit is reached and claude continues by itself, else None."""
+    tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-tail_lines:]
+    for ln in reversed(tail):
+        if CLAUDE_AUTO_CONTINUE_RE.search(ln):
+            return ln.lstrip("●⚠ ")
+    return None
 
 
 def claude_limit_retry(reason: str) -> bool:
@@ -1038,6 +1053,24 @@ class Runner:
             if err:
                 return err
 
+    def _limit_wait(self, step: dict, name: str, out: Path, deadline: float, line: str, who: dict):
+        """claude says `Usage limit reached · continuing automatically`: no failure, no resume text typed. One notification per
+        wait, then a short look every LIMIT_WAIT_POLL_S (the step's own time limit still ends it). ("busy", False) / ("final", ...)."""
+        if not step.get("limit_wait_told"):
+            step["limit_wait_told"] = True
+            self._save()
+            ua.audit(self.project, "llm_limit_wait", who, reason=line[:200])
+            self._notify("LLM 사용 한도", f"agent '{name}': {line[:160]} — 한도가 풀리면 claude가 스스로 이어 갑니다. 이 단계는 계속 기다립니다")
+        end = min(time.time() + float(os.environ.get("HC_LIMIT_WAIT_S", LIMIT_WAIT_POLL_S)), deadline)
+        while time.time() < end:
+            self._check_stop()
+            if _nonempty(out) or self._status(name) not in READY_STATES:
+                break
+            time.sleep(min(1.0, max(0.01, end - time.time())))
+        if time.time() >= deadline:
+            return "final", "timeout", f"사용 한도가 풀리기를 기다리다 시간이 끝났습니다: {line[:120]}"
+        return "busy", False
+
     def _llm_recover(self, step: dict, name: str, out: Path, deadline: float, hit: tuple[str, str] | None = None):
         """The agent stopped (idle/done) without a result. When the end of its screen shows an LLM error, tell it
         to continue after a fixed interval (policy llm_retry_interval; at most llm_retry_max in a row; the wait counts against the step's total
@@ -1066,6 +1099,16 @@ class Runner:
                 hit = ad.llm_status(self.project, name, since)
             if hit is None:
                 hit = classify_llm_error(screen, pol.get("llm_error_patterns"))
+            who0 = {"agent": name, "tab": tab.name if tab else "?"}
+            line = claude_auto_continue(screen) if hit is None and m is not None and (m.kind or "claude") == "claude" else None
+            if line is not None:  # claude waits for the reset and goes on by itself: the step waits too, the user is told once
+                return self._limit_wait(step, name, out, deadline, line, who0)
+            step.pop("limit_wait_told", None)
+            if m is not None and m.kind in ("claude", "agy") and (hit is None or hit[0] == "retry"):
+                from . import statusline  # the plan's own numbers (statusLine wrapper): used up means no retry helps
+                used_up = statusline.limit(self.project, name, m.kind)
+                if used_up:
+                    hit = ("limit", used_up)
             if hit is None:
                 return None
             if hit[0] == "retry" and m is not None and (m.kind or "claude") == "claude":

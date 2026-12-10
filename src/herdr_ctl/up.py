@@ -76,7 +76,10 @@ def fingerprint(project: Project, m: Member) -> dict:
     if m.type == "orch" and m.kind == "opencode":
         fp["ocask"] = 4  # the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
     if m.kind == "agy":
-        fp["agy"] = 1  # the flags hctrl builds for agy (agy.permission_args): bump when they change
+        fp["agy"] = 2  # the flags hctrl builds for agy (agy.permission_args): bump when they change (2: + the statusLine wrapper)
+    if m.kind in ("claude", "agy") and m.type in ("agent", "orch"):
+        from .statusline import VERSION as SL_VERSION
+        fp["sl"] = SL_VERSION  # the statusLine wrapper (absent in older state: one restart, applied by `hctrl changes`)
     if m.primary_agent:
         fp["primary_agent"] = m.primary_agent  # absent when unset (same compatibility rule)
     if m.effort:
@@ -630,12 +633,22 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     from .unattended import hook_settings, orch_settings, plugin_dir
     tab = ctx.cfg.tab(m.tab)
     settings = (hook_settings(ctx, tab, m) or orch_settings(ctx, tab, m)) if tab else None
+    sl_line = None
+    if m.kind in ("claude", "agy") and m.type in ("agent", "orch"):  # the statusLine wrapper: how a 5-hour / weekly limit is learned
+        from . import statusline
+        try:
+            if m.kind == "claude":
+                settings = statusline.claude_settings(ctx, m, settings, member_cwd(ctx, tab, m) if tab else None)
+            else:
+                sl_line = statusline.statusline_for(ctx.project, "agy", m.name)
+        except OSError:
+            pass  # no wrapper: the agent starts as before, limits are judged from its screen only
     plugin = plugin_dir(ctx) if tab and m.type == "orch" and m.kind == "claude" else None
     # claude reads this start's brief (with its handoff) from a private copy as well
     start_brief = _private_write(sealed_brief_path(ctx.project, m, start=True), brief.read_text()) \
         if m.kind == "claude" else None
     args = agent_args(m, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin,
-                      opencode_v2=v2)
+                      opencode_v2=v2, statusline=sl_line)
     if v2:
         from . import oc2
         args = oc2.launch_args(session_id, args)
@@ -1388,6 +1401,11 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                     extra.append(prog)
                 if m.name in waits:
                     extra.append(("" if "recovered" in waits[m.name] else "⏳ ") + llmwait.describe(waits[m.name]))
+                if m.kind in ("claude", "agy") and m.type in ("agent", "orch") and m.name in live:
+                    from . import statusline
+                    note = statusline.display(ctx.project, m.name, m.kind)  # 90% or more of a 5h / weekly window (statusLine wrapper)
+                    if note:
+                        extra.append(note)
                 tag = "orchestrator" if m.type == "orch" else (m.kind or "shell")
                 lines.append(f"  {m.name:<14} {tag:<12} {state:<8} " + "; ".join(extra))
     from .ocadapter import support_notes
