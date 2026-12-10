@@ -1846,6 +1846,10 @@ def stop(ctx, run_id: str) -> dict:
     project = ctx.project
     rec = load_run(project, run_id)
     if rec["status"] in TERMINAL:
+        # Nothing runs any more, but a `blocked` run may still have its question open (nobody answered in time): stopping
+        # it gives that up. The status stays as it is: `hctrl resume` of a blocked step waits for the agent and takes its
+        # result, while a `stopped` step would have its instruction sent again.
+        ua.expire_for_run(project, run_id, "실행이 중단됨 (hctrl stop)")
         return rec
     (run_dir(project, run_id) / "stop").touch()
     pid = rec.get("pid")

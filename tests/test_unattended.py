@@ -690,6 +690,36 @@ def test_stop_during_question(actx):
     assert ua.all_questions(actx.project)[0]["status"] == "expired"
 
 
+def test_stop_closes_the_question_of_a_run_that_ended_blocked(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    ctx = make(tmp_path, "off")
+    ctx.cfg.tab("X").policy["answer_timeout"] = 0.1
+    ctx.h.on_prompt["x1"] = question_then_result()
+    rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
+    assert rec["status"] == "blocked" and [q["id"] for q in ua.pending(ctx.project)] == ["q0001"]
+    sent = len(ctx.h.agents["x1"].prompts)
+    out = stop(ctx, rec["id"])
+    q = ua.load(ctx.project, "q0001")
+    assert q["status"] == "expired" and "hctrl stop" in q["closed_reason"] and not ua.pending(ctx.project)
+    assert out["status"] == "blocked" and load_run(ctx.project, rec["id"])["status"] == "blocked"
+    assert len(ctx.h.agents["x1"].prompts) == sent  # nothing was typed or interrupted
+    # a later resume does not wait for the question given up, and does not send the instruction by itself
+    rec = execute(ctx, prepare_resume(ctx.project, rec["id"]), resume=True)
+    assert rec["status"] == "failed" and "--resend" in rec["steps"][0]["error"]
+    assert len(ctx.h.agents["x1"].prompts) == sent and not ua.pending(ctx.project)
+
+
+def test_stop_of_a_finished_run_changes_nothing(actx):
+    actx.h.on_prompt["x1"] = lambda a, t: (Path(OUT_RE.search(t).group(1)).write_text("결과\n"), "done")[1]
+    rec = execute(actx, create_run(actx.project, actx.cfg.flows["one"]))
+    assert rec["status"] == "done"
+    other = ua.create(actx.project, "text", "x1", "X", question="다른 실행의 질문")
+    calls = len(actx.h.calls)
+    assert stop(actx, rec["id"])["status"] == "done"
+    assert len(actx.h.calls) == calls and ua.load(actx.project, other["id"])["status"] == "pending"
+    assert not (actx.project.runs_dir / rec["id"] / "stop").exists()
+
+
 # -------------------------------------------------------------------- cli
 @pytest.fixture
 def cli_env(actx, monkeypatch):
