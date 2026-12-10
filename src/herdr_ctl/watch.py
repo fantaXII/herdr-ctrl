@@ -72,7 +72,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask", "agy", "sl",
+            diffs = [k for k in ("kind", "model", "effort", "fallback_model", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "auto", "oc", "ocask", "agy", "sl",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded
@@ -290,13 +290,16 @@ def _nothing_open(ctx: Ctx, m) -> bool:
 
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
-            timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None) -> str:
+            timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None,
+            model: str | None = None) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
     resume: continue the same conversation (reloads skills/MCP/settings, keeps the context); when the
     agent's CLI cannot, falls back to a handoff (or a fresh start with handoff=False).
     tell: let the tab's orchestrator know.
     lock_owner: the caller (a run's step, runner.py) already holds the agent's lock under this owner and keeps it: restart
-    neither takes nor drops the lock then (dropping and retaking it would let another run in between)."""
+    neither takes nor drops the lock then (dropping and retaking it would let another run in between).
+    model: continue the conversation on this model instead of the configured one (resume only: refused before anything is
+    stopped when there is no conversation to continue)."""
     m = ctx.cfg.member(name)
     if m is None or not m.is_agent:
         raise KeyError(f"'{name}'는 설정된 agent가 아닙니다")
@@ -345,6 +348,8 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if st is None and ctx.state["attention"].get(name) == FOREIGN_TUI.format(name=name):
             sess = load_sessions(ctx.project).get(name)  # not the TUI's conversation: back to the member's own
         rid = resume_id(ctx, m, sess) if resume else None
+        if model and not rid:
+            raise RuntimeError(f"'{name}'의 이어 갈 대화를 찾지 못해 다른 모델로 이어 갈 수 없습니다")
         if rid:
             update_sessions(ctx.project, lambda rec: rec.update({name: {"agent": m.kind, "id": rid, "at": time.time()}}))
         handoff_path = None
@@ -374,12 +379,13 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
                                "창에서 직접 종료한 뒤 다시 반영하세요")
         _wait_agent_gone(ctx, name, pane)
-        why = start_agent(ctx, m, pane, handoff_path, resume=rid)
+        other = {"model": model} if model else {}
+        why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
         if why and why.startswith("시작 실패"):  # one more try: herdr may still be settling the pane
             _sleep(2.0)
             if ctx.h.pane_shell_idle(pane):
                 _wait_agent_gone(ctx, name, pane)
-                why = start_agent(ctx, m, pane, handoff_path, resume=rid)
+                why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
         if why is None and not _started_alive(ctx, name, pane):
             if rid and ctx.h.pane_shell_idle(pane):
                 # the conversation could not be continued (e.g. past the context limit): a new one

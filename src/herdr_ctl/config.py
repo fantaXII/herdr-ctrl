@@ -21,8 +21,8 @@ CONTROL_TAB = "_hc"
 TOP_KEYS = {"session", "tabs", "flows"}
 TAB_KEYS = {"title", "cwd", "orchestrator", "role_update", "worktree", "limits", "agents", "shells", "closed",
             "unattended", "unattended_policy"}
-AGENT_KEYS = {"kind", "model", "effort", "primary_agent", "role", "role_file", "permission", "args"}
-ORCH_KEYS = {"kind", "model", "effort", "primary_agent", "goal", "permission", "args"}
+AGENT_KEYS = {"kind", "model", "fallback_model", "effort", "primary_agent", "role", "role_file", "permission", "args"}
+ORCH_KEYS = {"kind", "model", "fallback_model", "effort", "primary_agent", "goal", "permission", "args"}
 SHELL_KEYS = {"cwd"}
 WORKTREE_KEYS = {"branch", "base"}
 LIMIT_KEYS = {"max_steps_per_ask", "max_minutes_per_ask", "max_retries_per_agent"}
@@ -103,6 +103,7 @@ class Member:
     model: str | None = None
     primary_agent: str | None = None  # opencode only (--agent)
     effort: str | None = None  # claude only (--effort)
+    fallback_model: str | None = None  # claude, opencode 2.x (fallback.py)
     args: list[str] = field(default_factory=list)
     permission: str | None = None
     role: str | None = None
@@ -261,6 +262,27 @@ class _Checker:
             if k not in allowed:
                 self.err(f"{path}.{k}", "알 수 없는 키" + _suggest(str(k), allowed))
 
+    def fallback_model(self, path: str, kind: str | None, model: str | None, fallback: str) -> str | None:
+        """Check `fallback_model` (the model a failed turn goes on with, fallback.py); returns what to keep."""
+        where = f"{path}.fallback_model"
+        if model and fallback == model.strip():
+            self.err(where, "model과 같은 값입니다. 다른 모델을 고르거나 비우세요")
+            return None
+        if kind == "opencode":
+            from .oc2 import model_object
+            if model_object(fallback) is None:
+                self.err(where, f"opencode 모델은 '제공자/모델[#variant]' 형식이어야 합니다 (현재 '{fallback}')")
+                return None
+            if self.opencode_major() == 1:
+                self.warn(where, "opencode 1.x는 아직 지원하지 않아 적용되지 않습니다 (2.x만)")
+        elif kind not in ("claude", None):  # kind unset: the UI reads it as claude
+            self.warn(where, "claude, opencode(2.x) 전용 설정이라 적용되지 않습니다")
+            return None
+        elif not model:
+            self.warn(where, "model이 없어 429·한도 전환은 하지 않습니다 (돌아올 모델이 없습니다). 과부하(529/500)는 claude가 "
+                             "fallbackModel로 스스로 처리합니다")
+        return fallback
+
     def agent_member(self, name: str, data: Any, path: str, tab: str, mtype: str) -> Member | None:
         if not isinstance(data, dict):
             self.err(path, "객체여야 합니다 (예: { kind: claude })")
@@ -358,6 +380,10 @@ class _Checker:
                 self.err(f"{path}.effort",
                          f"model '{model}'에 이미 effort('{m_eff.group(1).lower()}')가 포함되어 있어 "
                          f"effort '{effort}'와 충돌합니다 (model을 기본 이름 또는 일치하는 값으로 맞추거나 effort를 비우세요)")
+        fallback = self.text(data, "fallback_model", path)
+        fallback = fallback.strip() if fallback and fallback.strip() else None
+        if fallback:
+            fallback = self.fallback_model(path, kind, model, fallback)
         role_file = self.text(data, "role_file", path)
         if role_file and not self.inside_root(role_file):
             self.err(f"{path}.role_file", f"프로젝트 폴더 안의 경로여야 합니다: {role_file}")
@@ -365,7 +391,7 @@ class _Checker:
         elif role_file and self.root and not (self.root / role_file).exists():
             self.warn(f"{path}.role_file", f"파일이 없습니다: {role_file}")
         return Member(name=name, type=mtype, tab=tab, kind=kind, model=model,
-                      primary_agent=primary.strip() if primary else None, effort=effort,
+                      primary_agent=primary.strip() if primary else None, effort=effort, fallback_model=fallback,
                       args=[str(a) for a in args], permission=perm, role=self.text(data, "role", path),
                       role_file=role_file, goal=self.text(data, "goal", path))
 

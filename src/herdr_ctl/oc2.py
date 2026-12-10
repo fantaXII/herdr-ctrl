@@ -251,6 +251,19 @@ def sync_session(svc: Service, session_id: str, m, brief_text: str, warn=lambda 
             warn(f"이어 가는 대화의 {what}을(를) 새 설정으로 바꾸지 못했습니다: {e}")
 
 
+def switch_model(svc: Service, session_id: str, model_obj: dict) -> None:
+    """The conversation's next requests (and a retry in progress) go to `model_obj` ({id, providerID[, variant]})."""
+    svc.request("POST", f"/api/session/{session_id}/model", {"model": model_obj})
+
+
+def session_model(svc: Service, session_id: str) -> dict | None:
+    """The model the conversation uses now, or None when it has none of its own / cannot be told."""
+    res = svc.request("GET", f"/api/session/{urllib.parse.quote(session_id)}")
+    data = (res.get("data") or res) if isinstance(res, dict) else {}
+    model = data.get("model") if isinstance(data, dict) else None
+    return model if isinstance(model, dict) and model.get("id") and model.get("providerID") else None
+
+
 # ------------------------------------------------------------------ agents
 def parse_agents(data) -> list[str]:
     """Primary, non-hidden agent names from `debug agents` (a list) or GET /api/agent ({data: [...]})."""

@@ -131,6 +131,10 @@ def claude_settings(ctx, m, settings: Path | None, cwd: str | None) -> Path:
     cur = read_json(path) if settings is not None else {}
     cur = dict(cur) if isinstance(cur, dict) else {}
     cur["statusLine"] = statusline_for(ctx.project, "claude", m.name, cwd)
+    if m.fallback_model and m.fallback_model != m.model:  # claude's own fallback for an overloaded model (529/500)
+        cur["fallbackModel"] = [m.fallback_model]
+    else:
+        cur.pop("fallbackModel", None)  # a start on the fallback model itself must not name it again (claude refuses)
     write_json(path, cur)
     return path
 
