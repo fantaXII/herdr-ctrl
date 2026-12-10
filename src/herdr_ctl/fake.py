@@ -26,6 +26,7 @@ class FPane:
     label: str | None = None
     output: str = ""
     zoomed: bool = False
+    viewport_rows: int | None = 40  # `pane get`'s scroll.viewport_rows
     busy: bool = False  # a non-agent foreground command is running
     stray: str | None = None  # an agent CLI running here that herdr has not registered (e.g. "claude")
     stray_ctrl_c: int = 0
@@ -151,6 +152,11 @@ class FakeHerdr:
     def pane_list(self, workspace_id=None):
         return [self._pane_dict(p) for p in self.panes.values()
                 if not workspace_id or p.workspace_id == workspace_id]
+
+    def pane_get(self, pane_id):
+        p = self._pane(pane_id)
+        scroll = {} if p.viewport_rows is None else {"scroll": {"viewport_rows": p.viewport_rows}}
+        return {**self._pane_dict(p), **scroll}
 
     def pane_split(self, pane_id, direction, cwd, ratio=None, env=None):
         src = self._pane(pane_id)

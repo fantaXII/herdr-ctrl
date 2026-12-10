@@ -109,6 +109,22 @@ def _proc_strings(pid, name: str) -> list[str] | None:
     return parts
 
 
+UNKNOWN_VIEWPORT_LINES = 30
+
+
+def read_screen(h, pane_id: str, lines: int = 80) -> str:
+    """The end of a pane's screen, never more rows than its viewport: asked for more, herdr 0.9.5 scrolls an idle
+    full-screen agent to collect its history, and the window the user looks at jumps (or drifts, when they scrolled up).
+    When the viewport size is not known, `visible` is read, which never does that."""
+    try:
+        rows = h.pane_get(pane_id)["scroll"]["viewport_rows"]
+    except (HerdrError, KeyError, TypeError):
+        rows = None
+    if not isinstance(rows, int) or rows < 1:
+        return h.pane_read(pane_id, lines=min(lines, UNKNOWN_VIEWPORT_LINES), source="visible")
+    return h.pane_read(pane_id, lines=min(lines, rows))
+
+
 class Herdr:
     """Real herdr client. ``session=None`` means "the inherited/default session"."""
 
@@ -232,6 +248,9 @@ class Herdr:
     def pane_list(self, workspace_id: str | None = None) -> list[dict]:
         args = ["pane", "list"] + (["--workspace", workspace_id] if workspace_id else [])
         return self.call(*args).get("panes", [])
+
+    def pane_get(self, pane_id: str) -> dict:
+        return self.call("pane", "get", pane_id).get("pane", {})
 
     def pane_split(self, pane_id: str, direction: str, cwd: str, ratio: float | None = None,
                    env: dict[str, str] | None = None) -> dict:

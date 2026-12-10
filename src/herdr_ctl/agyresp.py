@@ -16,7 +16,7 @@ import time
 
 from . import agy
 from . import unattended as ua
-from .herdr import HerdrError
+from .herdr import HerdrError, read_screen
 from .selfcmd import self_cmd
 
 CHECK_S = 2.0
@@ -127,7 +127,7 @@ class AgyResponder:
                     ua.audit(self.project, "handled_on_screen", cur)
 
     def _screen(self, ctx, name: str, pane: str):
-        return agy.parse_dialog(self.h.pane_read(pane, lines=60))
+        return agy.parse_dialog(read_screen(self.h, pane, 60))
 
     def _one(self, ctx, tab, m, a, now, said) -> None:
         name = m.name

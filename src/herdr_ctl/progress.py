@@ -13,7 +13,7 @@ import re
 import time
 
 from . import llmwait
-from .herdr import HerdrError
+from .herdr import HerdrError, read_screen
 from .project import Project
 from .state import digest, file_lock, read_json, write_json
 
@@ -56,9 +56,9 @@ def claude_retry(screen: str) -> tuple[int, int, int, str] | None:
         m = RETRY_RE.search(tail[i])
         if m is None:
             continue
-        reason = re.sub(r"^[✻✽✢✶✳·*⎿●\s]+|[\s·]+$", "", tail[i][:m.start()].rstrip(" ·"))
+        reason = re.sub(r"^[✻✽✢✶✳·*⎿●∷\s]+|[\s·]+$", "", tail[i][:m.start()].rstrip(" ·"))
         if not reason and i > 0:
-            reason = re.sub(r"^[✻✽✢✶✳·*⎿●\s]+", "", tail[i - 1])
+            reason = re.sub(r"^[✻✽✢✶✳·*⎿●∷\s]+", "", tail[i - 1])
         return int(m.group(1)), int(m.group(2)), int(m.group(3)), reason
     return None
 
@@ -124,7 +124,7 @@ def _release_claude_wait(project: Project, h, pane, name: str, status, now: floa
         return
     if status in ("idle", "done") and pane:
         try:
-            screen = h.pane_read(pane, lines=120)
+            screen = read_screen(h, pane, 120)
         except HerdrError:
             screen = None
         from .runner import classify_llm_error

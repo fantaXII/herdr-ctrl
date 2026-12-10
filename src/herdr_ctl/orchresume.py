@@ -8,6 +8,9 @@ input box and state_change_seq are compared; a single done<->idle step of that c
 decides not to resume leaves an `llm_skip` line in answers.jsonl, once per reason. An authentication error is only
 announced, once.
 
+The screen is read with herdr.read_screen (never more rows than the pane's viewport: more makes herdr scroll the user's
+window). While the user has scrolled up in claude (claude_scrolled_back) nothing is judged and a wait stays as it is.
+
 The consecutive count (llm_retry_max) starts over when a turn has ENDED NORMALLY since the last resume: opencode = a
 `done` record (plugin / 2.x bridge), claude = its transcript (claude_turn_ended). Seeing it `working` is no proof (Claude
 Code's own retries are `working` too), so that alone also needs llm_streak_reset_s to have passed, as for the runner.
@@ -16,7 +19,7 @@ What counts as an error on a claude orchestrator's screen: its answers may quote
 so unlike the runner's classify_llm_error (a work agent has no reason to print those) only what Claude Code itself prints is
 read. Measured form (docs/unattended-probe.md, 529): the last block of the screen above the input box is
 `● API Error: 529 Overloaded. ...` (older: `⎿  API Error ...`) followed by `✻ Worked for …`. So the LAST block-start line
-(`●`/`⎿`) above the input box must itself *begin* with `API Error` (after the marker), or with one of the tab's own
+(`●`/`⎿`/`∷`) above the input box must itself *begin* with `API Error` (after the marker), or with one of the tab's own
 llm_error_patterns; a quote inside an answer paragraph never begins a block with those words, and a later answer
 paragraph means the agent went on."""
 from __future__ import annotations
@@ -28,14 +31,15 @@ import time
 from datetime import datetime
 
 from . import llmwait
-from .herdr import HerdrError
+from .herdr import HerdrError, read_screen
 
 ORCH_CHECK_S = 5.0
 ORCH_RESUME_TEXT = "[hctrl] LLM 오류로 중단됐습니다. 하던 일을 이어서 진행하세요."
 THINK_RESUME_TEXT = "[hctrl] 응답이 생각 도중 끊겼습니다. 하던 일을 이어서 진행하세요."
 THINK_MAX = 2  # in a row; a turn that only thought is not an error, so it gets fewer tries than llm_retry_max
 READY = ("idle", "done")
-_MARKERS = "●⎿"
+_MARKERS = "●⎿∷"
+HOLD = ("hold", "", "", None)  # the user has scrolled up in claude: nothing is judged until they are back
 STATUS_LAG_S = 15.0  # herdr may still say `working` after the error was recorded
 LOOKBACK_S = 600.0  # a restarted watcher still sees the recent error of an orchestrator that is stopped on it
 
@@ -113,9 +117,14 @@ def _dim_after(params: str, dim: bool) -> bool:
     return dim
 
 
+# the cursor drawn over the first letter of a dim text (2.1.337: `❯ \x1b[7mR\x1b[0m\x1b[2mesend your message to try again`)
+CURSOR_ON_DIM_RE = re.compile(r"\x1b\[7m.\x1b\[(?:0|27)?m(?=\x1b\[(?:0;)?2m)")
+
+
 def without_dim(screen: str) -> str:
     """The text of an ANSI screen without what is drawn dim (SGR 2). Claude Code (2.1.339, measured) draws its placeholder
     and its suggestion for the next instruction that way inside an empty input box; what the user typed is not dim."""
+    screen = CURSOR_ON_DIM_RE.sub("", screen)
     out, dim, pos = [], False, 0
     for m in [*ESCAPE_RE.finditer(screen), None]:
         part = screen[pos:m.start() if m else len(screen)]
@@ -305,14 +314,16 @@ class OrchResumer:
             return hit[0], hit[1], self.h.pane_read(pane, lines=80, source="visible"), ts
         if status not in READY:
             return None
-        screen = self.h.pane_read(pane, lines=80)
+        screen = read_screen(self.h, pane)
         if o.kind == "agy":  # agy retries by itself; only an answer no retry changes (quota / usage limit) is told to the user
             from .agy import screen_limit
             from . import statusline
             line = screen_limit(screen) or statusline.limit(ctx.project, o.name, "agy")  # the screen, else the statusLine record
             return None if line is None else ("limit", line, screen, None)
+        from .runner import claude_auto_continue, claude_scrolled_back
+        if claude_scrolled_back(screen):
+            return HOLD
         hit = claude_screen_error(screen, tab.policy.get("llm_error_patterns"))
-        from .runner import claude_auto_continue
         from . import statusline
         if hit is None:
             wait = claude_auto_continue(screen)
@@ -450,6 +461,8 @@ class OrchResumer:
             return
         s["status"] = status
         hit = self._hit(ctx, tab, o, a, status, s)
+        if hit is HOLD:
+            return  # a wait in progress stays as it is: neither "the error is gone" nor "the user did something"
         if hit is None:
             s["wait_told"] = False  # the wait (if any) is over: a later one is told again
             if o.kind == "opencode":

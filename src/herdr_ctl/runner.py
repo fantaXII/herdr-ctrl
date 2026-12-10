@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from .config import DEFAULT_POLICY, Flow, Step
-from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
+from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status, read_screen
 from .project import Project
 from .selfcmd import self_cmd
 from .state import LockBusy, acquire, proc_start, read_json, release, same_process_alive, write_json
@@ -114,7 +114,7 @@ CLAUDE_LIMIT_RETRY_RE = re.compile(r"(5-hour|weekly|opus|sonnet|fable|usage|spen
 
 # claude's subscription limit with auto-continue (the default): `● Usage limit reached · continuing automatically at 3:33pm · esc to cancel`,
 # status line `Continuing automatically at 3:33pm · Esc to cancel` (docs/cli-gap-probe.md 5.C). claude waits for the reset and goes on by itself.
-CLAUDE_AUTO_CONTINUE_RE = re.compile(r"^[●⚠]?\s*(usage limit reached\b.*)?continuing automatically at\s+\S+", re.I)
+CLAUDE_AUTO_CONTINUE_RE = re.compile(r"^[●⚠∷]?\s*(usage limit reached\b.*)?continuing automatically at\s+\S+", re.I)
 LIMIT_WAIT_POLL_S = 15.0  # how long one wait for claude's auto-continue lasts before the step looks again
 
 
@@ -123,7 +123,7 @@ def claude_auto_continue(screen: str, tail_lines: int = 20) -> str | None:
     tail = [ln.strip() for ln in screen.splitlines() if ln.strip()][-tail_lines:]
     for ln in reversed(tail):
         if CLAUDE_AUTO_CONTINUE_RE.search(ln):
-            return ln.lstrip("●⚠ ")
+            return ln.lstrip("●⚠∷ ")
     return None
 
 
@@ -141,7 +141,7 @@ def claude_limit_after_retries(project, name: str, line: str, since: float) -> s
 
 
 def claude_limit(marker: str, body: str) -> bool:
-    """`body` (a block's first line, marker stripped) is Claude Code's own limit / balance message. `marker`: `●` or `⎿`."""
+    """`body` (a block's first line, marker stripped) is Claude Code's own limit / balance message. `marker`: `●`, `∷` or `⎿`."""
     body = body.strip()
     if marker == "⎿":
         return bool(CLAUDE_LIMIT_RE.match(body))
@@ -151,7 +151,7 @@ def claude_limit(marker: str, body: str) -> bool:
 def claude_limit_line(ln: str) -> bool:
     """A screen line (marker still on) that is Claude Code's limit message, see claude_limit."""
     s = ln.strip()
-    return bool(s) and s[0] in "●⎿" and claude_limit(s[0], s[1:])
+    return bool(s) and s[0] in "●⎿∷" and claude_limit(s[0], s[1:])
 
 
 LLM_LIMIT_MSG = "LLM 사용 한도 도달 — 사용자 확인 필요"
@@ -231,6 +231,20 @@ BG_KINDS = r"(?:shell|monitor|background task|task|local agent|agent)s?"
 BG_STATUS_RE = re.compile(rf"·\s*(\d+)\s+{BG_KINDS}\b", re.I)  # `⏵⏵ bypass permissions on · 1 shell`, `· 2 monitors`
 BG_SUMMARY_RE = re.compile(rf"^\s*✻\s.*?\b(\d+)\s+{BG_KINDS}\s+still running\b", re.I)  # `✻ Baked for 1m 20s · done 9:48 PM · 1 shell still running`
 BG_POLL_S = 2.0
+
+# The pill claude (full-screen TUI, 2.1.337) draws over the last transcript row while the user has scrolled up:
+# `Jump to bottom (ctrl+End) ↓`, `2 new messages ↓`, `Waiting for your answer · fn+↓ to scroll`
+SCROLLED_RE = re.compile(r"(Jump to bottom|\b\d+ new messages?|Waiting for your answer)( \([^()]*\) ↓| ↓| · \S+ to scroll)\s*$")
+
+
+def claude_scrolled_back(screen: str) -> bool:
+    """The screen is a place further up in claude's conversation, not its end: nothing on it says how the agent stands now."""
+    from .progress import BORDER_RE
+    lines = screen.splitlines()
+    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    if len(borders) >= 2:
+        lines = lines[:borders[-2]]  # above the input box
+    return any(SCROLLED_RE.search(ln) for ln in [ln for ln in lines if ln.strip()][-3:])
 
 
 def claude_background(screen: str) -> str | None:
@@ -815,7 +829,7 @@ class Runner:
             return False
         from . import agy
         try:
-            return agy.parse_dialog(self.h.pane_read(pane, lines=60)) is not None
+            return agy.parse_dialog(read_screen(self.h, pane, 60)) is not None
         except HerdrError:
             return False
 
@@ -844,7 +858,7 @@ class Runner:
         if m is None or m.kind != "claude" or not pane:
             return None
         try:
-            return claude_background(self.h.pane_read(pane, lines=80))
+            return claude_background(read_screen(self.h, pane))
         except HerdrError:
             return None
 
@@ -1177,7 +1191,7 @@ class Runner:
             return "final", "failed", f"{ABORTED_MSG} (결과 파일: {out})"
         if hit is None:
             try:
-                screen = self.h.pane_read(rec["pane_id"], lines=80)
+                screen = read_screen(self.h, rec["pane_id"])
             except (HerdrError, KeyError, TypeError):
                 return None
             from .ocadapter import adapter_for
