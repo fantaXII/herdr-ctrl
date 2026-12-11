@@ -16,7 +16,7 @@ from .herdr import Herdr, HerdrError
 from .layout import TabGroup, group_tab, source_slot
 from .project import FLOW_DIR, Project
 from .selfcmd import self_cmd
-from .roles import render_agent_brief, render_orchestrator_rules, role_fingerprint
+from .roles import orchestrator_rules_path, render_agent_brief, render_orchestrator_rules, role_fingerprint
 from .state import State, config_lock, digest, lock_holder, same_process_alive, write_json
 
 
@@ -415,6 +415,29 @@ def seal_brief(ctx: Ctx, m: Member) -> Path:
     """Render `m`'s brief without a handoff and copy it to the private state home: the role a fresh
     conversation (opencode /new, an agent started by hand) gets. An old handoff does not belong there."""
     return _private_write(sealed_brief_path(ctx.project, m), brief_for(ctx, m).read_text())
+
+
+def refresh_orchestrator_rules(ctx: Ctx) -> list[str]:
+    """The flows changed: write the rules of the running session's orchestrators again (their flow list), keeping a
+    handoff section. Only the files: no prompt is sent. Returns the orchestrators whose rules changed."""
+    changed = []
+    for tab in ctx.cfg.open_tabs:
+        m = tab.orchestrator
+        if m is None or ctx.state.member(m.name) is None:
+            continue
+        path = orchestrator_rules_path(ctx.project, tab)
+        before = path.read_text() if path.exists() else ""
+        handoff = re.search(r"^이전 상태: (.+) 를 먼저 읽으세요\.$", before, re.MULTILINE)
+        seal_brief(ctx, m)  # writes both the sealed copy and the file, without the handoff
+        brief_for(ctx, m, Path(handoff.group(1)) if handoff else None)
+        if path.read_text() != before:
+            changed.append(m.name)
+    return changed
+
+
+def rules_note(names: list[str]) -> str:
+    return (f"orchestrator 규칙 파일의 flow 목록을 새로 썼습니다: {', '.join(names)} "
+            f"(지금 알리려면 hctrl role {names[0]} --apply)") if names else ""
 
 
 def arm_line(m: Member, shell: str, target: Path, nonce: str) -> str | None:

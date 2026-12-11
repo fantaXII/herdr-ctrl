@@ -25,6 +25,8 @@ from .up import (
     Reapplier,
     deliver_pending_brief,
     flows_fingerprint,
+    refresh_orchestrator_rules,
+    rules_note,
     fingerprint,
     hc_command,
     pending_brief_path,
@@ -546,9 +548,10 @@ def apply_change(ctx: Ctx, ch: Change, action: str, handoff: bool = True) -> str
     if action == "skip":
         return f"{ch.name}: 건너뜀"
     if ch.type == "flow":
+        note = rules_note(refresh_orchestrator_rules(ctx))  # before recording: a failure leaves the change pending
         ctx.state["applied_flows"] = flows_fingerprint(ctx.cfg)
         ctx.state.save()
-        return "flow 변경 확인"
+        return "flow 변경 확인" + (f" · {note}" if note else "")
     if ch.type == "relayout" and action == "ack":
         m = ctx.cfg.member(ch.name)
         if m is None:

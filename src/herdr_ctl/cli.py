@@ -910,13 +910,18 @@ def _add_loop(ctx, actor, tab, args, running: bool = False) -> str:
 def _tell_orchestrator(ctx, actor, tab_name: str) -> None:
     """Write the orchestrator's rules with the new flow. No prompt is slipped into its conversation: it is told to read
     them by this output (when it ran the command itself) or by the person (`hctrl role <orch> --apply`)."""
-    from .up import brief_for, seal_brief
+    from .roles import orchestrator_rules_path
+    from .up import brief_for, refresh_orchestrator_rules, seal_brief
     tab = ctx.cfg.tab(tab_name)
     if tab.orchestrator is None:
         return
+    rules = orchestrator_rules_path(ctx.project, tab)
     try:
-        seal_brief(ctx, tab.orchestrator)
-        rules = brief_for(ctx, tab.orchestrator)
+        if ctx.state.member(tab.orchestrator.name) is not None:
+            refresh_orchestrator_rules(ctx)  # keeps a handoff section
+        else:
+            seal_brief(ctx, tab.orchestrator)
+            brief_for(ctx, tab.orchestrator)
     except (OSError, RuntimeError) as e:
         print(f"orchestrator 규칙 파일을 다시 쓰지 못했습니다: {e}")
         return

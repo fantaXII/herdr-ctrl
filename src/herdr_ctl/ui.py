@@ -27,7 +27,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import roles as roles_mod
-from . import progress
+from . import loopgen, progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
                      load_yaml, orch_name, parse_agent_list, parse_yaml)
 from .herdr import AGENT_KINDS, Herdr, HerdrError
@@ -590,6 +590,10 @@ class UIServer:
                 return self.get_config(project)
             if rest == ["check"] and method == "POST":
                 return {"issues": self.check(project, body.get("data"))}
+            if rest == ["loop"] and method == "POST":
+                return self.make_loop(project, body)
+            if rest == ["loop-test"] and method == "POST":
+                return self.loop_test_command(body)
             if rest == ["config"] and method == "PUT":
                 return self.save_config(project, body)
             if rest == ["draft"] and method == "PUT":
@@ -741,6 +745,76 @@ class UIServer:
         self.draft_path(project).unlink(missing_ok=True)
         return {"ok": True}
 
+    # ---- loops: the same rules as `hctrl loop add` (loopgen), applied to the page's unsaved data; nothing is written
+    def _loop_data(self, body: dict) -> dict:
+        data = body.get("data")
+        tabs = data.get("tabs") if isinstance(data, dict) else None
+        if not isinstance(tabs, dict) or not isinstance(data.get("flows") or {}, dict) or not all(
+                isinstance(t, dict) and isinstance(t.get("agents") or {}, dict) and isinstance(t.get("shells") or {}, dict)
+                for t in tabs.values()):
+            raise ApiError(400, "설정 데이터의 형식이 잘못되었습니다")
+        return data
+
+    def make_loop(self, project: Project, body: dict) -> dict:
+        data = self._loop_data(body)
+        tab, steps, judge, back = (body.get(k) for k in ("tab", "steps", "judge", "fail_to"))
+        run, rounds = body.get("run"), body.get("rounds")
+        if not all(isinstance(x, str) for x in (tab, judge, back)) or not isinstance(steps, list) \
+                or not all(isinstance(s, str) for s in steps) or not isinstance(run or "", str) \
+                or (rounds is not None and (not isinstance(rounds, int) or isinstance(rounds, bool))):
+            raise ApiError(400, "tab, steps, judge, fail_to를 확인하세요")
+        spec = data["tabs"].get(tab)
+        if spec is None:
+            raise ApiError(400, f"탭 '{tab}'이 설정에 없습니다")
+        try:
+            name, flow = loopgen.build_flow(data, tab, steps, judge, back, run=run or None, rounds=rounds,
+                                            roles=self._one_liners(project, spec, body.get("role_texts")))
+        except loopgen.LoopError as e:
+            raise ApiError(400, str(e)) from e
+        return {"name": name, "flow": flow}
+
+    def loop_test_command(self, body: dict) -> dict:
+        data = self._loop_data(body)
+        name, run = body.get("flow"), body.get("run")
+        if not isinstance(name, str) or not isinstance(run, str):
+            raise ApiError(400, "flow와 run을 확인하세요")
+        try:
+            return {"flow": loopgen.set_test_command(data, name, run)}
+        except loopgen.LoopError as e:
+            raise ApiError(400, str(e)) from e
+
+    @staticmethod
+    def _one_liners(project: Project, tab: dict, role_texts) -> dict[str, str]:
+        """Each agent's one-line role as it will be: the page's unsaved role text, else the role file's `# 역할:` line
+        (the config's `role` is loopgen's fallback)."""
+        out = {}
+        root = project.root.resolve()
+        for name, spec in (tab.get("agents") or {}).items():
+            text = role_texts.get(name) if isinstance(role_texts, dict) else None
+            if not isinstance(text, str):
+                own = spec.get("role_file") if isinstance(spec, dict) else None
+                f = (project.root / own if isinstance(own, str) and own else project.roles_dir / f"{name}.md").resolve()
+                try:
+                    text = f.read_text() if f.is_relative_to(root) and f.is_file() else ""
+                except (OSError, UnicodeDecodeError):
+                    text = ""
+            first = text.split("\n", 1)[0]
+            if first.startswith(roles_mod.ROLE_HEADER):
+                out[str(name)] = first[len(roles_mod.ROLE_HEADER):].strip()
+        return out
+
+    def sync_orchestrator_rules(self, project: Project) -> list[str]:
+        """Running session after a save that changed flows: the orchestrators' rules files list the new ones."""
+        from .up import refresh_orchestrator_rules, rules_note
+        ctx = self.live_ctx(project)
+        if ctx is None:
+            return []
+        try:
+            note = rules_note(refresh_orchestrator_rules(ctx))
+        except (OSError, RuntimeError, HerdrError) as e:
+            return [f"orchestrator 규칙 파일을 다시 쓰지 못했습니다: {e}"]
+        return [note] if note else []
+
     def save_config(self, project: Project, body: dict) -> dict:
         from .init_cmd import write_config
         data = body.get("data")
@@ -811,6 +885,8 @@ class UIServer:
                 followed = [f"역할 상세를 옮기지 못했습니다: {e}"]
         kept: list[str] = []
         copied = self.copy_roles(project, old_cfg, copies, kept) + self.write_role_texts(project, role_texts, kept)
+        if old_cfg is not None and (old_cfg.raw.get("flows") or {}) != ((data or {}).get("flows") or {}):
+            followed += self.sync_orchestrator_rules(project)
         return {"version": written[0], "issues": issues, "renamed": renamed,
                 "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project),
                 "paths": paths}

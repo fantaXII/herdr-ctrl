@@ -174,6 +174,9 @@ code { background: var(--chip); border-radius: 4px; padding: 0 5px; font-size: 1
   border-left: 3px solid var(--accent); }
 .chip.shell { border-left-color: var(--muted); background: var(--pane-shell); }
 .chip-arrow { color: var(--muted); font-size: 11px; }
+.looptag { color: var(--flow); white-space: nowrap; }
+.loopbox { border-left: 3px solid var(--flow); padding: 2px 0 2px 10px; margin: 0 0 8px; }
+.verdict { margin: -2px 0 8px 32px; }
 .sample-meta { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .sample-add { margin-left: auto; color: var(--accent); font-weight: 600; white-space: nowrap; }
 .pipe { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px; background: var(--bg);
@@ -2424,6 +2427,7 @@ function renderNav() {
     const f = d.flows[fname];
     return h("button", { class: "nav-item", onclick: () => { S.flash = fname; go("flows"); } },
       h("span", { class: "dot flow" }), h("span", { class: "grow" }, fname),
+      loopRounds(f) ? h("span", { class: "small looptag", title: "통과할 때까지 반복하는 flow" }, "↻ 최대 " + loopRounds(f) + "회") : null,
       h("span", { class: "muted small" }, ((f && f.steps) || []).length + "단계"), markFor("flows." + fname));
   };
   const flows = Object.keys(d.flows || {}).filter((n) => !(n in endedOf)).map(flowItem);
@@ -2636,7 +2640,7 @@ function renderTabView(tname, t) {
           const v = e.target.value.trim(); if (v) t.title = v; else delete t.title; changed(); } }),
         "herdr 화면의 탭 제목입니다. 한글도 됩니다. 비우면 탭 ID를 쓰고, 세션 실행 중에도 저장하면 바로 바뀝니다."),
       worktreeRow(tname, t)));
-  const left = h("div", {}, info, renderOrch(tname, t), renderAgents(tname, t), renderShells(tname, t));
+  const left = h("div", {}, info, loopCard(tname, t), renderOrch(tname, t), renderAgents(tname, t), renderShells(tname, t));
   const right = h("div", { class: "card k base preview-card" }, h("h3", {}, "화면 배치 미리보기"),
     desc("저장하면 herdr에 이렇게 배치됩니다."), renderPreview(tname, t),
     h("p", { class: "legend", style: "margin-top:4px" }, h("span", { class: "dot orch" }), " orchestrator  ",
@@ -2983,10 +2987,14 @@ function renderFlows() {
       endedTab ? h("span", { class: "tag" }, "종료된 탭: " + endedTab) : null,
       h("span", { class: "grow" }),
       h("button", { class: "danger", onclick: () => { if (confirm("flow '" + fname + "'을 삭제할까요?")) { delete d.flows[fname]; changed(); } } }, "flow 삭제")));
+    if (loopRounds(f)) card.append(loopHead(fname, f));
     card.append(renderPipe(fname, f, members));
     if (f.steps.length) card.append(h("div", { class: "stephead" }, h("span", {}, "#"), h("span", {}, "종류"),
       h("span", {}, "대상 창"), h("span", {}, "지시 (agent) / 명령 (shell)"), h("span", {})));
-    f.steps.forEach((st, i) => card.append(renderStep(f, st, i, members, fname)));
+    f.steps.forEach((st, i) => {
+      card.append(renderStep(f, st, i, members, fname));
+      if (st.fail_to) card.append(h("p", { class: "verdict small" }, h("span", { class: "tag looptag" }, "판정"), " " + verdictText(f.steps, i)));
+    });
     card.append(h("p", { class: "row small", style: "margin-bottom:0" },
       h("button", { onclick: () => {
         const prev = f.steps[f.steps.length - 1];
@@ -3030,7 +3038,8 @@ function renderPipe(fname, f, members) {
     const sub = isShell ? (st.run ? short(st.run, 24) : "(명령 없음)") : short(gist || roleOf(target) || "(지시 없음)", 24);
     pipe.append(h("button", { class: "node" + (isShell ? " shell" : "") + (exists ? "" : " missing"),
       title: (isShell ? st.run : st.prompt) || "", onclick: () => focusStep(fname, i) },
-      h("span", { class: "t" }, (i + 1) + " " + (isShell ? "$ " : "● ") + (target || "(대상 없음)") + (exists || !target ? "" : " (없음)")),
+      h("span", { class: "t" }, (i + 1) + " " + (isShell ? "$ " : "● ") + (target || "(대상 없음)") + (exists || !target ? "" : " (없음)")
+        + (st.fail_to ? " [판정]" : "")),
       h("span", { class: "s" }, sub || " ")));
   });
   pipe.append(h("span", { class: "muted small", style: "flex-basis:100%" },
@@ -3072,6 +3081,147 @@ function renderStep(f, st, i, members, fname) {
       h("button", { title: "위로", onclick: () => move(-1), disabled: i === 0 }, "↑"),
       h("button", { title: "아래로", onclick: () => move(1), disabled: i === f.steps.length - 1 }, "↓"),
       h("button", { class: "danger", title: "삭제", onclick: () => { const note = removeSteps(fname, f, (x) => x === st); if (note) toast(note, null, true); changed(); } }, "✕")));
+}
+
+// ------------------------------------------------------------------ loops
+// A loop flow has a verdict step (`fail_to`). Making one and registering a test command are the server's (loopgen.py,
+// the same rules as `hctrl loop add`), on the page's unsaved data; here only what is shown.
+const loopSteps = (f) => (Array.isArray(f && f.steps) ? f.steps : []).flatMap((st, i) => (st && st.fail_to ? [i] : []));
+// rounds of a loop flow (config.py DEFAULT_ROUNDS when unset); 0 = not a loop
+const loopRounds = (f) => (loopSteps(f).length ? (Number.isInteger(f.rounds) ? f.rounds : 3) : 0);
+function failTarget(steps, i) {  // the nearest earlier step of that agent (config.py fail_target), -1 none
+  for (let j = i - 1; j >= 0; j--) if (steps[j] && steps[j].agent === steps[i].fail_to) return j;
+  return -1;
+}
+function verdictText(steps, i) {
+  const j = failTarget(steps, i);
+  return "불합격이면 " + (j < 0 ? "'" + steps[i].fail_to + "' (앞에 그 agent의 단계가 없음)" : (j + 1) + "단계 " + steps[i].fail_to + "(으)로");
+}
+const tabsOfFlow = (d, fname) => Object.keys(d.tabs || {}).filter((id) => tabFlowNames(d, id).includes(fname));
+function loopCard(tname, t) {
+  const d = S.data, loops = tabFlowNames(d, tname).filter((n) => loopRounds(d.flows[n]));
+  const add = t.closed === true ? null : h("button", { onclick: () => openAddLoop(tname) }, "+ loop 추가");
+  const open = (n) => { S.flash = n; if (t.closed === true) S.showEndedFlows = true; go("flows"); };
+  return h("div", { class: "card k base loopcard" }, h("h3", {}, "↻ loop"),
+    h("p", { class: "row", style: "margin:0" },
+      loops.length ? loops.map((n) => h("button", { class: "link", onclick: () => open(n) }, "loop: " + n))
+        : h("span", { class: "muted" }, "loop 없음 · 통과할 때까지 자동으로 고치고 다시 확인합니다"),
+      h("span", { class: "grow" }), add));
+}
+function loopHead(fname, f) {
+  const d = S.data, steps = f.steps, at = loopSteps(f), j = at[0], st = steps[j];
+  const box = h("div", { class: "loopbox" },
+    h("p", { style: "margin:0" }, h("b", {}, "↻ loop · 통과할 때까지 반복 (최대 " + loopRounds(f) + "회)")));
+  const note = (...parts) => box.append(h("p", { class: "muted small", style: "margin:4px 0" }, ...parts));
+  const byShell = st.shell !== undefined;
+  if (at.length !== 1 || failTarget(steps, j) < 0 || (!byShell && st.agent === st.fail_to)) {
+    note("판정이 여러 곳이거나 모양이 달라 테스트 명령을 여기서 바꿀 수 없습니다. 아래 단계에서 고치세요.");
+    return box;
+  }
+  const tabs = tabsOfFlow(d, fname);
+  if (tabs.length !== 1) { note("어느 탭의 flow인지 알 수 없어 테스트 명령을 여기서 바꿀 수 없습니다. 아래 단계에서 고치세요."); return box; }
+  if (!byShell && !Object.keys(d.tabs[tabs[0]].shells || {}).length) {
+    note(st.agent + "가 판정합니다 · 테스트 명령을 등록하려면 탭 '" + tabs[0] + "'에 쉘 창을 먼저 추가하세요.");
+    return box;
+  }
+  note(byShell ? "테스트 명령이 판정합니다 (exit code). 비우고 누르면 agent 판정으로 되돌립니다."
+    : st.agent + "가 판정합니다 · 테스트 명령을 등록하면 더 정확합니다");
+  const input = h("input", { value: byShell ? st.run || "" : "", "aria-label": fname + " 테스트 명령",
+    placeholder: "pytest -q --junitxml={junit}", style: "flex:1;min-width:200px" });
+  box.append(h("div", { class: "row" }, input,
+    h("button", { onclick: () => setTestCommand(fname, input.value) }, byShell ? "명령 바꾸기" : "명령 등록")));
+  note("처음부터 실패하는 테스트가 있으면 명령에 ", code("{junit}"), "을 넣으세요. 새로 생긴 실패만 가립니다 (예: ",
+    code("pytest -q --junitxml={junit}"), ").");
+  return box;
+}
+async function setTestCommand(fname, run) {
+  const d = S.data, f = d.flows[fname], before = JSON.stringify(f);
+  const byShell = f.steps[loopSteps(f)[0]].shell !== undefined;
+  if (!run.trim() && !byShell) { toast("테스트 명령을 입력하세요"); return; }
+  if (!run.trim() && !confirm("테스트 명령을 지우고 agent가 판정하게 할까요?")) return;
+  try {
+    const res = await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/loop-test", { data: forSave(d), flow: fname, run });
+    if (S.data !== d || JSON.stringify(d.flows[fname]) !== before) { toast("그 사이 flow가 바뀌었습니다. 다시 눌러 주세요."); return; }
+    d.flows[fname] = res.flow;
+    changed();
+    toast("flow '" + fname + "'의 판정을 바꿨습니다. [저장]을 눌러야 적용됩니다.");
+  } catch (e) { toast(e.message); }
+}
+// what the [+ loop 추가] dialog shows and would send: guesses from the tab until the user picks
+function loopForm(o, agents, shells) {
+  const run = o.run.trim(), steps = o.steps.filter((x) => agents.includes(x));
+  const judges = run ? shells : [...new Set(steps)];
+  const judge = judges.includes(o.judge) ? o.judge : (run ? shells[0] : steps[steps.length - 1]) || "";
+  const at = run ? steps.length : steps.lastIndexOf(judge);
+  const backs = [...new Set(steps.slice(0, Math.max(at, 0)))];
+  const guess = run ? steps[0] : steps[at - 1];
+  const fail_to = backs.includes(o.back) ? o.back : backs.includes(guess) ? guess : backs[backs.length - 1] || "";
+  const rounds = /^\d+$/.test(o.rounds.trim()) ? Number(o.rounds) : 0;
+  let problem = "";
+  if (!agents.length) problem = "이 탭에 agent가 없습니다. 탭 화면에서 agent를 먼저 추가하세요.";
+  else if (run && !shells.length) problem = "테스트 명령을 실행할 쉘 창이 없습니다. 탭 화면에서 쉘 창을 먼저 추가하세요.";
+  else if (!run && agents.length < 2) problem = "agent가 2개 이상(일하는 agent와 판정하는 agent)이거나 테스트 명령이 있어야 합니다.";
+  else if (!steps.length) problem = "일하는 순서를 고르세요.";
+  else if (!fail_to) problem = "불합격이면 돌려받을 agent가 판정보다 앞에 있어야 합니다.";
+  else if (rounds < 1 || rounds > 10) problem = "최대 회차는 1~10입니다.";
+  return { run, steps, judges, judge, backs, fail_to, rounds, problem };
+}
+function loopMembers(tname) {
+  const t = S.data.tabs[tname] || {};
+  return { agents: Object.keys(t.agents || {}), shells: Object.keys(t.shells || {}) };
+}
+function openAddLoop(tname) {
+  addLoopBody({ tab: tname, steps: loopMembers(tname).agents, judge: "", back: "", rounds: "3", run: "", err: "", busy: false });
+}
+function addLoopBody(o) {
+  const { agents, shells } = loopMembers(o.tab), f = loopForm(o, agents, shells);
+  const redraw = (el) => redrawKeepCaret(() => addLoopBody(o), el);
+  const pick = (label, value, options, set) => h("select", { "aria-label": label, onchange: (e) => { set(e.target.value); redraw(); } },
+    options.map((x) => h("option", { value: x, selected: x === value }, x)));
+  const order = h("div", { class: "row" },
+    o.steps.map((name, i) => h("span", { class: "row", style: "flex-wrap:nowrap" }, i ? "→" : null,
+      pick("순서 " + (i + 1), name, agents, (v) => { o.steps[i] = v; }),
+      h("button", { title: "순서에서 빼기", "aria-label": "순서 " + (i + 1) + " 빼기", disabled: o.steps.length < 2,
+        onclick: () => { o.steps.splice(i, 1); redraw(); } }, "×"))),
+    h("button", { title: "순서에 더하기", "aria-label": "순서에 더하기", disabled: !agents.length,
+      onclick: () => { o.steps.push(agents.find((a) => !o.steps.includes(a)) || agents[0]); redraw(); } }, "+"));
+  const body = h("div", {},
+    h("div", { class: "form" },
+      frow("일하는 순서", order, "위에서부터 차례로 일합니다. orchestrator는 넣지 않습니다."),
+      frow("테스트 명령 (선택)", h("input", { id: "loopRun", value: o.run, "aria-label": "테스트 명령", placeholder: "pytest -q --junitxml={junit}",
+        oninput: (e) => { o.run = e.target.value; redraw(e.target); } }),
+        "넣으면 쉘 창이 exit code로 판정합니다. 처음부터 실패하는 테스트가 있으면 ", code("{junit}"), "을 넣으세요."),
+      frow("합격 판정", pick("합격 판정", f.judge, f.judges, (v) => { o.judge = v; }), f.run ? "명령을 실행할 쉘 창입니다." : "이 agent가 PASS/FAIL을 정합니다."),
+      frow("불합격이면", h("span", { class: "row" }, pick("불합격이면 돌려보낼 agent", f.fail_to, f.backs, (v) => { o.back = v; }), "에게 돌려보냄"), ""),
+      frow("최대 회차", h("input", { id: "loopRounds", value: o.rounds, "aria-label": "최대 회차", inputmode: "numeric", style: "width:70px",
+        oninput: (e) => { o.rounds = e.target.value; redraw(e.target); } }), "첫 실행을 포함해 1~10회.")),
+    f.problem ? h("p", { class: "small", role: "status", style: "color:var(--warn)" }, "⚠ " + f.problem) : null,
+    o.err ? h("p", { class: "small", role: "alert", style: "color:var(--err)" }, "✘ " + o.err) : null,
+    h("p", { class: "muted small" }, "[만들기]는 화면에만 추가합니다. [저장]해야 적용되고, 저장하면 config.yaml에 직접 적어 둔 주석은 사라집니다."));
+  opDialog("탭 '" + o.tab + "' · loop 추가", body,
+    h("button", { class: "primary", disabled: !!f.problem || o.busy, onclick: () => makeLoop(o) }, "만들기"));
+}
+async function makeLoop(o) {
+  const { agents, shells } = loopMembers(o.tab), f = loopForm(o, agents, shells);
+  if (f.problem || o.busy) return;
+  o.busy = true; o.err = "";
+  addLoopBody(o);
+  const d = S.data;
+  try {
+    const res = await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/loop", { data: forSave(d), tab: o.tab, steps: f.steps,
+      judge: f.judge, fail_to: f.fail_to, run: f.run || null, rounds: f.rounds === 3 ? null : f.rounds, role_texts: S.roleTexts || {} });
+    if (S.data !== d || !$("tabOpDialog").open) return;  // cancelled while waiting
+    d.flows = d.flows || {};
+    if (d.flows[res.name]) throw new Error("그 사이 같은 이름의 flow가 생겼습니다. 다시 눌러 주세요.");
+    d.flows[res.name] = res.flow;
+    $("tabOpDialog").close();
+    S.flash = res.name; S.view = "flows";
+    changed();
+    toast("loop '" + res.name + "'를 추가했습니다. [저장]을 눌러야 적용됩니다.");
+  } catch (e) {
+    o.err = e.message; o.busy = false;
+    if ($("tabOpDialog").open) addLoopBody(o);
+  }
 }
 
 // ------------------------------------------------------------------ apply
