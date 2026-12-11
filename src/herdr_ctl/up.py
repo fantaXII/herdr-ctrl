@@ -11,13 +11,13 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .config import CONTROL_TAB, Config, Member, TabCfg, agent_args
+from .config import CONTROL_TAB, Config, Member, TabCfg, agent_args, load_yaml
 from .herdr import Herdr, HerdrError
 from .layout import TabGroup, group_tab, source_slot
 from .project import FLOW_DIR, Project
 from .selfcmd import self_cmd
 from .roles import render_agent_brief, render_orchestrator_rules, role_fingerprint
-from .state import State, digest, lock_holder, same_process_alive, write_json
+from .state import State, config_lock, digest, lock_holder, same_process_alive, write_json
 
 
 @dataclass
@@ -1246,12 +1246,24 @@ def sync_mode_titles(ctx: Ctx) -> list[str]:
     return done
 
 
+def _title_unchanged(project: Project, name: str, title: str) -> bool:
+    """Whether config.yaml still shows tab `name` as `title` (False when the tab or file is unreadable)."""
+    data, _ = load_yaml(project.config_path)
+    try:
+        for key, tab in data["tabs"].items():
+            if str(key).lower() == name.lower():
+                return str((tab or {}).get("title") or key).strip() == title
+    except (AttributeError, KeyError, TypeError):
+        pass
+    return False
+
+
 def pull_titles(ctx: Ctx, rename_rest: bool = False) -> list[str]:
     """Tabs renamed in herdr: write the new label to config.yaml `title` (dropped when it is the tab
     id). rename_rest: also rename the tab's other herdr tabs (`<title>-build`, `-2`) to follow.
     Returns report lines; a label the config cannot take (too long, taken) is reported, not applied."""
     from .config import CONTROL_TAB as _ctl
-    from .tabops import TabOpError, _edit_config, _tab_key
+    from .tabops import TabOpError, _edit_config_locked, _tab_key
     out: list[str] = []
     applied = applied_titles(ctx.project)
     lives: dict[str, dict] = {}
@@ -1272,7 +1284,9 @@ def pull_titles(ctx: Ctx, rename_rest: bool = False) -> list[str]:
         last = applied.get(t.name, title)
         if live == title:
             if last != title:
-                record_titles(ctx.project, {t.name: title})
+                with config_lock(ctx.project):
+                    if _title_unchanged(ctx.project, t.name, title):
+                        record_titles(ctx.project, {t.name: title})
             continue
         if title != last or live == last or live == _ctl:
             continue  # the config title changed since it was applied: the config wins
@@ -1283,13 +1297,19 @@ def pull_titles(ctx: Ctx, rename_rest: bool = False) -> list[str]:
                 td.pop("title", None)
             else:
                 td["title"] = new
-        try:
-            _edit_config(ctx, change)
-        except (TabOpError, KeyError) as e:
-            record_titles(ctx.project, {t.name: live})  # tell once, not on every poll
-            out.append(f"⚠ 탭 '{t.name}': herdr에서 바꾼 이름 '{live}'을 설정에 반영하지 못했습니다 ({e})")
-            continue
-        record_titles(ctx.project, {t.name: live})
+        # the watch loop and the settings UI pull at the same time: act only if nobody (a UI save, another
+        # pull) changed the title or its record since it was judged above
+        with config_lock(ctx.project):
+            if not _title_unchanged(ctx.project, t.name, title) \
+                    or applied_titles(ctx.project).get(t.name, title) != last:
+                continue
+            try:
+                _edit_config_locked(ctx, change)
+            except (TabOpError, KeyError) as e:
+                record_titles(ctx.project, {t.name: live})  # tell once, not on every poll
+                out.append(f"⚠ 탭 '{t.name}': herdr에서 바꾼 이름 '{live}'을 설정에 반영하지 못했습니다 ({e})")
+                continue
+            record_titles(ctx.project, {t.name: live})
         out.append(f"탭 '{t.name}' 표시 이름: {title} → {live} (herdr에서 바꾼 이름 저장)")
     if out and rename_rest:
         try:

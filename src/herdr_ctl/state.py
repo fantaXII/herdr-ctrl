@@ -119,6 +119,12 @@ def file_lock(path: Path):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def config_lock(project: Project):
+    """Serialises config.yaml's read→change→write between threads and processes (watch loop, settings UI).
+    Not re-entrant: taking it again while holding it deadlocks. No herdr calls under it."""
+    return file_lock(project.var_dir / "config.lock")  # not under locks/: those are named after agents
+
+
 def _guard(project: Project):
     # every lock check/reclaim/create/remove is serialised: no TOCTOU between two reclaimers
     return file_lock(project.var_dir / "locks" / ".guard")

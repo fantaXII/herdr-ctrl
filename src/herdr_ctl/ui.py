@@ -29,10 +29,10 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import roles as roles_mod
 from . import progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
-                     load_yaml, parse_agent_list)
+                     load_yaml, parse_agent_list, parse_yaml)
 from .herdr import AGENT_KINDS, Herdr, HerdrError
 from .project import Project, _expand, find_project, load_registry, register
-from .state import LockBusy, State, digest
+from .state import LockBusy, State, config_lock, digest
 
 COOKIE = "hctrl_ui"
 MAX_BODY = 1 << 20
@@ -611,12 +611,29 @@ class UIServer:
         register(name, path)
         return {"name": name, "root": str(path)}
 
+    def pull_live_titles(self, project: Project) -> None:
+        """Running session: tabs renamed in herdr reach config `title` now, not at the watcher's next tick.
+        Best effort: whatever goes wrong, the config is served as it is."""
+        from .up import pull_titles
+        from .watch import say
+        try:
+            ctx = self.live_ctx(project)
+            if ctx is not None:
+                for line in pull_titles(ctx, rename_rest=True):
+                    say(project, f"[hctrl ui] {line}")  # the watcher will not see this change any more
+        except Exception:  # noqa: BLE001 - loading the settings page must not fail for it
+            pass
+
     def get_config(self, project: Project) -> dict:
-        text = project.config_path.read_text() if project.config_path.exists() else None
+        self.pull_live_titles(project)  # before reading, so text, data and version agree with it
+        text = None
+        if project.config_path.exists():
+            with config_lock(project):  # never a half-written file
+                text = project.config_path.read_text()
         if text is None:
             data, parse_error = default_config(project), None
         else:
-            data, issues = load_yaml(project.config_path)
+            data, issues = parse_yaml(text, project.config_path)
             parse_error = issues[0].message if issues else None
         from .up import git_branch
         git = (project.root / ".git").exists()
@@ -702,9 +719,20 @@ class UIServer:
     def save_config(self, project: Project, body: dict) -> dict:
         from .init_cmd import write_config
         data = body.get("data")
-        current = project.config_path.read_text() if project.config_path.exists() else None
-        if (digest(current) if current is not None else None) != body.get("version"):
-            raise ApiError(409, "그 사이 config.yaml이 바뀌었습니다. 새로 불러온 뒤 다시 저장하세요")
+
+        def verify() -> str | None:
+            text = project.config_path.read_text() if project.config_path.exists() else None
+            if (digest(text) if text is not None else None) != body.get("version"):
+                raise ApiError(409, "그 사이 config.yaml이 바뀌었습니다. 새로 불러온 뒤 다시 저장하세요")
+            return text
+
+        written: list[str] = []  # digest of exactly what this save wrote
+
+        def write() -> None:
+            write_config(project, data)
+            written.append(digest(project.config_path.read_text()))
+
+        current = verify()
         issues = self.check(project, data)
         if any(i["level"] == "error" for i in issues):
             raise ApiError(422, "오류가 있어 저장하지 않았습니다")
@@ -731,12 +759,14 @@ class UIServer:
             session = old_data.get("session") if isinstance(old_data, dict) else None
             live = bool(session) and session in self.running_sessions()
             try:
-                moved = rename_tabs(project, renames, lambda: write_config(project, data),
-                                    self.herdr(session) if live else None, live)
+                moved = rename_tabs(project, renames, write, self.herdr(session) if live else None, live,
+                                    verify=verify)
             except RenameError as e:
                 raise ApiError(409, str(e)) from e
         else:
-            write_config(project, data)
+            with config_lock(project):
+                verify()  # again: a title may have been pulled from herdr while this save was being checked
+                write()
         self.discard_draft(project)  # the draft is now the saved config
         self.sync_start_modes(project)  # before the titles: a changed start mode changes the "[무인 …]" tag
         renamed = moved + self.sync_live_titles(project)
@@ -749,7 +779,7 @@ class UIServer:
                 followed = [f"역할 상세를 옮기지 못했습니다: {e}"]
         kept: list[str] = []
         copied = self.copy_roles(project, old_cfg, copies, kept) + self.write_role_texts(project, role_texts, kept)
-        return {"version": digest(project.config_path.read_text()), "issues": issues, "renamed": renamed,
+        return {"version": written[0], "issues": issues, "renamed": renamed,
                 "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project)}
 
     def sync_start_modes(self, project: Project) -> None:

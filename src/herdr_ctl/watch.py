@@ -871,7 +871,7 @@ class Menu:
         return self._live
 
     def tabs(self) -> list[dict]:
-        """[{name, closed, running, worktree, changes}] from the saved config and state, with `running` checked
+        """[{name, label, closed, running, worktree, changes}] from the saved config and state, with `running` checked
         against herdr's live panes: a tab closed outside hctrl leaves its pane ids in state.json."""
         cfg, _ = check_file(self.project.config_path, which=lambda _k: "found")
         if cfg is None:
@@ -884,11 +884,16 @@ class Menu:
             names = {m.name for m in t.members}
             pids = [(st.member(n) or {}).get("pane_id") for n in names]
             running = any(pid and (live is None or pid in live) for pid in pids)
-            out.append({"name": t.name, "closed": t.closed, "running": running,
+            label = f"{t.display} ({t.name})" if t.display != t.name else t.name  # shown; commands take `name`
+            out.append({"name": t.name, "label": label, "closed": t.closed, "running": running,
                         "members": [m.name for m in t.members],
                         "worktree": (t.worktree or {}).get("branch"),
                         "changes": sum(1 for c in pending if c.get("name") in names)})
         return out
+
+    @staticmethod
+    def label(tab: dict) -> str:
+        return tab.get("label") or tab["name"]
 
     def _set_default_target(self) -> None:
         tabs = self.tabs()
@@ -921,7 +926,7 @@ class Menu:
             state = "■ 종료됨" if t["closed"] else ("● 실행 중" if t["running"] else "○ 닫힘")
             bits = [state] + ([f"worktree {t['worktree']}"] if t["worktree"] else []) \
                 + ([f"변경 {t['changes']}건"] if t["changes"] else [])
-            head = f"대상: ◀ [{names.index(self.target) + 1}/{len(names)}] {self.target} ▶  " + " · ".join(bits)
+            head = f"대상: ◀ [{names.index(self.target) + 1}/{len(names)}] {self.label(t)} ▶  " + " · ".join(bits)
         from . import __version__
         return [f"{head}  ·  hctrl v{__version__}", *MENU_LINES, *self.wait_lines(tabs)]
 
@@ -940,7 +945,7 @@ class Menu:
                 e = waits.get(name)
                 if not e:
                     continue
-                who = f"{t['name']}/{name}" if self.target is None else name
+                who = f"{self.label(t)}/{name}" if self.target is None else name
                 lv = llmwait.level(e)
                 text = f"{'✓' if lv == 'ok' else '⏳'} {who}  {llmwait.describe(e)}"
                 if lv != "ok" and e.get("first_at"):
@@ -1002,7 +1007,10 @@ class Menu:
             log_line(self.project, "-- 화면 지움 --")
             return
         self.clear()
-        self.say(f"── [{key}] {KEY_LABELS[key]} · {self.target or '전체'} · {time.strftime('%H:%M')} ──")
+        target = "전체"
+        if self.target is not None:
+            target = next((self.label(t) for t in self.tabs() if t["name"] == self.target), self.target)
+        self.say(f"── [{key}] {KEY_LABELS[key]} · {target} · {time.strftime('%H:%M')} ──")
 
     def _hctrl(self, *args: str) -> int:
         cmd = hc_command() + ["--project", str(self.project.root)] + list(args)
@@ -1056,7 +1064,7 @@ class Menu:
         if not tabs:
             say(self.project, "[hctrl] 대상으로 고를 탭이 없습니다")
             return None
-        say(self.project, "[hctrl] 대상이 '전체'입니다. 탭: " + "  ".join(f"[{i}] {t['name']}" for i, t in enumerate(tabs, 1)))
+        say(self.project, "[hctrl] 대상이 '전체'입니다. 탭: " + "  ".join(f"[{i}] {self.label(t)}" for i, t in enumerate(tabs, 1)))
         ans = self._input(f"{action}할 탭 번호 [Enter] 취소 > ")
         if ans.isascii() and ans.isdigit() and 1 <= int(ans) <= len(tabs):
             self.target = tabs[int(ans) - 1]["name"]
@@ -1138,10 +1146,10 @@ class Menu:
         if t is None:
             return
         if t["closed"] or not t["running"]:
-            say(self.project, f"[hctrl] '{t['name']}' 탭은 실행 중이 아닙니다. [o]로 여세요")
+            say(self.project, f"[hctrl] '{self.label(t)}' 탭은 실행 중이 아닙니다. [o]로 여세요")
             return
         names = t.get("members") or []
-        target = self._pick_restart_target(t["name"], names)
+        target = self._pick_restart_target(t["name"], names, self.label(t))
         if target is None:
             return
         how = self._choose("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
@@ -1165,11 +1173,11 @@ class Menu:
         for n in held:
             self._hctrl("restart", n, "--stop-holder", *flag)
 
-    def _pick_restart_target(self, tab: str, names: list[str]) -> list[str] | None:
+    def _pick_restart_target(self, tab: str, names: list[str], label: str) -> list[str] | None:
         """[a] whole tab or an agent by its number in the list (never by typed name: no typos). Up to 9 agents: one key.
         10 or more: the number and Enter; a number out of range or not a number is asked once more. None = cancelled."""
         listing = "  ".join(f"[{i}] {n}" for i, n in enumerate(names, 1))
-        head = f"재시작: [a] 탭 '{tab}' 전체" + (f"  {listing}" if listing else "")
+        head = f"재시작: [a] 탭 '{label}' 전체" + (f"  {listing}" if listing else "")
         if len(names) <= 9:
             ans = self._choose(head + "  [Enter] 취소 > ", "a" + "".join(str(i) for i in range(1, len(names) + 1)))
             if ans is None:
@@ -1194,9 +1202,9 @@ class Menu:
         if t is None:
             return
         if t["closed"]:
-            say(self.project, f"[hctrl] '{t['name']}'은 이미 종료된 탭입니다: [o] 다시 시작  [D] 탭 설정 삭제")
+            say(self.project, f"[hctrl] '{self.label(t)}'은 이미 종료된 탭입니다: [o] 다시 시작  [D] 탭 설정 삭제")
             return
-        ans = self._choose(f"'{t['name']}' 탭: [1] 잠시 닫기 (다시 열면 대화 이어서)  "
+        ans = self._choose(f"'{self.label(t)}' 탭: [1] 잠시 닫기 (다시 열면 대화 이어서)  "
                            "[2] 탭 종료 (세션 산출물 정리, 설정·prompt는 남음)  [Enter] 취소 > ", "12")
         if ans == "1":
             self._hctrl("down", t["name"])
@@ -1208,10 +1216,10 @@ class Menu:
         if t is None:
             return
         if t["running"] and not t["closed"]:
-            say(self.project, f"[hctrl] '{t['name']}' 탭은 이미 실행 중입니다")
+            say(self.project, f"[hctrl] '{self.label(t)}' 탭은 이미 실행 중입니다")
             return
         if t["closed"]:  # an ended tab has no conversation left to continue
-            if self._yes(f"종료된 탭 '{t['name']}'을 새로 시작합니다 (이전 대화 없음)."):
+            if self._yes(f"종료된 탭 '{self.label(t)}'을 새로 시작합니다 (이전 대화 없음)."):
                 self._hctrl("tab", "reopen", t["name"], "--fresh")
             return
         how = self._choose("[c] 이전 대화 이어서  [f] 새로 시작  [Enter] 취소 > ", "cf")

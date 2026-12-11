@@ -735,8 +735,13 @@ def str_keys(data: Any) -> Any:
 def load_yaml(path: Path) -> tuple[Any, list[Issue]]:
     if not path.exists():
         return None, [Issue("error", str(path), "설정 파일이 없습니다 (hctrl init으로 생성)")]
+    return parse_yaml(path.read_text(), path)
+
+
+def parse_yaml(text: str, path: Path) -> tuple[Any, list[Issue]]:
+    """load_yaml for text already read (`path` only names it in the message)."""
     try:
-        return str_keys(yaml.safe_load(path.read_text())), []
+        return str_keys(yaml.safe_load(text)), []
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)
         where = f" (줄 {mark.line + 1}, 칸 {mark.column + 1})" if mark else ""

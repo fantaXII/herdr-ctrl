@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .config import TabCfg, check_data, load_yaml
 from .herdr import HerdrError
+from .state import config_lock
 from .up import Ctx, down, git_branch, load_sessions, up, update_sessions
 
 SESSION_ITEMS = ("work", "handoff", "runs", "briefs", "sessions")  # what "end" removes
@@ -240,6 +241,12 @@ def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> l
 
 # ------------------------------------------------------------------ config
 def _edit_config(ctx: Ctx, change) -> None:
+    with config_lock(ctx.project):
+        _edit_config_locked(ctx, change)
+
+
+def _edit_config_locked(ctx: Ctx, change) -> None:
+    """_edit_config for a caller that already holds config_lock."""
     from .init_cmd import write_config
     data, issues = load_yaml(ctx.project.config_path)
     if not isinstance(data, dict):

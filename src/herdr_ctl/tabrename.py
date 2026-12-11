@@ -12,7 +12,7 @@ from typing import Callable
 
 from .config import TAB_RE, CONTROL_TAB, check_file, orch_name
 from .herdr import READY_STATES, HerdrError, agent_status
-from .state import State, lock_holder, same_process_alive
+from .state import State, config_lock, lock_holder, same_process_alive
 from .up import Ctx
 
 
@@ -161,23 +161,28 @@ def _live(ctx: Ctx, renames: dict[str, str], report: list[str]) -> None:
 
 
 def rename_tabs(project, renames: dict[str, str], write: Callable[[], None], h=None,
-                live: bool = False) -> list[str]:
+                live: bool = False, verify: Callable[[], None] | None = None) -> list[str]:
     """Rename tab ids. `write()` saves the new config.yaml (between the state move and the live steps).
-    `live`: the session is running and `h` talks to it."""
+    `live`: the session is running and `h` talks to it.
+    `verify`: raises when config.yaml is no longer the one the new config was made from; runs under the same
+    config_lock as `write()`, before anything moves."""
     renames = {o: n for o, n in renames.items() if o != n}
-    if not renames:
+    with config_lock(project):  # released before the live (herdr) steps
+        if verify:
+            verify()
+        if not renames:
+            write()
+            return []
+        cfg, issues = check_file(project.config_path)
+        if cfg is None:
+            raise RenameError("현재 config.yaml에 오류가 있어 탭 ID를 옮길 수 없습니다")
+        state = State(project)
+        ctx = Ctx(project, cfg, h, state)
+        check(ctx, renames)
+        for old, new in renames.items():
+            _migrate(ctx, old, new)
+        state.save()
         write()
-        return []
-    cfg, issues = check_file(project.config_path)
-    if cfg is None:
-        raise RenameError("현재 config.yaml에 오류가 있어 탭 ID를 옮길 수 없습니다")
-    state = State(project)
-    ctx = Ctx(project, cfg, h, state)
-    check(ctx, renames)
-    for old, new in renames.items():
-        _migrate(ctx, old, new)
-    state.save()
-    write()
     report = [f"탭 ID {o} → {n}" for o, n in renames.items()]
     cfg2, issues = check_file(project.config_path)
     if cfg2 is None:
