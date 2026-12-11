@@ -558,7 +558,7 @@ class Runner:
         worse = (f"exit {code}가 기준선의 exit {base['exit']}보다 큽니다 (중단·내부 오류·강제 종료일 수 있어 FAIL). 로그를 보세요: {out}\n"
                  if known is not None and code > base["exit"] else "")
         if not now:
-            text = (f"JUnit XML에서 실패 목록을 읽지 못했습니다 (파일: {xml}, exit {code}). 로그를 보세요: {out}\n" if now is None
+            text = (f"JUnit XML에서 실패 목록을 읽지 못했습니다. {loops.no_report_text(code, xml, out)} 로그를 보세요: {out}\n" if now is None
                     else f"명령은 exit {code}로 끝났지만 JUnit XML에 실패한 테스트가 없습니다. 로그를 보세요: {out}\n")
         else:
             new = now - known if known else now
@@ -602,7 +602,10 @@ class Runner:
                 xml = out.with_suffix(".xml")
                 failures = loops.junit_failures(xml) if "{junit}" in config["run"] else None
                 broken = loops.junit_collection_errors(xml) if failures else []
-                if not failures:
+                if failures is None and "{junit}" in config["run"]:
+                    why = (f"테스트 기준선: '{config['shell']}' 시작 전: {loops.no_report_text(code, xml, out)} "
+                           f"agent에게 지시하지 않고 끝냈습니다. 로그: {out}")
+                elif not failures:
                     why = (f"테스트 기준선: '{config['shell']}' 명령이 시작 전부터 exit {code}인데 실패 목록(JUnit XML)을 읽을 수 없어 "
                            f"agent에게 지시하지 않고 끝냈습니다. 로그: {out}. {loops.BASELINE_HELP}")
                 elif broken:
@@ -2215,7 +2218,7 @@ def _baseline_at(rec: dict) -> str:
 
 
 def loop_progress(rec: dict) -> str:
-    """The loop part of the `hctrl status` line: "2/3회차 · tester FAIL → coder 진행 중"."""
+    """The loop part of the `hctrl status` line: "2/3회차 · 지난 판정: tester FAIL · 지금: coder 진행 중"."""
     head = f"{rec['round']}/{rec['rounds']}회차 · "
     base = rec.get("baseline") or {}
     if base and base.get("status") != "done":
@@ -2224,8 +2227,8 @@ def loop_progress(rec: dict) -> str:
     now = _who(rec, min(rec.get("current", 0), len(rec["steps"]) - 1))
     failed = [v for v in rec["verdicts"] if v["verdict"] == "FAIL" and v["round"] == rec["round"] - 1]
     if failed:
-        head += f"{_who(rec, failed[-1]['step'])} FAIL → "
-    return head + now + (" 질문 대기" if rec.get("status") == QUESTION else " 진행 중")
+        head += f"지난 판정: {_who(rec, failed[-1]['step'])} FAIL · "
+    return head + "지금: " + now + (" 질문 대기" if rec.get("status") == QUESTION else " 진행 중")
 
 
 def _end_reason(rec: dict) -> str:

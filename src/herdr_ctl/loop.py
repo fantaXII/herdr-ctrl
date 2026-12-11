@@ -11,6 +11,23 @@ MAX_JUNIT_BYTES = 20 * 1024 * 1024
 BASELINE_HELP = ("고치는 방법: shell 단계의 run에 `--junitxml={junit}`처럼 JUnit XML을 쓰게 하거나(hctrl이 경로를 정합니다), "
                  "알려진 실패를 명령에서 제외하거나(`--deselect` 등), 기존 실패와 비교해 exit code를 내는 스크립트를 run에 적으세요.")
 
+def last_log_line(path, limit: int = 200) -> str:
+    """The last non-empty line of a log (cut to `limit` characters), "" when there is none or it cannot be read."""
+    try:
+        lines = [x.strip() for x in Path(path).read_text(errors="replace").splitlines() if x.strip()]
+    except OSError:
+        return ""
+    line = lines[-1] if lines else ""
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def no_report_text(code, xml, log) -> str:
+    """The command carries `{junit}` but left no usable JUnit XML: say what happened instead of how to add the option."""
+    last = last_log_line(log)
+    return (f"명령이 exit {code}로 끝났고 JUnit XML({xml})이 만들어지지 않았거나 읽을 수 없습니다. "
+            f"테스트가 실행되지 않았을 수 있습니다(예: 테스트 도구 미설치)." + (f" 로그의 마지막 줄: {last}" if last else ""))
+
+
 VERDICT_NOTE = ("[hctrl] 이 단계는 판정 단계입니다. 결과 파일의 맨 마지막 줄에 `판정: PASS` 또는 `판정: FAIL` 한 줄을 쓰세요. "
                 "`역할 조정 제안:` 같은 다른 항목은 판정 줄보다 앞에 쓰세요.")
 

@@ -61,6 +61,8 @@ FAKE_TESTS = """
 import json, sys
 plan = json.load(open("plan.json"))
 xml = plan.get("xml", "junit")
+for line in plan.get("say", []):
+    print(line)
 if xml != "none" and len(sys.argv) > 1:
     if xml == "junit":
         cases = "".join(f'<testcase classname="t" name="{n}"><failure message="x"/></testcase>' for n in plan.get("fail", []))
@@ -327,8 +329,46 @@ def test_unusable_baseline_sends_nothing(cx, hctrl, bad, run):
     rec = last(cx)
     assert code == 1 and rec["status"] == "failed" and rec["end_reason"] == "baseline_unusable"
     assert not prompts(cx, "coder") and rec["steps"][0]["status"] == "pending"
-    assert "--junitxml={junit}" in out and "--deselect" in out and "스크립트" in out
+    if run or bad.get("fail") == []:  # no report to ask for / a readable report with nothing in it: the way to set one up
+        assert "--junitxml={junit}" in out and "--deselect" in out and "스크립트" in out
+    else:  # `{junit}` is in the command and no report came: what happened, not how to add the option
+        assert f"명령이 exit {bad['exit']}로 끝났고 JUnit XML(" in out and "읽을 수 없습니다" in out and "도구 미설치" in out
+        assert "--junitxml={junit}" not in out and "--deselect" not in out
     assert "테스트 기준선을 쓸 수 없음" in (R.run_dir(cx.project, rec["id"]) / "summary.md").read_text()
+
+
+def test_baseline_without_report_shows_the_last_log_line(cx, hctrl):
+    plan(cx, exit=127, xml="none", say=["첫 줄", "No module named pytest " + "x" * 300, "", "   "])
+    code, _, _ = hctrl("loop", "Dev", "--flow", "sh-loop")
+    err = last(cx)["error"]
+    assert code == 1 and "exit 127로 끝났고 JUnit XML(" in err and "baseline/step-2.xml" in err
+    tail = err.split("로그의 마지막 줄: ", 1)[1].split(" agent에게", 1)[0]
+    assert tail.startswith("No module named pytest xxx") and tail.endswith("…") and len(tail) == 200  # last non-empty line, cut
+    assert "첫 줄" not in err and not prompts(cx, "coder")
+    plan(cx, exit=1, xml="none")  # nothing printed: no last-line part
+    hctrl("loop", "Dev", "--flow", "sh-loop")
+    assert "로그의 마지막 줄" not in last(cx)["error"]
+
+
+def test_verdict_without_report_says_the_same(cx, hctrl):
+    plan(cx, exit=1, fail=["old"])
+    cx.cfg.flows["sh-loop"].rounds = 1
+    cx.h.on_prompt["coder"] = says("구현함", then=lambda t: plan(cx, exit=2, xml="none", say=["테스트 도구가 없습니다"]))
+    hctrl("loop", "Dev", "--flow", "sh-loop")
+    rec = last(cx)
+    text = (R.run_dir(cx.project, rec["id"]) / "round-1" / "step-2.new-failures.txt").read_text()
+    assert "exit 2로 끝났고 JUnit XML(" in text and "도구 미설치" in text and "로그의 마지막 줄: 테스트 도구가 없습니다" in text
+    assert rec["end_reason"] == "rounds_exceeded"
+
+
+def test_progress_line_separates_the_last_verdict_from_the_step(cx):
+    rec = {"round": 2, "rounds": 3, "status": "running", "current": 0, "baseline": {},
+           "steps": [{"agent": "coder"}, {"agent": "tester", "fail_to": "coder"}],
+           "verdicts": [{"round": 1, "step": 1, "verdict": "FAIL"}]}
+    assert R.loop_progress(rec) == "2/3회차 · 지난 판정: tester FAIL · 지금: coder 진행 중"
+    assert R.loop_progress({**rec, "status": "question"}) == "2/3회차 · 지난 판정: tester FAIL · 지금: coder 질문 대기"
+    assert R.loop_progress({**rec, "round": 1, "verdicts": []}) == "1/3회차 · 지금: coder 진행 중"
+    assert "→" not in R.loop_progress(rec)
 
 
 @pytest.mark.parametrize("bad", [{"exit": 2, "collect": ["test_b"]}, {"exit": 1, "fail": ["old"], "collect": ["test_b"]}])
@@ -715,8 +755,8 @@ def test_status_line(cx, hctrl):
     cx.h.on_prompt["tester"] = says(FAIL, PASS)
     assert hctrl("loop", "Dev", "--flow", "dev-loop")[0] == 0
     rid = last(cx)["id"]
-    assert lines == [f"실행 중: {rid} (dev-loop) 1/2회차 · coder 진행 중",
-                     f"실행 중: {rid} (dev-loop) 2/2회차 · tester FAIL → coder 진행 중"]
+    assert lines == [f"실행 중: {rid} (dev-loop) 1/2회차 · 지금: coder 진행 중",
+                     f"실행 중: {rid} (dev-loop) 2/2회차 · 지난 판정: tester FAIL · 지금: coder 진행 중"]
     job = R.create_job(cx.project, "solo", "일", None)
     loopcmd.claim(cx.project, job)
     assert status(cx)[-1] == f"실행 중: {job['id']} (send:solo) 단계 1/1"

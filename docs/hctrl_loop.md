@@ -443,7 +443,7 @@ shell 판정 loop는 이어서 테스트 기준선을 잡으며, 실패 목록�
 
 ### 4.4 진행 표시 (첫 버전)
 
-- `hctrl status`: `dev-loop round 2/3 · tester FAIL → coder 진행 중`. 지금은 `실행 중: <id> (<flow>) 단계 i/n`이다(`up.py:1464`). `summary()`(`runner.py:1904`, `hctrl wait` 출력)와 orchestrator 재시작 안내(`ctxlimit.py:417`)도 회차를 보여 줘야 한다.
+- `hctrl status`: `2/3회차 · 지난 판정: tester FAIL · 지금: coder 진행 중`(판정이 없으면 `1/3회차 · 지금: coder 진행 중`). 지금은 `실행 중: <id> (<flow>) 단계 i/n`이다(`up.py:1464`). `summary()`(`runner.py:1904`, `hctrl wait` 출력)와 orchestrator 재시작 안내(`ctxlimit.py:417`)도 회차를 보여 줘야 한다.
 - 종료 시 `runs/<id>/summary.md`: 종료 사유, 회차별 판정 표, 마지막 결과·피드백 파일 경로. orchestrator는 이 파일 하나로 최종 보고를 쓴다.
 
 ### 4.5 loop가 2개 이상일 때 (**확정**)

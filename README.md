@@ -769,7 +769,7 @@ hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop�
 - **기준선**: 쉘 판정이면 시작할 때 명령을 한 번 실행해 둡니다. 원래 실패하던 테스트가 있으면, 명령에 `{junit}`을 넣은 경우에만 "새로 생긴 실패"를 가려 판정합니다. 수집 오류가 있거나 실패 목록을 읽을 수 없으면 시작하지 않고 알려 줍니다.
 - agent가 `결정 필요:`를 쓰면 질문으로 멈춥니다. `hctrl answer`로 답합니다.
 - **동시 실행**: 한 탭에서는 loop가 도는 동안 그 탭의 `send`/`run`을 거부합니다. 다른 탭은 동시에 돌 수 있지만 작업 폴더가 겹치면 확인을 묻습니다(`--same-folder`). 겹치지 않게 하려면 `worktree`를 쓰세요.
-- 끝나면 `.herdr-flow/runs/<run-id>/summary.md`에 종료 사유와 회차별 판정이 남습니다. 진행 상황은 `hctrl status`에 `2/3회차 · x2 FAIL → x1 진행 중`처럼 보입니다.
+- 끝나면 `.herdr-flow/runs/<run-id>/summary.md`에 종료 사유와 회차별 판정이 남습니다. 진행 상황은 `hctrl status`에 `2/3회차 · 지난 판정: x2 FAIL · 지금: x1 진행 중`처럼 보입니다.
 - loop 전체가 orchestrator의 지시 1회로 셉니다.
 
 ## 5. 멈췄을 때
