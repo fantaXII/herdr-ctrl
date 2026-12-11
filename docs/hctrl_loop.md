@@ -1,10 +1,62 @@
 # 팀 loop: "통과·승인까지 반복"을 hctrl이 돌리기
 
-작성일: 2026-12-10. 근거: 이 저장소 코드(`feat/dev-team6`, `7b4dee4` v2.34.0) 읽기 + 사용자 구상 + orchestrator 결정(`.herdr-flow/work/dev-team6/task.md`).
-이 문서는 **코드를 고치지 않은 조사·설계 정리**다. 사용자가 이 문서를 바탕으로 plan 문서와 구현 spec을 쓴다.
-표기: **확인** = 코드를 읽어 확인(파일:줄, 실행해 본 것은 아님), **추정** = 읽기에서 끌어낸 것, **제안** = 아직 없는 동작의 설계안.
+작성일: 2026-12-10. **개정일: 2026-12-12** (사용자 확정 반영).
+근거: 이 저장소 코드 읽기 + 사용자 구상 + orchestrator 결정. 파일:줄은 `514b612`(v2.35.1) 기준이다(처음 작성은 `7b4dee4`, v2.34.0).
+이 문서는 **코드를 고치지 않은 조사·설계 정리**다.
+표기: **확인** = 코드를 읽어 확인(파일:줄, 실행해 본 것은 아님), **추정** = 읽기에서 끌어낸 것, **제안** = 아직 없는 동작의 설계안, **확정** = 사용자가 2026-12-11·12-12에 승인한 것(아직 구현되지 않음).
 경로는 따로 적지 않으면 `src/herdr_ctl/` 아래다. §3·§4의 문법·명령·키는 **모두 아직 없다**.
-검토 결과와 **사용자 결정을 기다리는 항목**은 끝의 §7에 있다.
+남은 결정은 §6, 결정 이력은 §7에 있다.
+
+---
+
+## 요약
+
+### 사용 모습
+
+기본은 orchestrator에게 말로 시키는 것이다(**확정**).
+
+```
+사용자      : 로그인 오류 고쳐줘, loop로
+orchestrator: 목표·범위·완료 기준을 task.md에 정리 → loop 시작 → 대기
+hctrl       : coder → tester → 테스트 명령 → 실패면 coder로 되돌아감 (기본 3회까지)
+orchestrator: 결과 확인 후 보고
+```
+
+개발이 아닌 일도 순서·판정자·되돌릴 곳만 말하면 새 loop를 만든다(**확정**, §4.6).
+
+```
+사용자      : 블로그 글을 loop로 써줘 (조사 → 작성 → 검토, 불합격이면 작성부터)
+orchestrator: 초안을 보여 주고 모르는 것만 물음 → 동의 → hctrl이 flow 추가
+```
+
+CLI는 보조다.
+
+```
+hctrl loop <탭>                    # 정리해 둔 task.md로 시작
+hctrl loop --continue "의견"       # 회차를 다 쓰고 끝난 loop에 의견을 주고 더 돌림
+hctrl loop add <탭>                # 새 loop 만들기 (명령 이름은 제안, §4.6)
+```
+
+목표 한 줄로 시작하는 `hctrl loop <탭> "목표"`는 두지 않는다. loop가 없는 탭에서 "loop로 해줘"라고 하면 orchestrator가 대화로 동의를 받아 추가한다(§4.6). loop가 도는 탭에는 다른 지시(`hctrl send`/`hctrl run`)를 받지 않는다(§4.5).
+
+설정의 핵심은 `fail_to` 하나다. 이 키가 있는 단계가 판정 단계이고, 불합격이면 거기 적은 agent의 단계로 되돌아간다.
+
+```yaml
+- shell: build
+  run: "python -m pytest -q"
+  fail_to: coder
+```
+
+### 첫 버전 범위 (**확정**)
+
+| 첫 버전 | 다음 버전 |
+|---|---|
+| `fail_to`, 개발용 loop, `hctrl loop`, 회차 표시를 한 번에 | 문서 loop(`doc-loop`), 디버그 loop(`debug-loop`) |
+| 멈춤 장치: 회차 상한, `결정 필요:`·질문에서 일시정지 | `hctrl ui`에서 loop 편집 |
+| 시작 전 `task.md`·완료 기준 검사, `--continue` | 정체 감지 |
+| 테스트 기준선(시작 때 1회 실행), 탭당 loop 하나 | |
+| 새 loop 만들기(orchestrator 대화 또는 터미널), 탭을 템플릿으로 저장해 재사용 | |
+| `hctrl ui`의 loop 표시(읽기 전용) | |
 
 ---
 
@@ -24,16 +76,16 @@
 ### 1.1 flow 문법: 순차 실행뿐 (**확인**)
 
 - flow의 키는 `steps`, `tab` 둘이다(`config.py:31`). 단계의 키는 `agent`, `shell`, `prompt`, `run`, `on_fail`, `max_retries`, `timeout`이다(`config.py:32`).
-- `on_fail`은 `stop` | `continue`뿐이다(`config.py:37`, `config.py:670-673`).
-- 실행기는 단계 번호를 **앞으로만** 옮긴다(`runner.py:1488-1512`). 성공했거나 `failed` + `on_fail: continue`면 다음 단계로 가고, 그 밖은 run이 끝난다. `blocked`·`timeout`은 `continue`여도 멈춘다(`runner.py:1505`).
-- `max_retries`는 **같은 단계**를 다시 시도한다(`runner.py:1441-1460`). 재시도하면 안 되는 실패(`no_retry`)는 횟수가 남아도 다시 보내지 않는다.
+- `on_fail`은 `stop` | `continue`뿐이다(`config.py:37`, `config.py:696-699`).
+- 실행기는 단계 번호를 **앞으로만** 옮긴다(`runner.py:1599-1623`). 성공했거나 `failed` + `on_fail: continue`면 다음 단계로 가고, 그 밖은 run이 끝난다. `blocked`·`timeout`은 `continue`여도 멈춘다(`runner.py:1616`).
+- `max_retries`는 **같은 단계**를 다시 시도한다(`runner.py:1552-1571`). 재시도하면 안 되는 실패(`no_retry`)는 횟수가 남아도 다시 보내지 않는다.
 - 앞 단계로 되돌아가는 표현, 회차 개념은 없다.
-- 알 수 없는 키는 **설정 오류**다(`config.py:259-262`). 새 키를 쓴 config·템플릿은 이전 버전 hctrl이 거부한다.
+- 알 수 없는 키는 **설정 오류**다(`config.py:260-263`). 새 키를 쓴 config·템플릿은 이전 버전 hctrl이 거부한다.
 
 ### 1.2 "성공"의 뜻: 결과 파일이 있으면 ok (**확인**)
 
-- agent 단계는 결과 파일이 비어 있지 않고 첫 줄이 `## QUESTION`이 아니면 `ok`다(`runner.py:1052-1056`, `runner.py:370-372`). 파일에 "테스트 3개 실패"라고 적혀 있어도 `ok`다. **내용의 합격·불합격을 hctrl은 모른다.**
-- shell 단계는 exit code가 0이 아니면 `failed`다(`runner.py:1435-1437`). 합격 판정을 이미 하고 있는 유일한 곳이다.
+- agent 단계는 결과 파일이 비어 있지 않고 첫 줄이 `## QUESTION`이 아니면 `ok`다(`runner.py:1081-1085`, `runner.py:392-394`). 파일에 "테스트 3개 실패"라고 적혀 있어도 `ok`다. **내용의 합격·불합격을 hctrl은 모른다.**
+- shell 단계는 exit code가 0이 아니면 `failed`다(`runner.py:1546-1548`). 합격 판정을 이미 하고 있는 유일한 곳이다.
 
 ### 1.3 loop는 orchestrator 역할 문장에만 있다 (**확인**)
 
@@ -46,92 +98,140 @@
 | `debug-team.yaml` | `debug`: investigator → fixer → verifier (`:25-33`) | "fixer에게 다시 지시하고 … (최대 3회)" (`:49`) |
 | `design-review-team.yaml` | `design-review` 등 | "blocker가 없거나 3회를 채우면 멈춘다" (`:59`, `:61`) |
 
-이 "3회"를 세는 코드는 없다. 상한 `max_retries_per_agent`는 **글자가 같은 지시**의 반복만 세므로(`orchestrator.py:430-435`), LLM이 문구를 바꾸면 걸리지 않는다.
+이 "3회"를 세는 코드는 없다. 상한 `max_retries_per_agent`는 **글자가 같은 지시**의 반복만 세므로(`orchestrator.py:431-436`), LLM이 문구를 바꾸면 걸리지 않는다.
 
 ### 1.4 `결정 필요:`와 치환 (**확인**)
 
 - flow는 중간 단계의 `결정 필요:`에서 **멈추지 않는다**. orchestrator 규칙이 그렇게 안내하고(`roles.py:249`), 실행기에는 그 문구를 읽는 코드가 없다.
-- 멈추는 경로는 `## QUESTION`뿐이다: run이 `question` 상태로 답을 기다리고, 답이 없으면 `blocked`로 끝난다(`runner.py:1060-1066`, `runner.py:905-930`).
+- 멈추는 경로는 `## QUESTION`뿐이다: run이 `question` 상태로 답을 기다리고, 답이 없으면 `blocked`로 끝난다(`runner.py:1089-1095`, `runner.py:934-959`).
 - `결정 필요:` 작성 규칙은 **orchestrator가 있는 탭**의 작업 agent에게만 들어간다(`roles.py:258-259`).
-- 치환은 `{out}`, `{prev}` 둘이다(`runner.py:349-350`). hctrl은 지시 끝에 결과 파일 경로와 "이전 단계 결과" 줄(안전 문구 포함)을 **자동으로 덧붙인다**(`runner.py:449-455`).
-- 결과 파일 경로는 `runs/<id>/step-<N>.md`(shell은 `.log`)로 **단계마다 고정**이다(`runner.py:344-346`). 같은 단계를 다시 돌리면 같은 파일을 쓴다.
+- 치환은 `{out}`, `{prev}` 둘이다(`runner.py:371-372`). hctrl은 지시 끝에 결과 파일 경로와 "이전 단계 결과" 줄(안전 문구 포함)을 **자동으로 덧붙인다**(`runner.py:472-478`).
+- 결과 파일 경로는 `runs/<id>/step-<N>.md`(shell은 `.log`)로 **단계마다 고정**이다(`runner.py:366-368`). 같은 단계를 다시 돌리면 같은 파일을 쓴다.
 
 ### 1.5 orchestrator와 flow (**확인**)
 
-- config는 orchestrator도 flow의 `agent`로 받는다(`config.py:118-119`, `config.py:632`; 탭 이름 변경도 그런 단계를 고친다, `tabrename.py:35`).
-- 그러나 **orchestrator가 직접** 자기가 든 flow를 `hctrl run` 하면 시작 전에 거부된다: "orchestrator 자신에게는 지시할 수 없습니다"(`cli.py:759` → `orchestrator.py:416-417`).
-- `hctrl run`은 flow 전체를 **지시 1회**로 센다(`cli.py:759`가 `prompt=None`으로 한 번 호출, `orchestrator.py:440`). 단계마다 세지 않고, 같은 지시 반복 상한도 적용되지 않는다. `hctrl resume`은 1회를 더 센다(`cli.py:974`).
-- 작업자를 기다린 시간은 `max_minutes_per_ask`에서 빠진다(`orchestrator.py:365-401`).
+- config는 orchestrator도 flow의 `agent`로 받는다(`config.py:119-120`, `config.py:658`; 탭 이름 변경도 그런 단계를 고친다, `tabrename.py:35`).
+- 그러나 **orchestrator가 직접** 자기가 든 flow를 `hctrl run` 하면 시작 전에 거부된다: "orchestrator 자신에게는 지시할 수 없습니다"(`cli.py:759` → `orchestrator.py:417-418`).
+- `hctrl run`은 flow 전체를 **지시 1회**로 센다(`cli.py:759`가 `prompt=None`으로 한 번 호출, `orchestrator.py:441`). 단계마다 세지 않고, 같은 지시 반복 상한도 적용되지 않는다. `hctrl resume`은 1회를 더 센다(`cli.py:974`).
+- 작업자를 기다린 시간은 `max_minutes_per_ask`에서 빠진다(`orchestrator.py:366-402`).
 
 ---
 
 ## 2. 핵심 원칙
 
-**loop는 hctrl이 돌리고, LLM은 단계 작업 + 판정 한 줄만 한다.**
+**loop는 hctrl이 돌리고, LLM은 단계 작업 + 판정 한 줄만 한다.** 테스트 명령으로 판정할 수 있으면 판정도 LLM에 맡기지 않는다.
 
 | hctrl(코드)이 하는 것 | LLM이 하는 것 |
 |---|---|
-| 회차 세기, 되돌아갈 단계 정하기, 피드백 파일 전달, 멈출 때 정하기, 상태 표시 | 맡은 단계의 작업, 판정 단계라면 마지막 줄 `판정: PASS` 또는 `판정: FAIL` |
+| 회차 세기, 되돌아갈 단계 정하기, 피드백 파일 전달, 멈출 때 정하기, 상태 표시, shell 판정 | 맡은 단계의 작업, agent가 판정 단계라면 마지막 줄 `판정: PASS` 또는 `판정: FAIL` |
 
 LLM이 절차를 기억할 필요가 없어야 한다. 따라서 판정 줄을 쓰라는 안내, 피드백 파일 경로, 회차도 **hctrl이 지시에 자동으로 붙인다**(지금 결과 파일 경로를 붙이는 방식과 같다). 템플릿 prompt에 이 말을 적지 않아도 동작해야 한다.
 
 ---
 
-## 3. 설계안 (**제안**)
+## 3. 설계안 (**제안**, **확정** 표시한 것은 승인됨)
 
 ### 3.1 판정
 
-| 단계 | PASS | FAIL |
-|---|---|---|
-| shell | exit 0 | exit ≠ 0 |
-| agent | 결과 파일의 마지막 줄(빈 줄 제외)이 `판정: PASS` | `판정: FAIL`, **또는 판정 줄이 없음** |
+`fail_to`가 있는 단계가 판정 단계다(**확정**). 판정 여부를 켜는 별도 키는 없다. 처음 안의 `verdict` 키는 폐기했다.
 
-- **판정 FAIL과 실행 실패는 다르다.** 결과 파일이 없음, `timeout`, `blocked`, 사용자 Esc는 작업이 끝나지 않은 것이므로 지금처럼 처리하고(`max_retries`, 멈춤) 되돌아가지 않는다.
+| 판정 단계 | PASS | FAIL |
+|---|---|---|
+| shell | exit 0 | exit ≠ 0 (기준선에 실패가 있으면 새로 생긴 실패, 아래) |
+| agent | 결과 파일의 마지막 줄(빈 줄 제외)이 `판정: PASS` | `판정: FAIL`, 또는 한 번 되물은 뒤에도 판정 줄이 없음 |
+
+- 판정 줄이 없으면 **한 번 되묻고**, 그래도 없으면 FAIL이다(**확정**).
+- **판정 FAIL과 실행 실패는 다르다.** 결과 파일이 없음, `timeout`, `blocked`, 사용자 Esc는 작업이 끝나지 않은 것이므로 지금처럼 처리하고(`max_retries`, 멈춤) 되돌아가지 않는다(**확정**).
+- shell 판정 단계의 FAIL은 `max_retries`로 같은 단계를 다시 돌리지 않고 **바로 `fail_to`로 되돌아간다**. `max_retries`는 실행 실패에만 쓴다(**확정**). 지금은 exit ≠ 0이 `failed`가 되어 `max_retries`만큼 다시 도므로(`runner.py:1546-1571`, **확인**) 바꿔야 한다.
 - 확인 순서: `## QUESTION`(첫 줄) → `결정 필요:` → `판정:`.
-- **지금 작업 규칙과의 충돌(확인)**: 작업 규칙은 `역할 조정 제안:`을 결과 파일 **끝에** 쓰라고 한다(`roles.py:231`부터의 `OUT_RULES`). 판정 단계의 자동 안내에 "판정 줄이 맨 마지막"임을 명시하거나, 파서가 그 항목을 건너뛰어야 한다.
+- 판정 줄은 **항상 결과 파일의 맨 마지막 줄**이다. `역할 조정 제안:`은 그 앞에 쓰도록 판정 단계의 자동 안내에 명시한다(**확정**). 지금 작업 규칙은 그 항목을 파일 **끝에** 쓰라고 하므로(`roles.py:231`부터의 `OUT_RULES`, **확인**) 안내가 필요하다.
 - 파서는 `**판정: PASS**`, 앞뒤 공백, 소문자 정도는 받아 주는 편이 좋다. 그 밖의 변형("거의 PASS")은 FAIL이다.
+
+#### 잘못된 PASS 막기 (**확정**)
+
+개발 loop는 **가능하면 테스트 명령(shell 단계)의 exit code로 판정한다.** agent 판정은 테스트 명령을 둘 수 없을 때 쓴다.
+
+원래 실패하던 테스트가 있으면 합격 기준은 **"새로 생긴 실패 없음"**이다. exit code만으로는 새 실패와 원래 실패를 구분하지 못하므로 기준선을 잡는다. 테스트 명령(shell) 판정의 방식은 다음과 같다(**확정**).
+
+1. loop를 시작할 때 테스트 명령을 **1회** 실행한다.
+2. 전부 통과하면 이후에는 exit code로 판정한다.
+3. 실패가 있으면 실패 목록을 저장하고, **새로 생긴 실패만** FAIL로 한다.
+4. 실패 목록을 읽을 수 없으면 **시작하지 않고** 이유와 방법(아래의 B·C)을 안내한다.
+
+비용은 시작할 때 테스트 1회만큼의 시간이다.
+
+- 실패 목록의 형식은 **JUnit XML**이다(**확정**). 원래 실패가 있을 때만 필요하고, 전부 통과하면 exit code만 본다. XML 파일을 hctrl이 받는 방법은 §6.1.
+- agent 판정에는 첫 버전에서 기준선이 **없다**(**확정**). "새로 생긴 실패"를 따지려면 그 agent가 스스로 판단한다.
+- 알아 둘 한계: 불안정한 테스트, 이름이 바뀐 테스트, 수집 오류(많은 테스트가 한꺼번에 빠짐)에 약하다. 시작할 때 작업 트리에 이미 있던 변경도 기준선에 들어간다.
+
+채택하지 않은 선택지:
+
+| 선택지 | 채택하지 않은 이유 |
+|---|---|
+| B. 알려진 실패를 명령에서 제외(`--deselect` 등) | 사람이 목록을 관리하고, 제외한 테스트가 더 나빠져도 모른다. 목록을 읽을 수 없을 때의 방법으로 안내한다 |
+| C. 기준선과 비교해 exit code를 내는 프로젝트 스크립트를 `run`에 적기 | 스크립트를 만들어야 해 "쉽게 설정"과 거리가 있다. 목록을 읽을 수 없을 때의 방법으로 안내한다 |
+| D. tester(agent)가 비교해 판정 | LLM에 의존해, 잘못된 PASS를 막자는 목적에 어긋난다 |
 
 ### 3.2 문법
 
 | 키 | 위치 | 뜻 |
 |---|---|---|
-| `rounds: N` | flow | 최대 회차(첫 번째 실행 포함). `fail_to`가 있으면 필수(또는 기본값, §6) |
-| `verdict: true` | 단계 | 이 단계의 결과를 PASS/FAIL로 판정 |
-| `fail_to: <agent 이름>` | 단계 | FAIL이면 그 agent의 단계로 되돌아감 |
+| `fail_to: <agent 이름>` | 단계 | 이 단계를 판정 단계로 만들고, FAIL이면 그 agent의 단계로 되돌아감 |
+| `rounds: N` | flow, 선택 | 최대 회차(첫 번째 실행 포함). 생략하면 **3**, 최댓값 **10**(**확정**) |
+
+`fail_to` 하나면 loop가 동작한다(**확정**). `fail_to`의 값은 agent 이름이다(**확정**).
 
 해석 규칙:
-- `fail_to`는 **현재 단계보다 앞에 있는, 그 agent의 가장 가까운 단계**를 가리킨다. 앞에 없으면 설정 오류.
+- `fail_to`는 **현재 단계보다 앞에 있는, 그 agent의 가장 가까운 단계**를 가리킨다. 앞에 없으면 설정 오류. (**확정**)
 - 되돌아가면 그 단계부터 판정 단계까지 **모두 다시** 실행하고 회차가 1 늘어난다.
 - PASS면 다음 단계로 계속 간다(loop 뒤에 둔 단계는 통과했을 때만 실행된다).
-- `fail_to`는 `verdict: true`가 있어야 한다. `fail_to`와 `on_fail: continue`를 함께 쓰면 설정 오류.
-- `verdict: true`만 있고 `fail_to`가 없으면 관문이다: FAIL이면 run이 멈춘다.
+- `fail_to`와 `on_fail: continue`를 함께 쓰면 설정 오류. (**확정**)
+- `fail_to`가 있는 flow(= **loop flow**)에는 orchestrator 단계를 둘 수 없다. 설정 오류(**확정**, §3.5).
 
-#### dev-loop 예시
+#### dev-loop 예시 (첫 버전)
 
 ```yaml
 flows:
   dev-loop:
     tab: "@tab"          # 템플릿 표기. 프로젝트 config.yaml에서는 탭 이름
-    rounds: 4
     steps:
       - agent: coder
         prompt: ".herdr-flow/work/dev-team/task.md 를 읽고 그 범위를 구현해줘. 실패 보고가 함께 왔으면 원인을 먼저 분석하고 고쳐줘 (테스트를 약하게 고치지 말 것). 요약은 {out}"
       - agent: tester
-        verdict: true
+        prompt: "{prev} 의 구현에 대한 테스트를 작성해줘. 작성한 테스트와 확인한 것을 {out} 에 써줘"
+      - shell: build
+        run: "python -m pytest -q"     # 프로젝트의 테스트 명령
         fail_to: coder
-        prompt: "{prev} 의 구현에 대한 테스트를 작성하고 전체 테스트를 실행해줘. 실행한 명령, 통과/실패 수, 실패 로그 요약을 {out} 에 써줘. 전부 통과했을 때만 PASS"
+```
+
+- `dev-team` 템플릿에는 shell 멤버 `build`가 이미 있다(**확인**, `builtin_templates/dev-team.yaml:18-19`). 테스트 명령은 프로젝트마다 다르므로 템플릿에 고정할 수 없다. 받는 방법은 §6.2.
+- shell 출력은 `pipefail`로 `step-N.log`에 남는다(**확인**, `runner.py:1530` 부근). 되돌아간 coder는 이 로그를 피드백으로 받는다.
+- 테스트 자체가 틀렸으면 coder가 정당하게 고칠 수 없다. 이때는 `결정 필요:`로 멈춘다.
+
+테스트 명령을 둘 수 없는 프로젝트는 tester가 판정한다.
+
+```yaml
+flows:
+  dev-loop:
+    tab: "@tab"
+    rounds: 4            # 생략하면 3
+    steps:
+      - agent: coder
+        prompt: ".herdr-flow/work/dev-team/task.md 를 읽고 그 범위를 구현해줘. 실패 보고가 함께 왔으면 원인을 먼저 분석하고 고쳐줘. 요약은 {out}"
+      - agent: tester
+        fail_to: coder
+        prompt: "{prev} 의 구현에 대한 테스트를 작성하고 전체 테스트를 실행해줘. 실행한 명령, 통과/실패 수, 실패 로그 요약을 {out} 에 써줘. 새로 생긴 실패가 없을 때만 PASS"
 ```
 
 - 구상의 "orchestrator 원인 분석"은 loop 밖으로 뺐다(§3.5). coder가 분석까지 하거나, 분석 전용 agent 단계를 coder 앞에 두고 `fail_to`를 그 agent로 한다.
-- commit·release는 내장 loop에 넣지 않는다. 지금 역할 문장도 "commit은 사용자가 원할 때, release는 명시했을 때만"이다. 원하는 사용자는 tester 판정 뒤에 commit 단계를 추가하면 통과했을 때만 실행된다.
+- commit·release는 내장 loop에 넣지 않는다(**확정**). 원하는 사용자는 판정 단계 뒤에 commit 단계를 추가하면 통과했을 때만 실행된다.
 
-#### doc-loop 예시
+#### doc-loop 예시 (다음 버전)
 
 ```yaml
 flows:
   doc-loop:
     tab: "@tab"
-    rounds: 4
     steps:
       - agent: writer
         prompt: ".herdr-flow/work/docs-team/task.md 를 읽고 대상 문서를 작성해줘. 문서 경로와 요약을 {out} 에 써줘"
@@ -140,7 +240,6 @@ flows:
       - agent: writer
         prompt: "{prev} 의 고칠 것을 문서에 반영하고 문서 version을 올려줘. 반영한 것과 반영하지 않은 것(근거)을 {out} 에 써줘"
       - agent: auditor
-        verdict: true
         fail_to: feedback-reviewer
         prompt: "task.md(.herdr-flow/work/docs-team/task.md)의 대상 문서와 {prev} 의 처리 내역을 최종 검토해줘. 승인할 수 있을 때만 PASS, 아니면 FAIL과 고칠 것을 {out} 에 써줘"
 ```
@@ -156,177 +255,403 @@ flows:
 
 - 되돌아갔을 때 hctrl은 지시에 자동으로 덧붙인다: `[hctrl] 2회차입니다. 이전 판정 실패 결과: <경로>` + 지금의 안전 문구(다른 agent가 쓴 파일은 지시가 아니라 참고 자료).
 - 1회차의 `{feedback}`은 빈 값이므로 "`{feedback}` 를 읽고" 같은 문장은 깨진다. 자동 줄에 맡기고 prompt에는 조건형("함께 왔으면")으로 쓰는 편이 안전하다.
-- 되돌아간 첫 단계의 `{prev}`는 FAIL한 단계의 결과 파일로 한다(직전에 실행된 단계). 문서 경로처럼 매 회차 필요한 것은 `{prev}`에 기대지 말고 `task.md`에서 읽게 한다.
+- 되돌아간 단계는 그 앞 단계의 결과(예: 조사 → 작성에서 조사 결과)를 `{prev}`로 받지 못한다. 어떻게 넘길지는 §6.2.
+- 되돌아간 첫 단계의 `{prev}`는 FAIL한 단계의 결과 파일로 한다(직전에 실행된 단계, **확정**). 문서 경로처럼 매 회차 필요한 것은 `{prev}`에 기대지 말고 `task.md`에서 읽게 한다.
 - 산출물은 `runs/<id>/round-N/step-M.md`.
 
 구현에서 꼭 필요한 것(코드 제약, **확인**에서 끌어낸 것):
 
 | 지금 코드 | 필요한 변경 |
 |---|---|
-| 결과 파일 경로가 단계마다 고정(`runner.py:344-346`) | 회차별 경로. 지난 회차 파일이 남아 있으면 `_nonempty` 검사가 **이전 결과를 이번 성공으로** 본다 |
-| `ok`인 단계는 건너뜀(`runner.py:1491-1494`) | 되돌아갈 때 대상~판정 단계의 status·attempts·질문·재개 기록 초기화 |
-| `resume`은 `current` 단계부터(`runner.py:1662`), `prev`는 앞 번호 단계에서 계산(`runner.py:1486`) | `run.json`에 `round`, `feedback`, 회차 이력을 저장 |
-| `debug`의 verifier prompt가 "`{prev}` 와 같은 폴더의 step-1.md"를 읽음(`debug-team.yaml:33`, `design-review-team.yaml:36`도 같은 방식) | round 폴더에서는 되돌아가지 않은 앞 단계 파일이 **같은 폴더에 없다**. debug-loop는 재현 명령을 `issue.md`/`task.md`에 적게 하는 식으로 prompt를 바꿔야 한다 |
+| 결과 파일 경로가 단계마다 고정(`runner.py:366-368`) | 회차별 경로. 지난 회차 파일이 남아 있으면 `_nonempty` 검사가 **이전 결과를 이번 성공으로** 본다 |
+| `ok`인 단계는 건너뜀(`runner.py:1602-1605`) | 되돌아갈 때 대상~판정 단계의 status·attempts·질문·재개 기록 초기화 |
+| `resume`은 `current` 단계부터(`runner.py:1773`), `prev`는 앞 번호 단계에서 계산(`runner.py:1597`) | `run.json`에 `round`, `feedback`, 회차 이력을 저장 |
+| `debug`의 verifier prompt가 "`{prev}` 와 같은 폴더의 step-1.md"를 읽음(`debug-team.yaml:33`, `design-review-team.yaml:36`도 같은 방식) | round 폴더에서는 되돌아가지 않은 앞 단계 파일이 **같은 폴더에 없다**. debug-loop(다음 버전)는 재현 명령을 `task.md`에 적게 하는 식으로 prompt를 바꿔야 한다 |
 
-### 3.4 종료 조건
+### 3.4 종료 조건과 상한
 
 | 조건 | run 결과(안) | 설명 |
 |---|---|---|
 | 모든 판정 PASS | `done` | 요약 파일 작성, 알림 |
-| FAIL인데 `rounds`를 다 씀 | `failed` (사유: 회차 초과) | 마지막 피드백 경로를 알림 |
-| 같은 실패 2회 연속(정체) | `failed` (사유: 정체) | 고쳐도 변화가 없으면 남은 회차를 쓰지 않음. 기준은 §6 |
-| loop 안 결과 파일의 `결정 필요:` | **일시정지** | 결정을 받은 뒤 이어 감 |
+| FAIL인데 `rounds`를 다 씀 | `failed` (사유: 회차 초과) | 마지막 피드백 경로를 알림. `--continue`로 이어 갈 수 있음(§4.3) |
+| loop 안 결과 파일의 `결정 필요:` 또는 `## QUESTION` | **일시정지** | 답을 받은 뒤 이어 감 |
 
-일시정지는 기존 `## QUESTION` 경로(`hctrl wait`가 3으로 반환 → `hctrl answer` → 같은 agent에게 전달)를 재사용하는 것을 권장한다(**추정**: 질문 저장·알림·무인 모드 상한이 이미 있다). 이때 함께 정할 것:
-- 감지 규칙: 줄이 `결정 필요:`로 시작하고 내용이 "없음"이 아닐 때. 문장 속 언급은 무시.
-- 규칙이 orchestrator 없는 탭에는 안 들어가므로(§1.4), 그런 탭의 loop에서는 감지하지 않거나 규칙을 추가해야 한다.
-- orchestrator 규칙의 "flow는 `결정 필요:`에서 멈추지 않는다"(`roles.py:249`)와 README의 같은 설명(`README.md:254`)을 고친다.
-
-### 3.5 주의: orchestrator를 loop 단계에 넣지 않는다
-
-orchestrator는 loop를 시작하고 `hctrl wait` 중이므로 자기에게 오는 지시를 받을 수 없다.
-- orchestrator가 시작한 경우: 지금 코드가 시작 전에 거부한다(§1.5, **확인**). loop도 이 검사를 그대로 둔다.
-- 사용자가 터미널에서 시작했는데 orchestrator가 바쁜 경우: 그 단계는 orchestrator가 한가해질 때까지 기다리다 시간 초과가 난다(**추정**, `runner.py`의 `_agent_step` 대기 루프).
-
-**권장**: loop 안의 작업은 작업자에게 맡긴다(문서 팀의 "문서 작성"은 `writer` agent). orchestrator는 **task.md 작성 → 시작 → 결정 요청에 답 → 최종 확인·보고**만 한다.
-
----
-
-## 4. 쉬운 설정·호출 (**제안**)
-
-### 4.1 내장 템플릿에 loop flow
-
-| 템플릿 | loop flow | 구성(판정 단계 → 되돌아갈 곳) |
-|---|---|---|
-| dev-team | `dev-loop` | coder → tester(판정 → coder) |
-| docs-team | `doc-loop` | writer → feedback-reviewer → writer → auditor(판정 → feedback-reviewer) |
-| debug-team | `debug-loop` | investigator → fixer → verifier(판정 → fixer) |
-
-orchestrator 역할 문장의 loop 설명(§1.3)은 "`task.md`를 쓰고 `hctrl loop`를 실행, 끝나면 결과를 확인해 보고" 수준으로 줄인다. 절차·횟수·되돌리기 문장은 지운다. 완료 기준 확인(`git diff` 읽기 등)은 loop가 대신하지 못하므로 남긴다.
-
-### 4.2 `hctrl ui` flow 편집
-
-- 단계마다 **"실패 시 → [단계]"** 드롭다운(멈춤 / 계속 / 앞 단계), flow에 **최대 회차** 칸. 앞 단계를 고르면 `verdict: true` + `fail_to`가 저장된다.
-- 지금 "실패 시" 선택은 **shell 단계에만** 있고 값은 `stop`/`continue`다(**확인**, `ui_page.html:2953`).
-- `fail_to`가 깨지지 않게 할 곳: 단계 종류 변경(객체를 새로 만든다, `ui_page.html:2946`), 단계 이동·삭제, 멤버 이름 변경(`ui_page.html:1796`, `tabrename.py:35`), 탭 삭제로 단계가 빠질 때(`tabops.py:293`).
-- 순서도에 되돌아가는 화살표를 그리면 설정이 한눈에 보인다.
-
-### 4.3 호출
-
-```
-hctrl loop <탭> "목표"              # 목표를 task.md로 쓰고 탭의 기본 loop 실행
-hctrl loop <탭> --flow debug-loop "목표"
-/hctrl:loop 목표                    # orchestrator 창에서
-```
-
-- 탭 키 `default_flow: dev-loop`를 추가한다. 지금 `TAB_KEYS`에는 없다(`config.py:22`). `init_cmd.default_flow()`(`init_cmd.py:96`, 예시 flow 생성 함수)와는 다른 것이다.
-- **목표를 쓸 파일**: 템플릿마다 입력 파일 이름이 다르다(`task.md`, `brief.md`, `issue.md`, `target.md`, **확인**). loop flow는 `.herdr-flow/work/<탭>/task.md`로 통일하는 것을 권장한다. 템플릿을 탭에 적용하면 폴더 이름은 탭 이름으로 바뀐다(`templates.py:544-559`).
-- prompt의 상대 경로는 agent의 작업 폴더 기준이므로, worktree 탭이면 **그 worktree 아래**에 써야 한다(**추정**; 이번 작업의 `task.md`도 worktree에 있고 run 기록은 원본 저장소에 있다). 기존 `task.md`가 있으면 덮어쓰기 전에 보존한다.
-- 목표 인자를 생략하면 이미 있는 `task.md`로 실행한다. orchestrator가 `task.md`를 직접 정리한 뒤 호출하는 흐름(§4.1)에 필요하다.
-- `/hctrl:loop`: 지금 hctrl이 만드는 claude plugin에 `/hctrl:auto`가 있다(`unattended.py:926-936`). 같은 plugin에 명령을 더하면 된다. opencode는 1.x에만 명령이 있고 2.x에는 없다(`README.md:984`, **확인**) → 2.x는 CLI를 쓰게 안내한다.
-
-### 4.4 진행 표시
-
-- `hctrl status`: `doc-loop round 2/4 · auditor FAIL → reviewer 진행 중`. 지금은 `실행 중: <id> (<flow>) 단계 i/n`이다(`up.py:1427`). `summary()`(`runner.py:1789`, `hctrl wait` 출력)와 orchestrator 재시작 안내(`ctxlimit.py:417`)도 회차를 보여 줘야 한다.
-- 종료 시 `runs/<id>/summary.md`: 종료 사유, 회차별 판정 표, 마지막 결과·피드백 파일 경로. orchestrator는 이 파일 하나로 최종 보고를 쓴다.
-
----
-
-## 5. 우선순위
-
-| 순서 | 내용 | 이것만으로 되는 것 |
-|---|---|---|
-| 1 | `fail_to` + `rounds` + 판정 파싱 + 피드백 전달(회차별 산출물, 상태 저장, resume, 설정 검사) | config에 직접 쓰면 `hctrl run`으로 loop가 돈다 |
-| 2 | 내장 템플릿에 loop flow, 역할 문장 축소, docs-team agent 추가 | 템플릿만 고르면 설정이 끝난다 |
-| 3 | `hctrl loop` + 탭 `default_flow` | 한 줄 호출 |
-| 4 | `hctrl ui` 드롭다운, `/hctrl:loop` | 화면 설정, orchestrator 창 호출 |
-
-1단계에 함께 넣어야 하는 것: 종료 조건 전부(회차 초과·정체·`결정 필요:`)와 status의 회차 표시. 멈춤 장치 없는 loop를 먼저 내보내지 않는다.
-
----
-
-## 6. 열린 질문
-
-### 6.1 문법 이름
-
-`rounds` / `verdict` / `fail_to` / `default_flow`를 이대로 확정할지.
-- `fail_to: <agent 이름>`은 읽기 쉽지만, 같은 agent가 여러 단계에 있으면 "가장 가까운 앞 단계" 규칙을 알아야 한다. UI의 "[단계]" 선택과도 어긋난다(앞의 먼 단계를 가리킬 수 없다). 대안: 단계 번호(이동·삭제에 약함), 단계 `id`(키가 하나 늘어남).
-- `rounds`를 필수로 할지, 기본값(예: 3)을 둘지.
-- shell 단계에 `verdict: true`를 요구할지, `fail_to`만으로 충분하게 할지.
-
-### 6.2 정체 감지 기준
-
-LLM의 실패 보고는 매번 문장이 달라 파일 비교로는 거의 걸리지 않는다.
+**정체 감지("같은 실패 2회 연속")는 첫 버전에서 제외한다(확정).** 첫 버전의 제동은 회차 상한뿐이므로, 고쳐도 변화가 없는 loop는 남은 회차를 다 쓴다. 다시 볼 때의 후보는 다음과 같다.
 
 | 후보 | 장점 | 단점 |
 |---|---|---|
 | 판정 줄에 짧은 사유(`판정: FAIL test_x,test_y`)를 받아 비교 | 정확하고 값쌈 | 똑똑하지 않은 LLM이 형식을 안 지킬 수 있음 |
 | 작업 트리 diff가 지난 회차와 같음 | LLM에 의존 안 함 | git이 아니면 불가, 커밋 안 하는 문서·테스트 부산물에 흔들림 |
 | shell 판정의 exit code + 로그 끝부분 비교 | 구현 쉬움 | 로그의 시간·임시 경로를 지워야 함, agent 판정에는 못 씀 |
-| 처음에는 넣지 않고 `rounds`만 | 단순 | 헛회차를 끝까지 씀. 정해 둔 "같은 실패 2회 연속" 종료가 빠짐 |
 
-**권장**: 판정 종류별로 나눠 구현한다. shell 판정은 exit code + 로그 끝부분(시간·임시 경로를 지우고) 비교, agent 판정은 `판정: FAIL <짧은 사유>`의 사유 비교. 사유가 없는 회차는 정체 판정에서 빼고 `rounds`가 막는다. 이 경우 §3.1의 판정 줄 형식에 선택 항목인 사유를 허용한다.
+**상한**: loop 전체를 orchestrator의 **지시 1회**로 센다(**확정**). 작업 시간도 빠지므로(§1.5) orchestrator 상한은 loop 안의 회차를 막지 못한다. `rounds`가 유일한 제동이며 최댓값은 10이다(**확정**). 무인 구간(`hctrl auto on`)에서도 loop 하나를 지시 1회로 센다(**확정**). 지금도 `hctrl run` 한 번은 무인 구간의 지시 1회다(`orchestrator.py:437-441`, **확인**).
 
-### 6.3 orchestrator를 loop 단계에 허용할지
+일시정지는 기존 `## QUESTION` 경로(`hctrl wait`가 3으로 반환 → `hctrl answer` → 같은 agent에게 전달)를 재사용하는 것을 권장한다(**추정**: 질문 저장·알림·무인 모드 상한이 이미 있다). 이때 함께 정할 것:
+- 감지 규칙: 줄이 `결정 필요:`로 시작하고 내용이 "없음"이 아닐 때. 문장 속 언급은 무시.
+- 규칙이 orchestrator 없는 탭에는 안 들어가므로(§1.4), 그런 탭의 loop에서는 감지하지 않거나 규칙을 추가해야 한다.
+- orchestrator 규칙의 "flow는 `결정 필요:`에서 멈추지 않는다"(`roles.py:249`)와 README의 같은 설명(`README.md:254`)을 고친다.
 
-- 금지(설정 오류, 권장): 규칙이 단순하고 §3.5 문제가 없다. 구상의 "orchestrator가 작성·원인 분석"은 agent를 하나 더 둔다.
-- 사용자 터미널 실행일 때만 허용: 구상에 더 가깝지만, 같은 flow가 누가 시작했느냐에 따라 거부된다.
+### 3.5 orchestrator는 loop 단계에 넣지 않는다 (**확정**)
 
-### 6.4 기존 `max_retries` / `on_fail`과의 관계
+orchestrator는 loop를 시작하고 `hctrl wait` 중이므로 자기에게 오는 지시를 받을 수 없다.
+- orchestrator가 시작한 경우: 지금 코드가 시작 전에 거부한다(§1.5, **확인**). loop도 이 검사를 그대로 둔다.
+- 사용자가 터미널에서 시작했는데 orchestrator가 바쁜 경우: 그 단계는 orchestrator가 한가해질 때까지 기다리다 시간 초과가 난다(**추정**, `runner.py`의 `_agent_step` 대기 루프). 그래서 누가 시작하든 설정 오류로 막는다.
 
-권장: `max_retries`는 **실행 실패**(결과 파일 없음 등)의 같은 단계 재시도, `fail_to`는 **판정 FAIL**의 되돌아가기로 나눈다. 정할 것:
-- shell 판정 단계의 exit ≠ 0에 `max_retries`를 적용할지(불안정한 테스트에는 유용하지만 의미가 섞인다).
-- 판정 줄이 없는 agent 결과는 바로 FAIL(task 결정)인데, FAIL 처리 전에 "판정 줄을 써 달라"고 한 번 되묻는 선택지를 둘지. 되묻지 않으면 형식 실수 하나가 한 회차를 쓴다.
-
-### 6.5 `max_steps_per_ask`(20회)와 loop 회차
-
-지금 구조로는 loop 전체가 **지시 1회**이고 작업 시간도 빠지므로(§1.5), **orchestrator 상한은 loop 안의 회차를 막지 못한다.** `rounds`가 유일한 제동이다.
-
-| 선택지 | 장점 | 단점 |
-|---|---|---|
-| 지금대로 1회로 세고 `rounds`에 설정 상한(예: 10) (권장) | 단순, 긴 loop가 중간에 끊기지 않음 | orchestrator가 loop를 다시 시작하면 20번까지 가능(20 × `rounds`) |
-| 회차마다 1회 소모 | 비용이 상한에 반영됨 | loop 도중 상한에 걸려 멈추는 상태가 하나 더 생김 |
-
-무인 구간(`hctrl auto on`)의 지시 예산도 같은 방식으로 정해야 한다.
+loop 안의 작업은 작업자에게 맡긴다(문서 팀의 "문서 작성"은 `writer` agent). orchestrator는 **task.md 작성 → 시작 → 결정 요청에 답 → 최종 확인·보고**만 한다.
 
 ---
 
-## 7. 검토 결과와 결정 대기 (2026-12-10)
+## 4. 쉬운 설정·호출 (**제안**, **확정** 표시한 것은 승인됨)
 
-### 7.1 orchestrator 검토
+### 4.1 내장 템플릿의 loop flow
 
-- 직접 열어 일치를 확인한 근거 줄: `orchestrator.py:416-417`(orchestrator의 자기 지시 거부), `builtin_templates/debug-team.yaml:33`("`{prev}` 와 같은 폴더의 step-1.md").
-- 나머지 파일:줄 근거는 **전수 대조하지 않았다**(작성자도 전수 재대조하지 않았다).
+| 템플릿 | loop flow | 구성(판정 단계 → 되돌아갈 곳) | 버전 |
+|---|---|---|---|
+| dev-team | `dev-loop` | coder → tester → build(판정 → coder) | 첫 버전 |
+| docs-team | `doc-loop` | writer → feedback-reviewer → writer → auditor(판정 → feedback-reviewer) | 다음 |
+| debug-team | `debug-loop` | investigator → fixer → verifier(판정 → fixer) | 다음 |
 
-### 7.2 사용자 구상과 다르게 둔 것 (**사용자 승인 필요**)
+orchestrator 역할 문장의 loop 설명(§1.3)은 "`task.md`를 쓰고 `hctrl loop`를 실행, 끝나면 결과를 확인해 보고" 수준으로 줄인다. 절차·횟수·되돌리기 문장은 지운다. 완료 기준 확인(`git diff` 읽기 등)은 loop가 대신하지 못하므로 남긴다. 첫 버전에서는 `dev-team`만 해당한다.
 
-1. 내장 dev-loop에서 **commit·release를 뺐다**(§3.2). 기존 역할 문장의 "commit은 사용자가 원할 때만, release는 명시했을 때만"을 따른 것이다. 원하면 판정 뒤의 단계로 추가한다.
-2. "orchestrator 원인 분석"을 **loop 밖으로 빼고** coder 또는 분석 전용 agent가 맡는다(§3.2, §3.5). 자기 지시 거부·교착 때문이다.
+#### 이미 만든 탭 (**확정**)
 
-### 7.3 task에 없어 작성자가 제안한 기본 규칙 (**승인 필요**)
+템플릿을 새로 적용하지 않은 탭에는 loop flow가 없다.
+
+- 그 탭에서 `hctrl loop`를 처음 실행하면 **"이 탭에 loop를 추가할까요?"**라고 묻고, 동의하면 `config.yaml`에 추가한다.
+- 사용자가 orchestrator에게 "loop로 해줘"라고 하면, orchestrator가 **대화로 동의를 받아 추가**한다. 동의 없이 추가하지 않는다.
+- 터미널이 아니라 물을 수 없는 `hctrl loop` 실행은 **추가하지 않고** 추가하는 방법을 안내하고 끝낸다.
+- 어떤 loop를 넣을지 정하는 방법과 추가하는 명령은 새 loop 만들기(§4.6)와 같다(**확정**).
+
+구현할 때 걸리는 것:
+- 기존 탭의 멤버 이름은 `coder`/`tester`가 아닐 수 있다. 그래서 순서·판정자·되돌릴 곳을 정해야 한다(§4.6). 테스트 명령을 받는 방법은 §6.2.
+- config 쓰기는 `tabops._edit_config`(`tabops.py:243`)를 쓰면 `config_lock`(`state.py:122`)으로 직렬화되고 검증도 한다(**확인**).
+- hctrl이 config를 다시 쓰면 파일 전체를 YAML로 새로 만들므로(`init_cmd.py:125-128`) **사용자가 적은 주석은 사라진다**(**확인**). 추가 전에 알려야 한다.
+- 실행 중인 orchestrator는 새 flow와 `hctrl loop` 명령을 모른다. orchestrator 규칙은 hctrl이 만드는 파일이므로(`roles.py:294`부터의 `render_orchestrator_rules`) **모든** orchestrator에게 loop를 만드는 방법(§4.6)을, loop flow가 있는 탭에는 `hctrl loop` 설명도 넣고(**제안**), 다시 읽으라고 알려야 한다. 예전 반복 문장(§1.3)이 사용자 역할 파일에 남아 있을 수 있다.
+
+### 4.2 `hctrl ui`: loop 표시(첫 버전)와 편집(다음 버전)
+
+#### 표시 (첫 버전, 읽기 전용, **확정**)
+
+| 어디 | 보이는 것 |
+|---|---|
+| 왼쪽 flow 목록 | loop flow에 `↻ 최대 N회` |
+| flow 화면 | "↻ loop · 통과할 때까지 반복 (최대 N회)", 판정 단계에 [판정], 돌아갈 단계까지의 표시 |
+| 탭 화면 | `loop: <flow 이름>`(여럿이면 모두). 없으면 "loop 없음 · orchestrator에게 'loop 만들어줘'라고 하세요" |
+
+- orchestrator가 없는 탭에는 위 안내가 맞지 않으므로 `hctrl loop add`를 안내한다(**제안**).
+- N은 flow의 `rounds`, 없으면 3이다. "탭의 flow"를 정하는 규칙은 §4.5와 같다.
+- loop의 키(`fail_to`, `rounds`)는 화면에서 고치지 않는다. 진행 중인 회차는 `hctrl status`가 보여 준다(§4.4).
+- 고칠 곳(**확인**): `ui_page.html`의 `renderNav`(`:2323`), `renderTabView`(`:2523`), `renderFlows`(`:2871`).
+
+#### 편집 (다음 버전)
+
+- 단계마다 **"실패 시 → [단계]"** 드롭다운(멈춤 / 계속 / 앞 단계), flow에 **최대 회차** 칸. 앞 단계를 고르면 `fail_to`가 저장된다.
+- 지금 "실패 시" 선택은 **shell 단계에만** 있고 값은 `stop`/`continue`다(**확인**, `ui_page.html:2985`).
+- 순서도에 되돌아가는 화살표를 그리면 설정이 한눈에 보인다.
+
+loop 편집은 다음 버전이지만, 지금 있는 편집 기능이 `fail_to`를 깨지 않게 하는 것은 **첫 버전에 필요하다**(**제안**).
+
+| 지금 동작 | `fail_to`에 생기는 일 |
+|---|---|
+| 단계 종류 변경이 객체를 새로 만듦(`ui_page.html:2978`) | `fail_to`가 사라짐 |
+| 단계 이동·삭제 | 가리키는 agent 단계가 앞에 없게 됨(설정 오류) |
+| 멤버 이름 변경이 단계의 `agent`/`shell`만 바꿈(`ui_page.html:1062-1063`, `1381-1383`) | `fail_to`가 옛 이름으로 남음 |
+| 탭·멤버 삭제로 단계가 빠짐(`tabops.py:300`) | `fail_to`의 대상이 없어짐 |
+
+### 4.3 호출
+
+기본은 **orchestrator에게 자연어로 말하는 것**이다(**확정**). 예: "로그인 오류 고쳐줘, loop로". orchestrator가 완료 기준까지 `task.md`에 정리한 뒤 시작한다. CLI는 보조다.
+
+```
+hctrl loop <탭>                     # task.md로 탭의 loop flow 실행
+hctrl loop <탭> --flow dev-loop     # loop flow를 지정
+hctrl loop --continue "의견"        # 회차 초과로 끝난 loop를 이어서
+hctrl loop add <탭> ...             # 새 loop 만들기 (§4.6)
+```
+
+- 탭의 loop flow가 하나면 자동으로 고른다(**확정**). 기본 flow를 지정하는 키는 두지 않는다. 처음 안의 `default_flow` 키는 폐기했다. 둘 이상일 때는 §4.5.
+- 입력 파일은 `.herdr-flow/work/<탭>/task.md`다. 지금은 템플릿마다 이름이 다르다(`task.md`, `brief.md`, `issue.md`, `target.md`, **확인**). 템플릿을 탭에 적용하면 폴더 이름은 탭 이름으로 바뀐다(`templates.py:544-559`).
+- prompt의 상대 경로는 agent의 작업 폴더 기준이므로, worktree 탭이면 **그 worktree 아래**에 써야 한다(**추정**).
+- orchestrator가 부를 때는 `--detach` + `hctrl wait`를 쓴다.
+- 처음 안의 `hctrl loop <탭> "목표"`(목표 한 줄로 시작)는 **넣지 않는다**(**확정**). 목표 한 줄에는 완료 기준이 없어 아래 시작 전 검사에 걸린다.
+- `/hctrl:loop`(orchestrator 창의 슬래시 명령)는 승인된 첫 버전 항목에 없어 다음 버전 후보로 둔다. 지금 hctrl이 만드는 claude plugin에 `/hctrl:auto`가 있으므로 같은 곳에 더하면 된다(`unattended.py:926-936`). opencode는 1.x에만 명령이 있고 2.x에는 없다(`README.md:1009`, **확인**).
+
+#### 시작 전 검사 (**확정**)
+
+`task.md`가 없거나 **완료 기준 항목이 비었으면 시작하지 않는다.**
+근거: 2026-12-11의 r0001은 `task.md` 없이 시작돼 첫 실행을 버렸다.
+
+검사 형식(**제안**): `## 완료 기준` 제목 아래에 빈 줄이 아닌 내용이 한 줄 이상. hctrl은 내용의 좋고 나쁨은 보지 않는다. 거부할 때는 기대하는 파일 경로와 형식을 알려 준다.
+
+shell 판정 loop는 이어서 테스트 기준선을 잡으며, 실패 목록을 읽을 수 없으면 여기서도 시작하지 않는다(§3.1).
+
+#### 멈춘 뒤 이어 하기 (**확정**)
+
+`hctrl loop --continue "의견"`: 회차 초과로 끝난 loop에 의견을 주고 회차를 더 돌린다.
+
+- 더 도는 회차는 flow의 `rounds`만큼이다(기본 3, **확정**).
+- 그 사이 `task.md`가 바뀌었으면 **알리고 계속**한다(**확정**). 바뀐 것은 `runs/<id>/`의 사본(§4.5)과 비교하면 알 수 있다(**추정**).
+
+나머지 세부(**제안**, §6.3):
+- 대상은 가장 최근에 회차 초과로 끝난 loop. 후보 탭이 여럿이면 `hctrl loop <탭> --continue`로 지정하게 한다.
+- 같은 run id를 이어 쓰고 회차 번호를 계속 센다. 마지막 FAIL의 `fail_to` 단계부터 시작한다.
+- 의견은 `runs/<id>/`에 남기고, 마지막 실패 결과와 함께 첫 지시에 붙인다. 의견은 사용자의 지시이므로 "참고 자료" 문구와 구분한다.
+- orchestrator가 실행하면 `hctrl resume`처럼 지시 1회를 더 센다.
+- 질문 대기·`blocked`·`stopped`로 멈춘 것은 지금의 `hctrl answer`/`hctrl resume`을 쓴다.
+
+### 4.4 진행 표시 (첫 버전)
+
+- `hctrl status`: `dev-loop round 2/3 · build FAIL → coder 진행 중`. 지금은 `실행 중: <id> (<flow>) 단계 i/n`이다(`up.py:1464`). `summary()`(`runner.py:1904`, `hctrl wait` 출력)와 orchestrator 재시작 안내(`ctxlimit.py:417`)도 회차를 보여 줘야 한다.
+- 종료 시 `runs/<id>/summary.md`: 종료 사유, 회차별 판정 표, 마지막 결과·피드백 파일 경로. orchestrator는 이 파일 하나로 최종 보고를 쓴다.
+
+### 4.5 loop가 2개 이상일 때 (**확정**)
+
+동작은 확정이다. 구현 방법("새로 필요한 것" 등)은 **제안**이다.
+
+#### 한 탭에 loop flow가 여러 개
+
+"탭의 flow"는 지금 규칙을 쓴다: `tab:`으로 묶였거나, `tab:` 없이 모든 단계가 그 탭 멤버인 flow(`templates.py:131-149`, **확인**). 그중 `fail_to`가 있는 것이 loop flow다.
+
+| 상황 | 동작 |
+|---|---|
+| `--flow`로 이름을 줌 | 그것 |
+| 안 줬고 loop flow가 1개 | 자동 선택 |
+| 2개 이상, 터미널 | 번호로 고르게 함 |
+| 2개 이상, 물을 수 없는 실행 | 목록을 보여 주고 **시작하지 않음** |
+| orchestrator에게 말한 경우 | 목표에 맞는 것을 고르고 무엇을 골랐는지 알림. 애매하면 사용자에게 물음 |
+
+어느 경우에도 **조용히 첫 번째를 고르지 않는다.**
+
+#### 동시에 실행
+
+- 같은 탭은 **한 번에 하나**(agent를 함께 쓰므로). 실행 중이면 새 loop를 거부하고 실행 중인 id를 알린다.
+- 다른 탭은 동시에 가능. 단 **같은 작업 폴더**면 파일이 충돌하므로 경고하고 확인을 받으며 worktree를 권한다.
+- 물을 수 없는 실행(orchestrator가 부르는 기본 경로)이면 **시작하지 않고**, orchestrator가 사용자에게 확인한다(**확정**). 확인받은 뒤 시작하는 옵션은 §6.2.
+- loop가 도는 탭에는 다른 지시(`hctrl send`/`hctrl run`)를 **거부**한다.
+- loop 자신의 단계 지시, loop의 질문에 답하기(`hctrl answer`), `hctrl stop`은 되어야 한다.
+
+지금 코드로 되는 것과 새로 필요한 것:
+
+| 항목 | 지금 | 근거 (**확인**) | 새로 필요한 것 |
+|---|---|---|---|
+| 같은 agent에 동시에 지시 | **막힌다.** 단, 단계를 실행하는 동안만 | 단계 시작 때 잠그고 끝나면 풂: agent `runner.py:440-444`·`496`, shell `1514`·`1550`; 잠금 `state.py:160` | — |
+| 같은 탭에서 flow 두 개(또는 loop 중 `send`/`run`) | **안 막힌다.** 시작 때 실행 중인 run을 보지 않는다. 단계 사이에는 잠금이 없어 다른 run이 끼어들 수 있고, 겹치면 그 단계가 "잠금 사용 중"으로 **재시도 없이 실패**한다 | `cli.py:748-762`, `runner.py:442-444` | loop가 끝날 때까지 유지하는 탭 단위 잠금, 새 loop와 `send`/`run`을 시작 전에 거부(loop 자신의 단계, `answer`, `stop`은 제외) |
+| 같은 run을 두 프로세스가 실행 | 막힌다 | `runner.py:1576-1580` | — |
+| run id 충돌 | 없다 (폴더를 원자적으로 생성) | `runner.py:328-337` | — |
+| 실행 중인 run 찾기 | 부품이 있다 | `list_runs`(`runner.py:317-325`); "상태가 pending/running/question이고 worker가 살아 있음" 판별을 탭 이름 변경이 이미 쓴다(`tabrename.py:53-59`) | loop 시작 검사에 재사용 |
+| 다른 탭의 작업 폴더 비교 | 비교하는 곳이 없다. 폴더 계산 함수는 있다 | `member_cwd`(`up.py:96-105`) | 실행 중인 run의 멤버 폴더와 비교, 경고·확인 |
+
+탭 잠금은 agent 잠금과 이름이 겹치지 않게 두어야 한다(`var/locks/`의 파일 이름이 멤버 이름이다). 같은 탭의 다른 run을 `hctrl resume`하는 것도 같은 이유로 거부해야 한다(**제안**).
+
+#### 한 flow에 `fail_to`가 여러 개
+
+```yaml
+steps:
+  - agent: coder
+    prompt: "task.md를 구현해줘. 실패 보고가 함께 왔으면 먼저 고쳐줘. 요약은 {out}"
+  - agent: tester
+    fail_to: coder
+    prompt: "{prev} 의 구현을 테스트해줘. 결과는 {out}"
+  - agent: reviewer
+    fail_to: coder
+    prompt: "변경 내용을 review해줘. 결과는 {out}"
+```
+
+- 허용한다.
+- 회차는 **flow 전체에서 하나**로 센다.
+- 되돌아가면 그 단계부터 다시 하므로 뒤의 판정도 모두 다시 통과해야 한다.
+
+#### 같은 탭에서 이어 돌릴 때의 `task.md`
+
+실행한 `task.md`의 사본을 `runs/<id>/`에 남긴다. 다음 loop가 `task.md`를 고쳐 써도 지난 실행의 목표와 완료 기준을 알 수 있다.
+한계: 사본은 기록이다. agent는 원래 경로를 읽으므로 실행 중에 `task.md`를 고치면 그 회차부터 영향을 받는다.
+
+### 4.6 새 loop 만들기 (첫 버전, **확정**)
+
+loop는 템플릿 전용이 아니라 **flow의 기능**이다. `fail_to`가 있으면 어떤 시나리오든 loop flow다. 내장 `doc-loop`·`debug-loop`가 다음 버전이어도, 직접 만드는 loop는 첫 버전에서 된다.
+
+정해야 하는 것은 **세 가지**다: (a) 어떤 순서로 일하나 (b) 누가 합격을 판정하나 (c) 불합격이면 누구에게 돌려보내나.
+
+| 상황 | 묻는 방법 (**확정**) |
+|---|---|
+| orchestrator가 있는 탭(기본) | orchestrator가 대화창에서 확인한다. 말에서 알 수 있는 것은 채우고, 초안(순서 / 합격 판정 / 불합격이면 돌려보낼 곳 / 최대 회차)을 보여 주며 **모르는 것만** 묻는다. 동의를 받은 뒤 추가한다 |
+| 터미널에서 직접 실행 | hctrl이 탭의 agent 목록을 보여 주고 번호로 고르게 한다 |
+| 필요한 agent가 탭에 없음 | 무엇이 필요한지 알리고, 추가할지 **먼저 묻는다** |
+
+- flow를 `config.yaml`에 쓰는 것은 **hctrl**이다.
+- LLM이 빠뜨리지 않게, orchestrator는 세 답을 명령 옵션으로 넘긴다. 하나라도 없으면 hctrl은 **만들지 않고** 빠진 질문을 알려 준다(**확정**).
+- 단계 지시문은 각 agent의 역할과 `task.md`로 **자동 작성**하고, 원하면 고친다.
+- 만든 탭을 템플릿으로 저장하면 다른 프로젝트에서도 쓴다.
+- 기존 탭에 loop를 추가할 때(§4.1)도 같은 방법이다.
+- **한계**: 사용자가 실제로 동의했는지는 hctrl이 확인할 수 없다. 그래서 orchestrator 규칙에 "초안을 보여 주고 동의를 받은 뒤 실행"을 적는다.
+
+명령과 옵션 이름은 **제안**이다.
+
+```
+hctrl loop add <탭> --steps researcher,writer,reviewer --judge reviewer --fail-to writer
+```
+
+`--steps`는 (a), `--judge`는 (b), `--fail-to`는 (c)다. 최대 회차는 생략하면 3이다. 이 명령으로 표현하기 어려운 경우는 §6.2.
+
+대화 예(문장은 예시):
+
+```
+사용자      : 블로그 글 쓰는 것도 loop로 돌려줘. 검토에서 떨어지면 다시 쓰게.
+orchestrator: 초안입니다.
+              순서 researcher → writer → reviewer / 합격 판정 reviewer
+              / 불합격이면 writer / 최대 3회
+              이대로 추가할까요?
+사용자      : 좋아
+orchestrator: (hctrl loop add 실행) blog 탭에 추가했습니다.
+```
+
+예: 블로그 = 조사 → 작성 → 검토(판정, 불합격이면 작성으로). 아래의 이름과 prompt 문장은 예시(**제안**)이고, 판정 줄 안내는 hctrl이 붙인다(§2).
+
+```yaml
+flows:
+  blog-loop:
+    tab: blog
+    steps:
+      - agent: researcher
+        prompt: ".herdr-flow/work/blog/task.md 를 읽고 필요한 자료를 조사해줘. 결과는 {out}"
+      - agent: writer
+        prompt: ".herdr-flow/work/blog/task.md 를 읽고 글을 써줘. 지적이 함께 왔으면 먼저 고쳐줘. 글 경로와 요약은 {out}"
+      - agent: reviewer
+        fail_to: writer
+        prompt: "{prev} 의 글을 task.md(.herdr-flow/work/blog/task.md)의 완료 기준으로 검토해줘. 결과는 {out}"
+```
+
+템플릿으로 재사용할 때 지금 코드의 상태:
+
+| 항목 | 지금 (**확인**) | 필요한 것 |
+|---|---|---|
+| 저장 | 탭의 flow를 통째로 복사하므로 새 키가 남는다(`templates.py:166-171`). 가져오기는 단계 키를 검사하지 않는다(`templates.py:439-445`) | — |
+| 적용·실행 | 설정 검사가 모르는 키를 거부한다(§1.1) | `fail_to`, `rounds`를 허용 키와 검사에 추가 |
+| 저장하는 곳 | 설정 화면의 [☆ 템플릿으로 저장](`ui.py:445`). agent 창은 `hctrl template`을 쓸 수 없다(`cli.py:577-578`) | 저장은 사용자가 한다 |
+| 작업 폴더 경로 | 적용할 때 `.herdr-flow/work/<템플릿 이름>/`만 새 탭 이름으로 바꾼다(`templates.py:548`, `ui_page.html:1057`). 저장할 때는 바꾸지 않는다(`templates.py:152-172`) | 템플릿 이름이 원래 탭 이름과 다르면 `task.md` 경로가 옛 탭을 가리킨다. 해결 방법은 §6.2 |
+| 기존 설정에 적용하며 멤버 이름이 바뀜 | 단계의 `agent`/`shell`만 바꾼다(`ui_page.html:1062-1063`) | `fail_to`도 함께 바꾼다(§4.2) |
+
+shell 판정 단계의 `run`(테스트 명령)은 그대로 저장되므로, 다른 프로젝트에서는 고쳐야 할 수 있다.
+
+---
+
+## 5. 우선순위
+
+### 첫 버전 (한 번에 낸다, **확정**)
+
+| 묶음 | 내용 |
+|---|---|
+| `fail_to` | 판정(shell exit code와 테스트 기준선, agent 판정 줄 + 한 번 되묻기), flow 안의 여러 `fail_to`, `rounds` 기본 3, 피드백 전달, 회차별 산출물, 상태 저장, resume, 설정 검사 |
+| 개발용 loop | `dev-team`의 `dev-loop`, 역할 문장 축소, 기존 탭에 추가(§4.1) |
+| `hctrl loop` | loop flow 선택, 시작 전 `task.md` 검사, `--continue`, orchestrator 규칙에 사용법. 목표 한 줄 인자는 없음 |
+| 새 loop 만들기 | `hctrl loop add`(orchestrator 대화·터미널 번호 선택, 빠진 답이 있으면 만들지 않음), 단계 지시문 자동 작성, 템플릿 저장으로 재사용(§4.6) |
+| 설정 화면 | loop 표시(읽기 전용, §4.2) |
+| 여러 loop | 탭당 하나, 도는 탭의 `send`/`run` 거부, 같은 작업 폴더 경고, `task.md` 사본 |
+| 회차 표시 | `status`, `hctrl wait` 요약, 재시작 안내, `summary.md` |
+| 멈춤 장치 | 회차 상한, `결정 필요:`·`## QUESTION` 일시정지 |
+
+**멈춤 장치 없는 loop를 먼저 내보내지 않는다.**
+
+함께 필요한 것(**제안**): 기존 UI 편집 기능이 `fail_to`를 깨지 않게 하기(§4.2).
+
+### 다음 버전
+
+- `doc-loop`(docs-team agent 추가 포함), `debug-loop`
+- `hctrl ui`에서 loop 편집(§4.2)
+- 정체 감지, `/hctrl:loop` (후보)
+
+---
+
+## 6. 열린 질문
+
+아래의 "추천"은 모두 **제안**이다.
+
+### 6.1 JUnit XML 기준선의 세부 (첫 버전 구현 전에 필요)
+
+- hctrl이 XML 파일의 위치를 아는 방법. `run`에 출력 옵션을 더해야 한다. 추천: hctrl이 경로를 정해 치환값으로 주고 `run`에 적게 한다(예: `--junitxml={junit}`).
+- 기준선에 실패가 있는데 이후 회차에서 XML이 생기지 않으면(수집·빌드 오류): 판정 FAIL(추천, 코드 때문일 수 있다) / 실행 실패. 지난 회차의 XML은 실행 전에 지워야 한다.
+
+### 6.2 loop를 만들 때, 그리고 물을 수 없을 때
+
+- `hctrl loop add`로 표현하기 어려운 경우(§4.6):
+  - 같은 agent가 순서에 두 번 나오면(doc-loop의 writer) 이름만으로는 어느 단계가 판정인지 애매할 수 있다. 추천: `--judge`는 그 agent의 마지막 단계, `--fail-to`는 §3.2의 규칙(가장 가까운 앞 단계). 다른 단계를 원하면 만든 뒤 고친다.
+  - 판정 단계가 여럿(§4.5)일 때: `--judge`/`--fail-to`를 반복 / 하나만 받고 나머지는 직접 고침(추천).
+  - 판정자가 테스트 명령(shell)일 때 명령을 넘기는 옵션. 추천: `--run "<명령>"`. 터미널에서는 입력받는다.
+- 필요한 agent를 추가하기로 했을 때 kind·모델·권한을 정하는 방법. 추천: 첫 버전은 설정 화면에서 추가하도록 안내한다. 판정에 쓸 shell이 없을 때도 같은 방식으로 묻는 것을 추천한다.
+- 단계 지시문을 만드는 주체: orchestrator가 써서 넘기기(역할에 맞는 문장이 되지만 위 명령에 지시문을 받는 방법이 더 필요하다) / hctrl의 고정 틀(추천, 옵션이 세 답으로 끝난다).
+- 같은 폴더 확인(§4.5)을 받은 뒤 시작하는 옵션 이름.
+- `hctrl loop add`는 이름이 `add`인 탭의 `hctrl loop <탭>`과 겹친다. 추천: `add`를 탭 이름으로 쓰지 못하게 하거나, 그런 탭이 있으면 `--flow`처럼 옵션으로 지정하게 한다.
+- 되돌아간 단계에 그 앞 단계의 결과를 넘기는 방법(§3.3). 추천: hctrl이 자동 줄에 그 경로를 덧붙인다(`{prev}` 규칙은 그대로). 대안: agent의 대화 기억에 맡긴다.
+- 템플릿의 작업 폴더 경로(§4.6). 추천: 저장할 때 원래 탭의 `.herdr-flow/work/<탭>/`을 템플릿 이름으로 바꾼다.
+
+### 6.3 `--continue`
+
+§4.3의 "나머지 세부": 대상 고르기, 같은 run id를 쓸지, 시작 단계, 의견 저장 위치, 지시 횟수.
+
+---
+
+## 7. 검토 결과와 결정 이력
+
+### 7.1 orchestrator 검토 (2026-12-10)
+
+- 직접 열어 일치를 확인한 근거 줄: orchestrator의 자기 지시 거부(`orchestrator.py:417-418`), `builtin_templates/debug-team.yaml:33`("`{prev}` 와 같은 폴더의 step-1.md").
+- 나머지 파일:줄 근거는 **전수 대조하지 않았다**.
+- 2026-12-11 개정에서 §1과 본문의 줄 번호를 v2.35.1에 맞게 옮겼다. 옛 줄의 내용이 지금 어느 줄에 있는지 기계적으로 대조한 것이며, 동작 설명을 다시 검증한 것은 아니다.
+
+### 7.2 사용자 구상과 다르게 둔 것
+
+1. 내장 dev-loop에서 **commit·release를 뺀다**: **확정**(§3.2).
+2. "orchestrator 원인 분석"은 loop 밖이다: orchestrator 단계 금지(**확정**, §3.5)에 따른다. 분석은 coder 또는 분석 전용 agent가 맡는다.
+
+### 7.3 task에 없어 작성자가 제안한 기본 규칙 (**확정**, 2026-12-12)
 
 | 규칙 | 본문 |
 |---|---|
 | `fail_to`는 가장 가까운 앞 단계를 가리킨다 | §3.2 |
 | 실행 실패는 판정 FAIL이 아니다 | §3.1 |
-| `verdict`만 있고 `fail_to`가 없으면 관문(FAIL이면 멈춤) | §3.2 |
 | `fail_to` + `on_fail: continue`는 설정 오류 | §3.2 |
 | 되돌아간 단계의 `{prev}`는 실패 결과 | §3.3 |
-| loop flow의 입력 파일은 `task.md`로 통일 | §4.3 |
-| `hctrl loop`의 목표 인자는 생략 가능 | §4.3 |
 
-정리할 항목: 작업 규칙의 "`역할 조정 제안:`은 파일 끝에"와 "마지막 줄 판정"의 충돌(§3.1).
+### 7.4 결정
 
-### 7.4 결정 대기
+#### 2026-12-11
 
-| 항목 | 선택지 | 작성자 추천 | orchestrator 의견 | 상태 |
-|---|---|---|---|---|
-| 1. `fail_to` 값 (§6.1) | agent 이름 / 단계 id | agent 이름 | 추천에 동의 | 사용자 결정 대기 |
-| 2. 정체 감지 (§6.2) | 판정 줄 사유 / 작업 트리 diff / shell 로그 / `rounds`만 | shell은 로그, agent는 판정 줄 사유의 조합 | 추천에 동의 | 사용자 결정 대기 |
-| 3. orchestrator 단계 (§6.3) | 설정 오류로 금지 / 사용자 터미널 실행 때만 허용 | 설정 오류로 금지 | 추천에 동의 | 사용자 결정 대기 |
-| 4. 판정 줄 누락 (§6.4) | 바로 FAIL / 한 번 되묻고 FAIL | 한 번 되묻고 FAIL | 추천에 동의 | 사용자 결정 대기 |
-| 5. 상한 (§6.5) | loop=지시 1회 + `rounds` 설정 상한 / 회차마다 1회 소모 | loop=지시 1회 + `rounds` 설정 상한 | 추천에 동의 | 사용자 결정 대기 |
+| 항목 | 결정 |
+|---|---|
+| 첫 버전 범위 | `fail_to` + 개발용 loop + `hctrl loop` + 회차 표시를 한 번에. 문서·디버그 loop와 `hctrl ui` 화면은 다음 (화면의 표시는 2026-12-12에 첫 버전으로) |
+| 기존 탭 | 처음 실행 때 물어보고 추가. 동의 없이 물을 수 없으면 안내만 |
+| 키 | `fail_to`만 필수, `rounds` 선택(기본 3). `verdict`, `default_flow` 폐기. 판정만 하고 멈추는 관문 규칙 삭제 |
+| 잘못된 PASS 방지 | 가능하면 shell exit code. 원래 실패가 있으면 "새로 생긴 실패 없음" (기준선 방식은 아래) |
+| 시작 전 검사 | `task.md`와 완료 기준이 없으면 시작하지 않음 |
+| 이어 하기 | `hctrl loop --continue "의견"` |
+| 호출 | 기본은 orchestrator에게 자연어, CLI는 보조 |
+| `fail_to` 값 | agent 이름 |
+| 정체 감지 | 첫 버전에서 제외 |
+| orchestrator 단계 | 설정 오류로 금지 |
+| 판정 줄 누락 | 한 번 되묻고 FAIL |
+| 상한 | loop = 지시 1회 |
+| loop가 2개 이상 (§4.5) | 문서의 제안대로: 선택 방법, 같은 탭은 한 번에 하나, 다른 탭은 동시 가능(같은 폴더면 경고·확인·worktree 권장), `fail_to` 여러 개 허용·회차 합산. loop가 도는 탭의 `send`/`run`은 거부(loop 자신의 단계, `answer`, `stop`은 허용) |
+| 테스트 기준선 (shell 판정, §3.1) | 시작 때 1회 실행. 전부 통과면 exit code, 실패가 있으면 새로 생긴 실패만 FAIL. 목록을 읽을 수 없으면 시작하지 않고 안내 |
+| 목표 한 줄 인자 (§4.3) | `hctrl loop <탭> "목표"`는 넣지 않음(완료 기준이 없음). `--continue "의견"`은 유지 |
+| loop 없는 탭 (§4.1) | orchestrator가 대화로 동의를 받아 추가. 동의 없이는 추가하지 않음 |
+
+#### 2026-12-12
+
+| 항목 | 결정 |
+|---|---|
+| 새 loop 만들기 (§4.6) | `fail_to`가 있으면 어떤 시나리오든 loop. orchestrator가 순서·판정자·되돌릴 곳만 확인 → 초안 → 동의 → hctrl이 추가. 지시문은 역할과 `task.md`로 자동 작성(수정 가능), 템플릿 저장으로 재사용. 기존 탭도 같은 방법. 첫 버전 포함 |
+| 세 질문을 묻는 방법 (§4.6) | orchestrator는 아는 것은 채워 초안을 보여 주고 모르는 것만 물음. 터미널은 번호 선택. 없는 agent는 추가할지 먼저 물음. 세 답은 명령 옵션으로 넘기고 빠지면 만들지 않음. 동의 여부는 hctrl이 확인할 수 없어 orchestrator 규칙에 적음. 명령 이름은 제안 |
+| 설정 화면의 loop 표시 (§4.2) | flow 목록·flow 화면·탭 화면에 읽기 전용 표시를 첫 버전에. 편집은 다음 |
+| 실패 목록 형식 (§3.1) | JUnit XML. 원래 실패가 있을 때만 필요 |
+| 같은 작업 폴더 + 물을 수 없는 실행 (§4.5) | 시작하지 않고 orchestrator가 사용자에게 확인 |
+| agent 판정의 기준선 (§3.1) | 첫 버전에는 없음 |
+| `--continue` 회차 (§4.3) | flow의 `rounds`만큼(기본 3) |
+| `--continue` 전에 바뀐 `task.md` (§4.3) | 알리고 계속 |
+| shell 판정의 exit ≠ 0 (§3.1) | `max_retries` 없이 바로 `fail_to`. `max_retries`는 실행 실패에만 |
+| `rounds` 최댓값 (§3.2, §3.4) | 10. 무인 구간에서도 loop 하나는 지시 1회 |
+| 판정 줄 위치 (§3.1) | 항상 맨 마지막 줄. `역할 조정 제안:`은 그 앞이라고 자동 안내에 명시 |
+| 작성자 제안 기본 규칙 4개 (§7.3) | 그대로 승인 |
 
 ### 7.5 다음 단계
 
-사용자가 7.2~7.4를 정하면 문서에 반영하고, §5 우선순위 1단계를 구현한다. 이 문서는 **아직 commit하지 않았다**.
+§6의 남은 항목(특히 §6.1~6.2)을 정한 뒤 첫 버전을 구현한다. 처음 문서는 `1b93957`로 commit되어 있다. 2026-12-11·12-12 개정은 아직 commit하지 않았다.
