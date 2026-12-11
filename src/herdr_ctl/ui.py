@@ -46,6 +46,7 @@ IDLE_S = 180.0  # no request for this long: the page is closed (background tabs 
 INTEGRATIONS_TTL_S = 15.0
 OPENCODE_TIMEOUT_S = 60
 AGENTS_TIMEOUT_S = 90      # `opencode agent list` prints thousands of lines and takes 12-20 s
+MODEL_KINDS = ("claude", "opencode", "agy")  # the kinds the page picks a model for
 MODELS_TTL_S = 24 * 3600   # the opencode model list cached on disk (refresh button in the page)
 MODELS_RETRY_S = 3         # a non-forced load that lost providers is repeated once after this long
 MODELS_WAIT_S = 0.5        # a request waits this long for a list still loading (the page polls after)
@@ -174,9 +175,10 @@ class UIServer:
         self._oc_agents_status = "idle"
         # agy model list (`agy models`, a couple of seconds): same idea, no disk cache. An injected opencode loader (tests) means no real agy.
         from . import agy as agy_mod
-        self._agy_fn = agy_models or (agy_mod.list_models if models is None else (lambda: []))
+        self._agy_fn = agy_models or (agy_mod.load_models if models is None else (lambda: []))  # raises = could not run
         self._agy: list[tuple[str, str]] = []
         self._agy_status = "idle"
+        self._agy_error: str | None = None  # the last load: "run" (could not run / timed out) | "empty" (ran, no list)
         self._agy_done = threading.Event()
         self._integrations: dict | None = None
         self._integrations_at = 0.0  # monotonic time of the last `herdr integration status`
@@ -389,9 +391,11 @@ class UIServer:
         def load() -> None:
             try:
                 got = list(self._agy_fn())
+                error = None if got else "empty"
             except Exception:
-                got = []
+                got, error = [], "run"
             with self._lock:
+                self._agy_error = error
                 if got:
                     self._agy, self._agy_status = got, "ready"
                 else:  # failed: an older list stays; the page falls back to typing the id
@@ -399,12 +403,26 @@ class UIServer:
                 self._agy_done.set()
         threading.Thread(target=load, daemon=True).start()
 
-    def models(self, wait: float = MODELS_WAIT_S) -> dict:
+    def _forget_failures(self) -> None:
+        """Back to idle for every list whose last load failed, so models() loads it once more. A kept older
+        opencode list stays meanwhile."""
+        with self._lock:
+            if self._agy_status == "failed":
+                self._agy_status = "idle"
+            if self._oc_status == "failed" or (self._oc_status == "ready" and self._oc_failed):
+                self._oc_status = "idle"
+            if self._oc_agents_status == "failed":
+                self._oc_agents_status = "idle"
+
+    def models(self, wait: float = MODELS_WAIT_S, retry: bool = False) -> dict:
+        """`retry` (a freshly opened page, not its polling) reloads the lists that failed."""
+        if retry:
+            self._forget_failures()
         if self._agy_status == "idle":
             self.refresh_agy()
         if self._agy_status == "loading" and wait:
             self._agy_done.wait(wait)
-        if self._oc_status == "idle":  # first use; a failure is retried only on request (↻ / 다시 시도)
+        if self._oc_status == "idle":  # first use; a failure is retried only on request (↻ / 다시 시도 / a new page)
             self.refresh_models()
         if self._oc_status == "loading" and wait:
             self._oc_done.wait(wait)
@@ -413,7 +431,8 @@ class UIServer:
         return {"kinds": list(AGENT_KINDS), "claude": CLAUDE_MODELS, "opencode": self._oc,
                 "opencode_status": self._oc_status, "opencode_failed": self._oc_failed, "opencode_agents": list(self._oc_agents),
                 "opencode_agents_status": self._oc_agents_status,
-                "agy": [[i, label] for i, label in self._agy], "agy_status": self._agy_status}
+                "agy": [[i, label] for i, label in self._agy], "agy_status": self._agy_status, "agy_error": self._agy_error,
+                "installed": {k: bool(self.which(k)) for k in MODEL_KINDS}}  # never cached: installed while the page is open
 
     def templates_api(self, method: str, rest: list[str], body: Any) -> Any:
         """Team templates (templates.py): list / get / save from a saved tab / export / import / copy /
@@ -550,12 +569,17 @@ class UIServer:
             if method == "POST":
                 return self.add_project(body)
         if parts == ["models"] and method == "GET":
-            return self.models()
+            return self.models(retry=(body or {}).get("retry") == "1")
         if parts == ["models", "refresh"] and method == "POST":
-            self.refresh_models(force=True)
-            self.refresh_agents(force=True)
-            self.refresh_agy(force=True)
-            return self.models()
+            kind = (body or {}).get("kind")  # none: every list
+            if kind is not None and kind not in MODEL_KINDS:
+                raise ApiError(400, f"지원하지 않는 kind '{kind}'")
+            if kind in (None, "opencode"):
+                self.refresh_models(force=True)
+                self.refresh_agents(force=True)
+            if kind in (None, "agy"):
+                self.refresh_agy(force=True)
+            return self.models()  # claude's list is in the code: only "installed" is looked up again
         if parts == ["open"] and method == "POST":
             return self.open(body)
         if len(parts) >= 2 and parts[0] == "project":

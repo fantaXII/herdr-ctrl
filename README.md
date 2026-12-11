@@ -246,7 +246,8 @@ hctrl --list     # 등록된 프로젝트와 세션 상태
 
 **설정 화면**
 - 탭, orchestrator, 작업 agent, 쉘 창, flow를 화면에서 고칩니다.
-- 모델은 종류 → (opencode면 제공자 →) 모델 순서로 고릅니다. opencode 목록은 `opencode models`에서 가져옵니다. 이 명령은 10~20초 걸릴 수 있어 설정 화면이 뜰 때 백그라운드로 받고(그동안 "모델 목록 불러오는 중…"), 받은 목록은 하루 동안 저장해 두어 다음에는 바로 보입니다. 모델 옆 **↻**로 새로 받을 수 있고, 받지 못하면 직접 입력 칸 옆에 **[다시 시도]**가 나옵니다. 목록에 없으면 "직접 입력…"을 고릅니다.
+- 모델은 종류 → (opencode면 제공자 →) 모델 순서로 고릅니다. opencode 목록은 `opencode models`에서 가져옵니다. 이 명령은 10~20초 걸릴 수 있어 설정 화면이 뜰 때 백그라운드로 받고(그동안 "모델 목록 불러오는 중…"), 받은 목록은 하루 동안 저장해 두어 다음에는 바로 보입니다. 모델 옆 **↻**로 새로 받을 수 있습니다. 목록에 없으면 "직접 입력…"을 고릅니다.
+- 그 종류(claude·opencode·agy)의 실행 파일이 PATH에 없거나 모델 목록을 받지 못하면(opencode·agy) 모델 아래에 이유가 나옵니다. 설치·로그인한 뒤 **[다시 확인]** / **[다시 시도]**를 누르면 설정 서버를 다시 시작하지 않고 그 종류만 새로 받습니다(저장하지 않은 편집은 그대로). 화면을 새로고침해도 실패한 목록은 한 번 더 받습니다.
 - 고칠 때마다 `hctrl check`와 같은 검사가 돌고 아래에 결과가 나옵니다. 오류가 있으면 [저장] 대신 [임시 저장]이 나타납니다 (config.yaml에는 쓰지 않고 프로젝트 밖에 보관).
 - 오른쪽에 실제 창 배치(탭당 4개, 넘치면 `-2` 탭)가 미리 보입니다.
 - agent와 orchestrator 카드의 **[✎ 역할 상세 (prompt)]**로 그 멤버에게 그대로 전달되는 지시문(`roles/<이름>.md`)을 편집합니다. 버튼에 작성된 줄 수가 보이고, 변경 이력이 남습니다.
@@ -473,7 +474,7 @@ claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이
 | `readonly` (orchestrator 기본) | `--mode accept-edits --settings '{"permissions":{"allow":["command(hctrl)"],"deny":["write_file(*)"]}}'`: `hctrl` 명령은 승인 없이, 파일 쓰기는 거부, 그 밖의 쉘 명령은 승인 화면 (실측: `hctrl … | cat`처럼 다른 명령이 붙으면 그 부분에서 승인 화면) |
 | `ask` | **설정할 수 없습니다.** agy에는 모든 작업을 묻는 시작 모드가 없어 설정 검사가 오류로 막고, UI 권한 목록에도 나오지 않습니다 (작업 agent의 `readonly`도 같음) |
 
-- `model`은 `agy models`에 나오는 id입니다 (예: `gemini-4-neon-high`, `claude-sonnet-5-5-low`). UI의 모델 목록은 이 명령으로 받고, 실패하면 직접 입력합니다. `effort`는 `--effort`(`low`~`max`)로 전달됩니다. `args`에 `--mode`, `--settings`, `--model`, `--effort`, `--conversation`을 넣으면 hctrl의 값과 충돌한다고 경고합니다.
+- `model`은 `agy models`에 나오는 id입니다 (예: `gemini-4-neon-high`, `claude-sonnet-5-5-low`). UI의 모델 목록은 이 명령으로 받고, 실패하면 이유와 [다시 시도]가 나오며 직접 입력할 수 있습니다. `effort`는 `--effort`(`low`~`max`)로 전달됩니다. `args`에 `--mode`, `--settings`, `--model`, `--effort`, `--conversation`을 넣으면 hctrl의 값과 충돌한다고 경고합니다.
 - **폴더 신뢰 화면**: 처음 쓰는 폴더(worktree 포함)에서 agy는 "Do you trust the contents of this project?"를 물으며 멈춥니다. hctrl은 이 창을 대신 누르지 않습니다 (사용자 전역 신뢰 목록을 바꾸는 일입니다). `hctrl up`이 "agy가 이 폴더를 신뢰할지 묻고 있습니다 …"라고 알리면 창에서 `Yes, I trust this folder`를 고른 뒤 `hctrl restart <이름>`으로 역할을 전달하세요.
 - **역할**: agy에는 시스템 프롬프트 옵션이 없어서, 시작한 뒤 첫 지시(`[hctrl] … 파일을 읽고 …`)로 전달합니다 (claude와 달리 대화 기록에 남는 일반 메시지입니다).
 - **이어가기**: `hctrl restart`와 탭 다시 열기는 `--conversation=<id>`로 같은 대화를 이어 갑니다. 대화 id는 첫 지시를 보낸 뒤에야 herdr가 알려 주므로, 한 번도 지시하지 않은 agent는 새 대화로 시작합니다. agy가 아는 대화가 아니면(삭제됨) 새로 시작합니다.

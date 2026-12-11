@@ -215,21 +215,35 @@ def screen_limit(screen: str, tail_lines: int = 20) -> str | None:
 
 
 # ------------------------------------------------------------------ models (UI)
-def list_models(run: Callable[..., Any] = subprocess.run, timeout: float = 30.0) -> list[tuple[str, str]]:
-    """`agy models` -> [(id, label), ...] (empty when agy is missing or fails). Lines are `<id>\\t<label>`."""
+class ModelsError(Exception):
+    """`agy models` could not be run: missing, timed out, or a non-zero exit with no list."""
+
+
+def load_models(run: Callable[..., Any] = subprocess.run, timeout: float = 30.0) -> list[tuple[str, str]]:
+    """`agy models` -> [(id, label), ...]; [] when it ran but listed nothing. Lines are `<id>\\t<label>`."""
     try:
-        out = run(["agy", "models"], capture_output=True, text=True, timeout=timeout).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+        res = run(["agy", "models"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ModelsError(str(e)) from e
     got = []
-    for line in (out or "").splitlines():
+    for line in (res.stdout or "").splitlines():
         if "\t" not in line:
             continue
         mid, label = line.split("\t", 1)
         mid = mid.strip()
         if re.fullmatch(r"[\w.-]+", mid):
             got.append((mid, label.strip()))
+    if not got and getattr(res, "returncode", 0):
+        raise ModelsError(f"agy models: exit {res.returncode}")
     return got
+
+
+def list_models(run: Callable[..., Any] = subprocess.run, timeout: float = 30.0) -> list[tuple[str, str]]:
+    """load_models, with every failure as an empty list."""
+    try:
+        return load_models(run, timeout)
+    except ModelsError:
+        return []
 
 
 # ------------------------------------------------------------------ dialogs on the screen (measured on agy 1.5.25, r0010)

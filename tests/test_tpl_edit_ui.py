@@ -90,13 +90,13 @@ def test_page_has_the_editor_and_model_texts():
 def test_pending_model_selects_are_wired_like_the_normal_ones():
     """While the list loads, the shown provider/model selects still act: provider -> its first model (or keep the value
     when the list lacks it), model -> that model, 직접 입력 -> text box."""
-    js = piece("h") + piece("ocModelPlan") + piece("modelControl") + """
+    js = piece("h") + piece("ocModelPlan") + piece("modelProblem") + piece("modelNotice") + piece("modelControl") + """
 class El { constructor(t){this.tag=t;this.kids=[];this.attrs={};this.on={};}
  append(...k){this.kids.push(...k)} setAttribute(k,v){this.attrs[k]=v} addEventListener(e,f){this.on[e]=f} }
 global.Node = El; global.document = { createElement: (t) => new El(t), createTextNode: (t) => ({ text: String(t) }) };
 global.setTimeout = () => {}; const typing = new WeakSet(); const TAB_CX = { changed() {} };
 const S = { models: { claude: [], opencode: { p: ["p/a", "p/b"], q: ["q/x"] }, opencode_status: "loading" } };
-const refreshModels = () => {};
+const refreshModels = () => {}; const retrying = new Map(); const retryModels = () => {};
 const got = []; const spec = { kind: "opencode", model: "p/new" };
 const el = modelControl(spec, (v) => got.push(v));
 const [prov, model] = el.kids;

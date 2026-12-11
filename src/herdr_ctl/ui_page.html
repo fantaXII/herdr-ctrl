@@ -354,6 +354,7 @@ function toast(msg, action, sticky) {  // action: {label, fn} → a link button 
   if (sticky) { t.append(" ", h("button", { class: "link", onclick: () => t.remove() }, "닫기")); }
   document.body.append(t);
   if (!sticky) setTimeout(() => t.remove(), action ? 8000 : 4000);
+  return t;
 }
 const code = (t) => h("code", {}, t);
 const desc = (...parts) => h("p", { class: "desc" }, ...parts);
@@ -563,7 +564,7 @@ async function openProject(name) {
   $("app").replaceChildren(h("p", { class: "muted" }, "불러오는 중…"));
   try {
     const [cfg, models] = await Promise.all([api("GET", "/api/project/" + encodeURIComponent(name)),
-                                            S.models ? Promise.resolve(S.models) : api("GET", "/api/models")]);
+                                            S.models ? Promise.resolve(S.models) : api("GET", "/api/models?retry=1")]);
     setModels(models);
     if (modelsLoading(models)) pollModels();
     S.project = name; S.version = cfg.version; S.running = cfg.running; S.roles = cfg.roles || {}; S.exists = cfg.exists; S.root = cfg.root;
@@ -1887,7 +1888,29 @@ function agyModelState(spec, groups) {
   const conflict = !!(suffixEff && spec.effort && spec.effort !== suffixEff);
   return { group: null, base: "", effort: spec.effort || "", known: false, levels: suffixEff ? [] : EFFORTS, conflict };
 }
-function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
+// why a kind has no (usable) model list: "missing" | "empty" | "failed" | null. A response without the newer
+// fields counts as installed.
+function modelProblem(m, kind) {
+  if (m.installed && m.installed[kind] === false) return "missing";
+  if (kind === "agy" && m.agy_status === "failed") return m.agy_error === "empty" ? "empty" : "failed";
+  if (kind === "opencode" && m.opencode_status === "failed" && !Object.keys(m.opencode || {}).length) return "failed";
+  return null;
+}
+// the one line under a model control: what is wrong and a button that asks again, or "loading" while there is no list
+function modelNotice(kind) {
+  const m = S.models, problem = modelProblem(m, kind);
+  if (!problem) {
+    const loading = (kind === "agy" && m.agy_status === "loading" && !(m.agy || []).length)
+      || (kind === "opencode" && m.opencode_status === "loading" && !Object.keys(m.opencode || {}).length);
+    return loading ? h("span", { class: "muted small" }, "모델 목록 불러오는 중…") : null;
+  }
+  const text = problem === "missing" ? [kind + "가 설치되어 있지 않습니다 (PATH에서 찾을 수 없음). 설치한 뒤 다시 확인하세요."]
+    : problem === "empty" ? ["agy 모델 목록이 비어 있습니다. agy에 로그인되어 있는지 확인하세요."]
+    : [kind + " 모델 목록을 불러오지 못했습니다. 터미널에서 ", code(kind + " models"), "가 되는지 확인하세요."];
+  return h("div", { class: "small", style: "color:var(--warn)" }, "⚠ ", ...text, " ",
+    h("button", { class: "link", disabled: retrying.has(kind), onclick: () => retryModels(kind) }, problem === "missing" ? "다시 확인" : "다시 시도"));
+}
+function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)", notices = true) {
   const kind = spec.kind || "claude";
   const value = spec.model || "";
   const providers = S.models.opencode || {};
@@ -1899,30 +1922,32 @@ function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
       withList ? h("button", { class: "link", onclick: toList }, "목록") : null);
   };
   const pick = (v) => { if (v === "__custom") { typing.add(spec); cx.changed(); } else onChange(v || undefined); };
+  const problem = modelProblem(S.models, kind);
+  const notice = notices ? modelNotice(kind) : null;  // not on the fallback control: the model's already says it
+  const noted = (control) => notice ? h("div", {}, control, notice) : control;
   if (kind === "claude") {
     const known = S.models.claude;
-    if (typing.has(spec) || (value && !known.includes(value))) return textBox("opus / 전체 모델 ID", true);
-    return h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
+    if (typing.has(spec) || (value && !known.includes(value))) return noted(textBox("opus / 전체 모델 ID", true));
+    return noted(h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
       h("option", { value: "" }, none),
       known.map((m) => h("option", { value: m, selected: m === value }, m)),
-      h("option", { value: "__custom" }, "직접 입력…"));
+      h("option", { value: "__custom" }, "직접 입력…")));
   }
   if (kind === "opencode") {
     const prov = value.includes("/") ? value.split("/")[0] : "";
     const listed = prov && providers[prov] && providers[prov].includes(value);
     const any = Object.keys(providers).length > 0;
     const st = S.models.opencode_status;
-    const reload = h("button", { class: "link", title: "opencode models를 다시 실행해 목록을 새로 받습니다 (10~20초)", onclick: refreshModels }, "↻");
-    const note = st === "loading" ? h("span", { class: "muted small" }, "모델 목록 불러오는 중…")
-      : st === "failed" && !any ? h("button", { class: "link", onclick: refreshModels,
-          title: "opencode models가 실패했거나 너무 오래 걸렸습니다" }, "목록을 불러오지 못했습니다 · 다시 시도") : null;
+    const reload = h("button", { class: "link", title: "opencode models를 다시 실행해 목록을 새로 받습니다 (10~20초)",
+      disabled: retrying.has("opencode"), onclick: () => retryModels("opencode") }, "↻");
+    const busy = st === "loading" && problem !== "missing" ? h("span", { class: "muted small" }, "모델 목록 불러오는 중…") : null;
     const plan = ocModelPlan({ value, listed, typing: typing.has(spec), status: st, fresh: !!S.modelsFresh, autoStarted: !!S.modelsAutoStarted, autoDone: !!S.modelsAutoDone,
       failed: !!S.models.opencode_failed, hasProvider: !!prov });
-    if (plan.auto) { S.modelsAutoStarted = true; setTimeout(refreshModels, 0); }  // once per page
+    if (plan.auto) { S.modelsAutoStarted = true; setTimeout(() => refreshModels("opencode"), 0); }  // once per page
     if (plan.pending && prov) {  // keep showing the configured model while the list is (re)loading
       const names = Object.keys(providers).includes(prov) ? Object.keys(providers) : [...Object.keys(providers), prov];
       const ms = providers[prov] || [];
-      return h("div", { class: "row" },
+      return noted(h("div", { class: "row" },
         h("select", { "aria-label": "제공자", onchange: (e) => {
           const p = e.target.value; pick(p === "__custom" ? p : p === "" ? "" : providers[p] ? providers[p][0] : value); } },
           h("option", { value: "" }, none),
@@ -1930,14 +1955,16 @@ function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
           h("option", { value: "__custom" }, "직접 입력…")),
         h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
           (ms.includes(value) ? ms : [...ms, value]).map((m) => h("option", { value: m, selected: m === value }, m.slice(prov.length + 1)))),
-        h("span", { class: "muted small" }, "⟳ 모델 목록 불러오는 중…"));
+        problem === "missing" ? null : h("span", { class: "muted small" }, "⟳ 모델 목록 불러오는 중…")));
     }
     if (!any || typing.has(spec) || (value && !listed)) {
       const box = textBox("제공자/모델", any);
-      const warn = plan.warn ? h("span", { class: "small", style: "color:var(--err)" },
+      // a missing CLI / no list at all is already told by the notice: no second line about the same failure
+      const warn = plan.warn && !(problem && (plan.failed || !any)) ? h("span", { class: "small", style: "color:var(--err)" },
         plan.failed ? "⚠ 모델 목록을 새로 받지 못해 확인할 수 없습니다 (opencode models 실패 또는 일부만 출력) · " : "⚠ 목록에 없는 모델",
-        plan.failed ? h("button", { class: "link", onclick: refreshModels }, "다시 시도") : null) : null;
-      return note || warn ? h("div", {}, box, note, warn) : box;
+        plan.failed ? h("button", { class: "link", disabled: retrying.has("opencode"), onclick: () => retryModels("opencode") }, "다시 시도") : null) : null;
+      const under = notice || (notices ? busy : null);
+      return under || warn ? h("div", {}, box, under, warn) : box;
     }
     const provSel = h("select", { "aria-label": "제공자", onchange: (e) => {
       const p = e.target.value; pick(p === "__custom" ? p : p ? providers[p][0] : ""); } },
@@ -1946,17 +1973,13 @@ function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
       h("option", { value: "__custom" }, "직접 입력…"));
     const modelSel = prov ? h("select", { "aria-label": "모델", onchange: (e) => pick(e.target.value) },
       providers[prov].map((m) => h("option", { value: m, selected: m === value }, m.slice(prov.length + 1)))) : null;
-    return h("div", { class: "row" }, provSel, modelSel, st === "loading" ? note : reload);
+    return noted(h("div", { class: "row" }, provSel, modelSel, st === "loading" ? busy : reload));
   }
   if (kind === "agy") {
     const groups = agyModelGroups(S.models.agy || []);  // grouped by base model from `agy models`
     const st = agyModelState(spec, groups);
-    if (!groups.length || typing.has(spec) || (value && !st.known)) {
-      const loading = S.models.agy_status === "loading" && !groups.length;
-      const box = textBox("agy 모델 ID (agy models)", groups.length > 0);
-      return loading ? h("div", {}, box, h("span", { class: "muted small" }, "모델 목록 불러오는 중…")) : box;
-    }
-    return h("select", { "aria-label": "모델", onchange: (e) => {
+    if (!groups.length || typing.has(spec) || (value && !st.known)) return noted(textBox("agy 모델 ID (agy models)", groups.length > 0));
+    return noted(h("select", { "aria-label": "모델", onchange: (e) => {
         const v = e.target.value;
         if (v === "__custom") { typing.add(spec); cx.changed(); return; }
         if (!v) { onChange(undefined); return; }
@@ -1971,7 +1994,7 @@ function modelControl(spec, onChange, cx = TAB_CX, none = "(기본)") {
       } },
       h("option", { value: "" }, none),
       groups.map((g) => h("option", { value: g.base, selected: g.base === st.base, title: g.base }, g.label)),
-      h("option", { value: "__custom" }, "직접 입력…"));
+      h("option", { value: "__custom" }, "직접 입력…")));
   }
   return textBox("모델 (선택)", false);
 }
@@ -2001,7 +2024,7 @@ function fallbackHelp(spec, orch) {
 }
 function fallbackControl(spec, cx = TAB_CX, orch = false) {
   const set = (v) => { if (v === undefined) delete spec.fallback_model; else spec.fallback_model = v; cx.changed(); };
-  return h("div", {}, modelControl(fbSpec(spec), set, cx, "(사용 안 함)"), h("div", { class: "muted small" }, fallbackHelp(spec, orch)));
+  return h("div", {}, modelControl(fbSpec(spec), set, cx, "(사용 안 함)", false), h("div", { class: "muted small" }, fallbackHelp(spec, orch)));
 }
 // kinds that take --effort
 function hasEffort(spec) { return ["claude", "agy"].includes(spec.kind || "claude"); }
@@ -2069,19 +2092,21 @@ function pollModels() {
     try { m = await api("GET", "/api/models"); } catch (e) { pollModels(); return; }  // only a failed request is retried
     const was = JSON.stringify(S.models);
     setModels(m);
-    try { if ((S.data || EDIT) && JSON.stringify(m) !== was) rerenderModels(); }
+    try { if ((S.data || EDIT) && JSON.stringify(m) !== was) rerenderModels(); settleRetries(); }
     catch (e) { console.error("모델 목록 화면 갱신 실패", e); }  // a drawing error must not look like "still loading"
     if (modelsLoading(m)) pollModels();
   }, 2000);
 }
 function setModels(m) {  // a list that finished loading while this page watched is a fresh one
   if (S.models && S.models.opencode_status === "loading" && m.opencode_status !== "loading") S.modelsFresh = true;
+  const installed = S.models && JSON.stringify(S.models.installed) !== JSON.stringify(m.installed);
   S.models = m;
+  if (installed && S.data) runCheck();  // the "not in PATH" marks beside 종류 (the unsaved data is what is checked)
 }
 async function loadModels(tries = 0) {  // page start, whatever screen comes first
   if (S.models) return;
   let m;
-  try { m = await api("GET", "/api/models"); }
+  try { m = await api("GET", "/api/models?retry=1"); }  // a new page: lists that failed are loaded once more
   catch (e) { if (tries < 3) setTimeout(() => loadModels(tries + 1), 3000); return; }  // the project screen asks again too
   if (S.models) return;  // the project screen got there first
   setModels(m);
@@ -2091,13 +2116,42 @@ async function loadModels(tries = 0) {  // page start, whatever screen comes fir
 function rerenderModels() {
   if (EDIT && $("tplEditDialog").open) editRedraw(EDIT); else if (S.data) rerenderKeepFocus();
 }
-async function refreshModels() {
+async function refreshModels(kind) {  // that kind only; true when the server answered
   try {
-    S.models = await api("POST", "/api/models/refresh", {});
-    if (S.models.opencode_status !== "loading") S.modelsFresh = true;  // forced and already done
+    setModels(await api("POST", "/api/models/refresh", { kind }));
+    if (kind === "opencode" && S.models.opencode_status !== "loading") S.modelsFresh = true;  // forced and already done
     rerenderModels();
     if (modelsLoading(S.models)) pollModels();
-  } catch (e) { S.modelsAutoDone = true; toast("모델 목록 요청 실패: " + e.message); }  // no list to wait for: show the warning
+    return true;
+  } catch (e) {
+    if (kind === "opencode") S.modelsAutoDone = true;  // no list to wait for: show the warning
+    toast("모델 목록 요청 실패: " + e.message);
+    return false;
+  }
+}
+// the 다시 확인 / 다시 시도 / ↻ buttons. kind → has the POST been answered; a kind in here has its buttons disabled
+const retrying = new Map();
+async function retryModels(kind) {
+  if (retrying.has(kind)) return;
+  retrying.set(kind, false);
+  rerenderModels();
+  if (await refreshModels(kind)) { retrying.set(kind, true); settleRetries(); }
+  else { retrying.delete(kind); rerenderModels(); }
+}
+function settleRetries() {  // called again by the polling while a list is still loading
+  const m = S.models;
+  for (const [kind, answered] of retrying) {
+    const loading = kind === "agy" ? m.agy_status === "loading"
+      : kind === "opencode" && (m.opencode_status === "loading" || m.opencode_agents_status === "loading");
+    if (!answered || loading) continue;
+    retrying.delete(kind);
+    rerenderModels();
+    const problem = modelProblem(m, kind) || (kind === "opencode" && m.opencode_failed ? "failed" : null);
+    if (!problem) continue;  // fixed: the screen shows it
+    const t = toast(problem === "missing" ? kind + "를 아직 PATH에서 찾을 수 없습니다"
+      : problem === "empty" ? "agy 모델 목록이 여전히 비어 있습니다" : kind + " 모델 목록을 여전히 불러오지 못했습니다");
+    if (EDIT && $("tplEditDialog").open) $("tplEditDialog").append(t);  // a modal window covers the page's toasts
+  }
 }
 function setModel(spec, v) {
   if (v === undefined) delete spec.model; else spec.model = v;

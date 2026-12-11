@@ -496,7 +496,7 @@ from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
 PAGE_JS = "".join(piece(n) for n in (
     "PERMS", "permModes", "permKind", "PERM_HELP", "AGY_PERM_HELP", "permHelp", "permSelect",
     "EFFORTS", "EFFORT_HELP", "effortHelp", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
-    "agyModelGroups", "agyModelState", "hasEffort", "modelControl", "effortControl", "kindSelect", "tabCx",
+    "agyModelGroups", "agyModelState", "hasEffort", "modelProblem", "modelNotice", "modelControl", "effortControl", "kindSelect", "tabCx",
 )) + FAKE + \
     "const typing = new Set(); const TAB_CX = { changed() {} }; " \
     "const markFor = () => null; const roleButton = () => null; " \
