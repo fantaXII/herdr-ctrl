@@ -47,7 +47,7 @@ def test_init_defaults_produce_valid_config(tmp_path, capsys):
     assert list(w1["shells"]) == ["build"]
     w2 = data["tabs"]["work2"]
     assert list(w2["agents"]) == ["coder2", "tester2"] and list(w2["shells"]) == ["build2"]
-    assert list(data["flows"]) == ["build-review-work1"]
+    assert list(data["flows"]) == ["work1-loop"]
     cfg, issues = check_file(p.config_path, which=always_found)
     assert cfg is not None
     assert ".herdr-flow/runs/" in (root / ".gitignore").read_text()

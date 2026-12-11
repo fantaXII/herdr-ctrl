@@ -754,7 +754,11 @@ def cmd_loop(args) -> int:
     from . import loopcmd
     words = list(args.words)
     if words[:1] == ["add"]:
-        raise Fail("hctrl loop add는 아직 없습니다 (이름이 'add'인 탭은 hctrl loop --tab add)")
+        return cmd_loop_add(args, words[1:])
+    given = [f for f, v in zip(("--steps", "--judge", "--fail-to", "--run", "--rounds", "--name"),
+                               (args.steps, args.judge, args.fail_to, args.test_cmd, args.rounds, args.name)) if v is not None]
+    if given:
+        raise Fail(f"{', '.join(given)}는 hctrl loop add에서만 씁니다")
     if len(words) > 1 or (words and args.tab):
         raise Fail("탭은 하나만 지정합니다: hctrl loop <탭>")
     name = args.tab or (words[0] if words else None)
@@ -776,9 +780,150 @@ def cmd_loop(args) -> int:
         rec = loopcmd.continue_loop(ctx, actor, tab, args.cont, same_folder=args.same_folder, confirm=_confirm_for(actor))
     else:
         loopcmd.closed_refusal(tab, "이 loop")
+        if not args.flow and not loopcmd.loop_flows(ctx.cfg, tab):
+            _offer_loop(ctx, actor, tab, args)
+            tab = ctx.cfg.tab(tab.name)
         rec = loopcmd.start(ctx, actor, ctx.cfg.flows[_choose_flow(ctx, actor, tab, args.flow)],
                             same_folder=args.same_folder, confirm=_confirm_for(actor))
     return _finish(ctx, rec, args.detach)
+
+
+def _ask_text(prompt: str) -> str:
+    return input(prompt).strip()  # not lowercased: a command
+
+
+def _add_usage(tab: str) -> str:
+    return (f'hctrl loop add {tab} --steps <a,b,c> --judge <합격 판정> --fail-to <불합격이면 돌려보낼 agent> '
+            '[--run "<테스트 명령>"] [--rounds N] [--name 이름]')
+
+
+def _offer_loop(ctx, actor, tab, args) -> None:
+    """`hctrl loop <tab>` on a tab without a loop: a person may add one now; nobody else can be asked."""
+    confirm = _confirm_for(actor)
+    missing = (f"탭 '{tab.name}'에 loop flow가 없습니다 (loop flow: 판정할 단계에 `fail_to`가 있는 flow). "
+               f"추가: {_add_usage(tab.name)}")
+    if confirm is None or not confirm(f"탭 '{tab.name}'에 loop flow가 없습니다. 이 탭에 loop를 추가할까요? [y/N] > "):
+        raise Fail(missing)
+    _add_loop(ctx, actor, tab, args, running=True)
+
+
+def cmd_loop_add(args, words: list[str]) -> int:
+    if len(words) > 1 or (words and args.tab):
+        raise Fail("탭은 하나만 지정합니다: hctrl loop add <탭>")
+    extra = [f for f, v in (("--flow", args.flow), ("--continue", args.cont is not None), ("--detach", args.detach),
+                            ("--same-folder", args.same_folder)) if v]
+    if extra:
+        raise Fail(f"{', '.join(extra)}는 hctrl loop add에서 쓰지 않습니다 (이름은 --name)")
+    name = args.tab or (words[0] if words else None)
+    ctx = load_ctx(args)
+    actor = current_actor(ctx)
+    check_scope(ctx, actor, [])  # work agents may not
+    if name is None:
+        raise Fail(f"탭을 지정하세요: hctrl loop add <탭> (탭: {', '.join(t.name for t in ctx.cfg.open_tabs) or '-'})")
+    tab = ctx.cfg.tab(name)
+    if tab is None:
+        raise Fail(f"탭 '{name}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
+    if actor.kind == "orch" and (actor.tab or "").lower() != tab.name.lower():
+        raise ScopeError(f"orchestrator는 자기 탭('{actor.tab}')에만 loop를 추가할 수 있습니다")
+    from . import loopcmd
+    loopcmd.closed_refusal(tab, "이 loop")
+    _add_loop(ctx, actor, tab, args)  # no instruction budget: nothing is sent to anyone
+    return 0
+
+
+def _add_loop(ctx, actor, tab, args, running: bool = False) -> str:
+    """Ask what is missing (a person at a terminal only), show the draft, write config.yaml. `running`: the caller goes
+    on to run it."""
+    from . import loopgen
+    from .loopcmd import loop_flows
+    from .roles import effective_role
+    from .tabops import _edit_config, _tab_key
+    interactive = _confirm_for(actor) is not None
+    agents = [m.name for m in tab.agents]
+    shells = [m.name for m in tab.shells]
+    members = agents + shells
+    steps = None if args.steps is None else [s.strip() for s in args.steps.split(",") if s.strip()]
+    judge, back, run = args.judge, args.fail_to, args.test_cmd
+    who = f"agent: {', '.join(agents) or '-'} / 쉘: {', '.join(shells) or '-'}"
+    if not agents:
+        raise Fail(f"탭 '{tab.name}'에 agent가 없어 loop를 만들 수 없습니다. {loopgen.ADD_HINT}")
+    if not interactive:
+        missing = [text for text, value in (("--steps (일하는 순서)", steps), ("--judge (합격 판정)", judge),
+                                            ("--fail-to (불합격이면 돌려보낼 agent)", back)) if not value]
+        if judge in shells and not run:
+            missing.append("--run (판정 쉘이 실행할 테스트 명령)")
+        if missing:
+            raise Fail(f"loop를 추가하지 않았습니다. 정해지지 않은 것: {', '.join(missing)}\n  {who}\n"
+                       f"  사용자에게 확인한 뒤 모두 지정하세요: {_add_usage(tab.name)}")
+    elif not (steps and judge and back and (run or judge not in shells)):
+        print(f"탭 '{tab.name}'의 멤버:")
+        for i, m in enumerate(tab.agents + tab.shells, 1):
+            note = "쉘" if m.type == "shell" else effective_role(ctx.project, m)[0] or "agent"
+            print(f"  {i}) {m.name} ({note})")
+
+        def pick(answer: str) -> str:
+            return members[int(answer) - 1] if answer.isdigit() and 1 <= int(answer) <= len(members) else answer
+
+        def number(names: list[str]) -> str:
+            return ",".join(str(members.index(n) + 1) for n in names if n in members)
+
+        if not steps:
+            answer = _ask_text(f"일하는 순서 (번호를 쉼표로, Enter={number(agents)}) > ")
+            steps = [pick(a.strip()) for a in answer.split(",") if a.strip()] or agents
+        if not judge:
+            default = next((s for s in reversed(steps) if s in agents), agents[-1])
+            judge = pick(_ask_text(f"합격 판정 (번호, Enter={number([default])}) > ")) or default
+        if judge in shells and not run:
+            run = _ask_text("판정 쉘이 실행할 테스트 명령 > ")
+        if not back:
+            at = len(steps) - 1 - steps[::-1].index(judge) if judge in steps else len(steps)
+            before = [s for s in steps[:at] if s in agents]
+            default = before[-1] if before else ""
+            hint = f", Enter={number([default])}" if default else ""
+            back = pick(_ask_text(f"불합격이면 돌려보낼 agent (번호{hint}) > ")) or default
+    roles = {m.name: effective_role(ctx.project, m)[0] for m in tab.agents}
+    answers = {"steps": steps, "judge": judge, "fail_to": back, "run": run, "rounds": args.rounds, "name": args.name,
+               "roles": roles}
+    name, flow = loopgen.build_flow(ctx.cfg.raw, _tab_key(ctx.cfg.raw, tab.name), **answers)
+    comments = "config.yaml을 새로 쓰므로 직접 적어 둔 주석은 사라집니다"
+    print("\n".join(loopgen.describe(name, flow)))
+    if interactive and not _confirm_for(actor)(f"{comments}. 이대로 추가할까요? [y/N] > "):
+        raise Fail("추가하지 않았습니다")
+    added = []
+
+    def change(data):
+        made, new = loopgen.build_flow(data, _tab_key(data, tab.name), **answers)  # against the file as it is now
+        if not data.get("flows"):
+            data["flows"] = {}
+        data["flows"][made] = new
+        added.append(made)
+    _edit_config(ctx, change)
+    name = added[0]
+    print(f"✔ flow '{name}'을 {ctx.project.config_path}에 추가했습니다" + ("" if interactive else f" ({comments})"))
+    if not running:
+        several = f" --flow {name}" if len(loop_flows(ctx.cfg, ctx.cfg.tab(tab.name))) > 1 else ""
+        print(f"실행: {loopgen.task_file(tab.name)}에 목표와 `## 완료 기준`을 쓴 뒤 hctrl loop {tab.name}{several}")
+    _tell_orchestrator(ctx, actor, tab.name)
+    return name
+
+
+def _tell_orchestrator(ctx, actor, tab_name: str) -> None:
+    """Write the orchestrator's rules with the new flow. No prompt is slipped into its conversation: it is told to read
+    them by this output (when it ran the command itself) or by the person (`hctrl role <orch> --apply`)."""
+    from .up import brief_for, seal_brief
+    tab = ctx.cfg.tab(tab_name)
+    if tab.orchestrator is None:
+        return
+    try:
+        seal_brief(ctx, tab.orchestrator)
+        rules = brief_for(ctx, tab.orchestrator)
+    except (OSError, RuntimeError) as e:
+        print(f"orchestrator 규칙 파일을 다시 쓰지 못했습니다: {e}")
+        return
+    if actor.kind == "orch":
+        print(f"규칙 파일이 바뀌었습니다. 다시 읽으세요: {rules}")
+    else:
+        print(f"실행 중인 orchestrator에게 알리기: hctrl role {tab.orchestrator.name} --apply (규칙 파일: {rules})")
 
 
 def _choose_flow(ctx, actor, tab, wanted: str | None) -> str:
@@ -789,9 +934,6 @@ def _choose_flow(ctx, actor, tab, wanted: str | None) -> str:
         if wanted not in found:
             raise Fail(f"'{wanted}'은 탭 '{tab.name}'의 loop flow가 아닙니다 (loop flow: {', '.join(found) or '-'})")
         return wanted
-    if not found:
-        raise Fail(f"탭 '{tab.name}'에 loop flow가 없습니다. config.yaml의 그 탭 flow에서 판정할 단계에 `fail_to: <되돌아갈 agent>`를 "
-                   "적으세요 (hctrl check로 확인)")
     if len(found) == 1:
         return found[0]
     listing = "\n".join(f"  {i}) {n}: " + " → ".join(s.target for s in ctx.cfg.flows[n].steps) for i, n in enumerate(found, 1))
@@ -1424,6 +1566,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--continue", dest="cont", metavar="의견", help="회차 초과로 끝난 loop를 의견과 함께 더 돌림")
     s.add_argument("--detach", action="store_true")
     s.add_argument("--same-folder", action="store_true", help="다른 탭의 loop와 작업 폴더가 겹쳐도 시작")
+    s.add_argument("--steps", help="add: 일하는 순서 (a,b,c)")
+    s.add_argument("--judge", help="add: 합격 판정 (agent 또는 쉘)")
+    s.add_argument("--fail-to", help="add: 불합격이면 돌려보낼 agent")
+    s.add_argument("--run", dest="test_cmd", help="add: 판정 쉘의 테스트 명령")
+    s.add_argument("--rounds", type=int, help="add: 최대 회차 (기본 3)")
+    s.add_argument("--name", help="add: flow 이름 (기본 <탭>-loop)")
     s = sub.add_parser("send", help="agent 하나에 지시")
     s.add_argument("agent")
     s.add_argument("text")

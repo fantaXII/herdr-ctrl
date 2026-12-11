@@ -176,12 +176,12 @@ def test_init_reask_deletes_only_generated_flow(tmp_path):
     # an existing flow whose name merely ends with the new tab's name must survive the re-ask
     text = SAMPLE + "  review-z:\n    steps:\n      - shell: xbuild\n        run: echo\n"
     p = make_project(tmp_path, text)
-    answers = ["Z", "n", "0", "n", "y",                         # empty tab Z -> error; default flow
+    answers = ["Z", "n", "0", "n",                              # empty tab Z -> error; nothing to loop
                "y",                                             # re-ask the new tab
-               "", "n", "1", "z1", "claude", "리뷰", "n", "y"]   # default name [Z], flow yes
+               "", "n", "2", "z1", "claude", "리뷰", "z2", "claude", "리뷰", "n", "y"]  # default name [Z], flow yes
     assert run_init(p, scripted(answers), add_tab="Z", which=always_found)
     data = yaml.safe_load(p.config_path.read_text())
-    assert "review-z" in data["flows"] and "build-review-z" in data["flows"]
+    assert "review-z" in data["flows"] and "z-loop" in data["flows"]
     assert set(data["tabs"]) == {"X", "Y", "Z"}
 
 

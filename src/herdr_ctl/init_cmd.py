@@ -7,6 +7,7 @@ from typing import Callable
 
 import yaml
 
+from . import loopgen
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, NAME_RE, TAB_RE, check_data,
                      format_issues, next_tab_id, str_keys, unique_name)
 from .herdr import AGENT_KINDS
@@ -82,29 +83,31 @@ def ask_tab(ask: Ask, existing: set[str], used_names: set[str], default: str | N
         a["role"] = role
         agents[aname] = a
     tab["agents"] = agents
-    build = None
+    test = None
     if _yes(ask, "빌드/테스트용 쉘 창을 추가할까요?", True):
         sname = _q(ask, "  쉘 이름", unique_name(DEFAULT_SHELL_NAME, used_names),
                    lambda a: None if NAME_RE.match(a) and a not in used_names else "소문자 시작, 중복 불가")
         used_names.add(sname)
-        build = _q(ask, "  빌드 명령 (flow용)", "npm run build")
+        test = _q(ask, "  테스트 명령 (비우면 tester가 판정)")
         tab["shells"] = {sname: {}}
-    tab["_build"] = (list(tab.get("shells", {}) or [None])[0], build)
+    tab["_test"] = (list(tab.get("shells", {}) or [None])[0], test)
     return name, tab
 
 
-def default_flow(tab_name: str, tab: dict) -> dict | None:
+def default_flow(tab_name: str, tab: dict, flows: dict | None = None) -> dict | None:
+    """The loop flow a new tab starts with. With a test command and a shell the command judges and a FAIL goes back to
+    the first agent; else the last agent judges and a FAIL goes back to the one before it. None: nothing to loop."""
     agents = list(tab["agents"])
-    shell, build = tab["_build"]
-    if not agents:
+    shell, test = tab["_test"]
+    if shell and test and agents:
+        order, judge, back = [*agents, shell], shell, agents[0]
+    elif len(agents) > 1:
+        order, judge, back, test = agents, agents[-1], agents[-2], None
+    else:
         return None
-    steps = [{"agent": agents[0], "prompt": "요청된 기능을 구현하세요. 결과 요약을 {out} 에 쓰세요."}]
-    if len(agents) > 1:
-        steps.append({"agent": agents[1], "prompt": "{prev} 를 읽고 테스트를 추가하세요. 요약은 {out}"})
-    if shell and build:
-        steps.append({"shell": shell, "run": build, "on_fail": "continue"})
-    steps.append({"agent": agents[0], "prompt": "{prev} 를 검토하고 문제가 있으면 수정하세요. 요약은 {out}"})
-    return {f"build-review-{tab_name.lower()}": {"steps": steps}}
+    data = {**build_config("session", {tab_name: tab}, {}), "flows": flows or {}}
+    name, flow = loopgen.build_flow(data, tab_name, order, judge, back, run=test)
+    return {name: flow}
 
 
 def build_config(session: str, tabs: dict[str, dict], flows: dict) -> dict:
@@ -165,15 +168,15 @@ def run_init(project: Project, ask: Ask = input, add_tab: str | None = None, whi
     def add_one(default: str | None, flow_prompt: str) -> None:
         name, tab = ask_tab(ask, set(tabs), used_names(), default)
         new_flows[name] = []
-        if _yes(ask, flow_prompt, True):
-            gen = default_flow(name, tab) or {}
+        gen = default_flow(name, tab, flows)
+        if gen and _yes(ask, flow_prompt, True):
             flows.update(gen)
             new_flows[name] = list(gen)
         tabs[name] = tab
 
     first_default = add_tab or None
     while True:
-        add_one(first_default, "기본 flow(구현→테스트→빌드→검토)를 만들까요?")
+        add_one(first_default, "기본 loop flow(통과할 때까지 반복)를 만들까요?")
         first_default = None
         if add_tab is not None or not _yes(ask, "탭을 더 추가할까요?", False):
             break
@@ -188,6 +191,9 @@ def run_init(project: Project, ask: Ask = input, add_tab: str | None = None, whi
         for i in issues:
             print("  " + str(i))
         if not errors:
+            for tab_name, made in new_flows.items():
+                for fname in made:
+                    print(f"loop '{fname}' 실행: {loopgen.task_file(tab_name)}에 목표와 `## 완료 기준`을 쓴 뒤 hctrl loop {tab_name}")
             return True
 
         def owner(i) -> str | None:
@@ -209,7 +215,7 @@ def run_init(project: Project, ask: Ask = input, add_tab: str | None = None, whi
             for fname in new_flows.pop(bt):
                 flows.pop(fname, None)
             print(f"--- 탭 {bt} 다시 입력 ---")
-            add_one(bt, "기본 flow를 만들까요?")
+            add_one(bt, "기본 loop flow를 만들까요?")
 
 
 def run_init_template(project: Project, name: str, ask: Ask = input, which=None) -> bool:

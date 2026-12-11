@@ -177,7 +177,7 @@ def test_several_loop_flows_are_never_guessed(cx, hctrl, monkeypatch):
 
 
 def test_command_words(cx, hctrl):
-    for argv, word in ((("loop", "add"), "아직 없습니다"), (("loop", "--tab", "add"), "탭 'add'이 설정에 없습니다"),
+    for argv, word in ((("loop", "add"), "탭을 지정"), (("loop", "--tab", "add"), "탭 'add'이 설정에 없습니다"),
                        (("loop",), "탭을 지정"), (("loop", "Dev", "--flow", "doc-loop"), "loop flow가 아닙니다"),
                        (("loop", "Dev", "Docs"), "하나만")):
         code, _, err = hctrl(*argv)
@@ -429,7 +429,9 @@ def test_killed_during_the_baseline_runs_that_command_again_on_resume(cx, hctrl,
     assert code == 130
     rec = last(cx)
     assert rec["baseline"]["status"] == "running" and rec["baseline"]["current"] == 1 and rec["baseline"]["steps"] == {}
-    assert not prompts(cx, "coder")  # nothing was sent to the agent (its step status: see the 결정 필요 note)
+    assert not prompts(cx, "coder") and [s["status"] for s in rec["steps"]] == ["pending", "pending"]  # nothing was sent
+    assert rec["status"] == "failed" and "테스트 기준선 (build) 실행 중에 예기치 않은 오류: KeyboardInterrupt" in rec["error"]
+    assert any(rec["error"] in line for line in R.summary(rec))
     monkeypatch.setattr(cx.h, "pane_run", pane_run)
     before = len([c for c in commands(cx) if "/baseline/" in c])
     code, out, err = hctrl("resume", rec["id"])
@@ -452,7 +454,8 @@ def test_stop_during_the_baseline(cx, hctrl, monkeypatch):
     hctrl("loop", "Dev", "--flow", "sh-loop")
     rec = last(cx)
     assert rec["status"] == "stopped" and not prompts(cx, "coder") and not rec["verdicts"]
-    assert rec["baseline"]["status"] != "done"
+    assert rec["baseline"]["status"] != "done" and {s["status"] for s in rec["steps"]} == {"pending"}
+    assert rec["error"] == "테스트 기준선 (build) 실행 중에 중지했습니다"
 
 
 # ----------------------------------------------------------------- permissions and budget

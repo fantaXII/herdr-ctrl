@@ -253,7 +253,7 @@ def test_builtin_flows_only_read_what_exists():
 
 def test_instantiate_moves_the_team_work_folder():
     tab, flows, texts = T.instantiate(T.load("dev-team"), "web")
-    assert ".herdr-flow/work/web/task.md" in flows["dev"]["steps"][0]["prompt"]
+    assert ".herdr-flow/work/web/task.md" in flows["dev-loop"]["steps"][0]["prompt"]
     assert ".herdr-flow/work/web/" in texts["web-orch"] and "work/dev-team/" not in texts["coder"]
 
 

@@ -29,10 +29,11 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import roles as roles_mod
 from . import progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
-                     load_yaml, parse_agent_list, parse_yaml)
+                     load_yaml, orch_name, parse_agent_list, parse_yaml)
 from .herdr import AGENT_KINDS, Herdr, HerdrError
 from .project import Project, _expand, find_project, load_registry, register
 from .state import LockBusy, State, config_lock, digest
+from .templates import work_path_fix
 
 COOKIE = "hctrl_ui"
 MAX_BODY = 1 << 20
@@ -461,7 +462,7 @@ class UIServer:
                 if project is None:
                     raise ApiError(400, "저장할 탭의 프로젝트를 지정하세요")
                 try:
-                    path = T.save(name, T.build(project, tab), {"project": project.name, "tab": tab},
+                    path = T.save(name, T.build(project, tab, name), {"project": project.name, "tab": tab},
                                   overwrite=bool(body.get("overwrite")),
                                   description=str(body.get("description") or ""), scope=sc, project=project)
                 except FileExistsError:
@@ -777,8 +778,15 @@ class UIServer:
         tabs = data.get("tabs") if isinstance(data, dict) else None
         renames = {o: n for o, n in renames.items() if o != n and isinstance(tabs, dict) and n in tabs}
         moved: list[str] = []
+        paths: list = []  # step texts this save rewrote: the page takes them over
         if renames and current is not None:
-            from .tabrename import RenameError, rename_tabs
+            from .tabrename import RenameError, move_work_in_data, rename_tabs
+            for old, new in renames.items():
+                paths += move_work_in_data(data, old, new)
+                tab = tabs.get(new) or {}
+                mine = {*(tab.get("agents") or {}), orch_name(new)}
+                fix = work_path_fix(old, new)
+                role_texts = {k: fix(v) if k in mine else v for k, v in role_texts.items()}
             old_data, _ = load_yaml(project.config_path)
             session = old_data.get("session") if isinstance(old_data, dict) else None
             live = bool(session) and session in self.running_sessions()
@@ -804,7 +812,8 @@ class UIServer:
         kept: list[str] = []
         copied = self.copy_roles(project, old_cfg, copies, kept) + self.write_role_texts(project, role_texts, kept)
         return {"version": written[0], "issues": issues, "renamed": renamed,
-                "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project)}
+                "copied": copied, "role_kept": kept, "followed": followed, "roles": self.role_summary(project),
+                "paths": paths}
 
     def sync_start_modes(self, project: Project) -> None:
         """The UI runs as the user: a saved "start mode" reaches the runtime mode file at once (only while

@@ -777,6 +777,7 @@ async function save() {
     const sent = clone(S.data);
     const res = await api("PUT", "/api/project/" + encodeURIComponent(S.project) + "/config", { data: forSave(sent), version: S.version, renames: tabRenames(), copies: S.copies || {}, role_texts: S.roleTexts || {}, member_renames: memberRenames() });
     S.version = res.version; S.saved = sent; S.exists = true; S.issues = res.issues; S.tabOrigin = {}; S.memberOrigin = {};
+    followPaths(res.paths, sent, S.data);
     S.ackWarn = warningKey(res.issues);
     S.draftJson = null; S.draftAt = null;  // the server removed the draft
     let msg = "저장했습니다.";
@@ -796,6 +797,16 @@ async function save() {
       await saveDraft(); runCheck();
     } else toast(e.message);
     return false;
+  }
+}
+// a tab ID change moves the work folder paths in its flows on the server: the page's copy follows, or the next save
+// would write the old ones back (a text edited while saving is left alone)
+function followPaths(paths, sent, data) {
+  for (const [f, i, key, text] of paths || []) {
+    const was = ((sent.flows || {})[f] || {}).steps, now = (((data || {}).flows || {})[f] || {}).steps;
+    if (!was || !was[i]) continue;
+    if (now && now[i] && now[i][key] === was[i][key]) now[i][key] = text;
+    was[i][key] = text;
   }
 }
 // tab ID renames since the last save ({saved id: current id}); the server moves state, files and live names

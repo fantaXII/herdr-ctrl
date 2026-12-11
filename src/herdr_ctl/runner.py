@@ -1851,9 +1851,13 @@ class Runner:
         steps = rec["steps"]
         i = rec["current"] if start is None else start
         prev = Path(steps[i - 1]["out"]) if i > 0 and steps[i - 1].get("out") else None
+        in_baseline = False
         try:
-            if self.loop and rec.get("baseline") and rec["baseline"]["status"] != "done" and not self._baseline():
-                return rec
+            if self.loop and rec.get("baseline") and rec["baseline"]["status"] != "done":
+                in_baseline = True
+                if not self._baseline():
+                    return rec
+                in_baseline = False
             while i < len(steps):
                 step = steps[i]
                 rec["current"] = i
@@ -1900,12 +1904,16 @@ class Runner:
             return rec
         except Stopped:
             rec["status"] = "stopped"
-            if 0 <= i < len(steps) and steps[i]["status"] in ("running", QUESTION):
+            if in_baseline:  # no step was sent: they stay pending, the run says what was cut off
+                rec["error"] = f"{_baseline_at(rec)} 중지했습니다"
+            elif 0 <= i < len(steps) and steps[i]["status"] in ("running", QUESTION):
                 steps[i]["status"] = "stopped"
             return rec
         except BaseException as e:  # never leave a dead run looking `running`/`question`
             rec["status"] = "failed"
-            if 0 <= i < len(steps) and steps[i]["status"] in ("running", QUESTION, "pending"):
+            if in_baseline:
+                rec["error"] = f"{_baseline_at(rec)} 예기치 않은 오류: {type(e).__name__}: {e}"
+            elif 0 <= i < len(steps) and steps[i]["status"] in ("running", QUESTION, "pending"):
                 steps[i]["status"] = "failed"
                 steps[i]["error"] = f"예기치 않은 오류: {type(e).__name__}: {e}"
             self._notify("failed", f"{rec['flow']}: 예기치 않은 오류 {type(e).__name__}: {e}")
@@ -2201,6 +2209,11 @@ def _who(rec: dict, i: int) -> str:
     return rec["steps"][i].get("agent") or rec["steps"][i].get("shell")
 
 
+def _baseline_at(rec: dict) -> str:
+    i = (rec.get("baseline") or {}).get("current")
+    return "테스트 기준선" + (f" ({_who(rec, i)})" if i is not None else "") + " 실행 중에"
+
+
 def loop_progress(rec: dict) -> str:
     """The loop part of the `hctrl status` line: "2/3회차 · tester FAIL → coder 진행 중"."""
     head = f"{rec['round']}/{rec['rounds']}회차 · "
@@ -2284,7 +2297,8 @@ def summary(rec: dict) -> list[str]:
             lines.append("  판정: " + " · ".join(f"{v['round']}회차 {_who(rec, v['step'])} {v['verdict']}" for v in rec["verdicts"]))
         if rec["status"] in TERMINAL:
             lines.append(f"  종료 사유: {_end_reason(rec)}")
-            if rec.get("end_reason") == "baseline_unusable":  # no step shows it
+            # no step shows what ended the baseline
+            if rec.get("error") and (rec.get("baseline") or {}).get("status", "done") != "done":
                 lines.append(f"  {rec['error']}")
     return lines
 

@@ -223,6 +223,7 @@ projects:
 ```bash
 hctrl projA      # 어디서든 이름으로 열기
 hctrl --list     # 등록된 프로젝트와 세션 상태
+hctrl loop X     # 탭 X의 loop 실행 (4.2)
 ```
 
 - 등록되지 않은 폴더(또는 설정이 없는 프로젝트)에서 실행하면 **브라우저 설정 화면(런처)**이 뜹니다. 거기서 프로젝트를 추가하고 설정한 뒤 [열기]를 누르면, `hctrl`을 실행한 **같은 터미널**에서 그 프로젝트 세션이 열립니다. 자세한 내용은 [1.1 설정 화면](#11-설정-화면-hctrl-ui)을 보세요. 섞여 있는 default 세션으로 대신 열지 않습니다.
@@ -263,7 +264,7 @@ hctrl --list     # 등록된 프로젝트와 세션 상태
 
 | 기본 템플릿 | 멤버 (모두 claude) | 하는 일 |
 |---|---|---|
-| `dev-team` | orchestrator(opus), coder(sonnet), tester(haiku), 쉘 build | 설계·분배 → 구현 → 테스트·git. flow `dev`: 구현 → 테스트 작성·실행 → 실패 수정 |
+| `dev-team` | orchestrator(opus), coder(sonnet), tester(haiku), 쉘 build | 설계·분배 → 구현 → 테스트·git. loop flow `dev-loop`: 구현 → 테스트(판정, FAIL이면 다시 구현) |
 | `design-review-team` | orchestrator(opus), designer(opus), reviewer(sonnet), critic(opus) | 요구 → 설계 문서 → 일반 리뷰 + **적대적 리뷰** 반복(최대 3회, 사용자 확인) → 코드를 포함한 구현 spec. flow `design-draft`, `design-review`, `design-spec` |
 | `debug-team` | orchestrator(opus), investigator(opus), fixer(sonnet), verifier(haiku), 쉘 test | 증상 → root cause 확인 → 실패하는 재현 테스트 → 최소 수정 → 재현 테스트 + 기존 전체 테스트 통과. flow `debug` |
 | `review-team` | orchestrator(opus), reviewer(sonnet), critic(opus), fixer(sonnet) | 리뷰 대상 정리 → 일반 리뷰 + **반례·보안 리뷰** → orchestrator가 지적을 판정(수용/기각) → 수용된 지적만 수정 → 테스트 확인. flow `review` |
@@ -276,7 +277,7 @@ hctrl --list     # 등록된 프로젝트와 세션 상태
 - 추가할 때 멤버 이름은 겹치지 않으면 그대로, 겹치면 탭 이름이 붙습니다. 추가 창의 **멤버 이름** 칸에서 직접 바꿀 수도 있고, 바꾼 이름은 flow 단계·flow prompt·역할 상세에 함께 반영됩니다. 추가한 뒤에는 프로젝트의 파일이라 템플릿을 고쳐도 바뀌지 않습니다.
 - 새 프로젝트(config.yaml이 없을 때)에서 추가하면 **기본 탭(work1) 대신 사용**이 켜져 있어 템플릿으로 시작합니다. 명령으로는 `hctrl init --template <이름>`(예: `hctrl init --template debug-team`, 탭 ID = 템플릿 이름).
 
-**탭 이름 바꾸기**: 탭에는 **ID**(`X`, 명령에서 사용: `hctrl ask X ...`)와 **표시 이름**(`title`, herdr 탭에 보이는 이름)이 있습니다. 둘 다 세션이 실행 중이어도 저장 즉시 바뀌고, 창과 agent는 그대로입니다. ID를 바꾸면 orchestrator 이름(`x-orch` → `login-orch`), flow의 `tab`과 orchestrator 단계, 상태 파일, orchestrator 역할 파일이 함께 옮겨지고, orchestrator에게 새 이름을 알립니다. 탭의 agent가 실행 중인 작업(`hctrl send/run`)이나 답을 기다리는 질문이 있으면 끝난 뒤에 바꿀 수 있습니다. 명령으로는 `hctrl tab rename X login`입니다.
+**탭 이름 바꾸기**: 탭에는 **ID**(`X`, 명령에서 사용: `hctrl ask X ...`)와 **표시 이름**(`title`, herdr 탭에 보이는 이름)이 있습니다. 둘 다 세션이 실행 중이어도 저장 즉시 바뀌고, 창과 agent는 그대로입니다. ID를 바꾸면 orchestrator 이름(`x-orch` → `login-orch`), flow의 `tab`과 orchestrator 단계, 상태 파일, orchestrator 역할 파일이 함께 옮겨지고, orchestrator에게 새 이름을 알립니다. 작업 폴더 `.herdr-flow/work/<탭>/`도 새 이름으로 옮기고(worktree 탭이면 그 worktree에서도), 그 탭의 flow 지시문·명령과 역할 상세에 적힌 경로를 함께 바꿉니다. 새 이름의 폴더가 이미 있으면 덮어쓰거나 합치지 않고 알려 줍니다. 탭의 agent가 실행 중인 작업(`hctrl send/run`)이나 답을 기다리는 질문이 있으면 끝난 뒤에 바꿀 수 있습니다. 명령으로는 `hctrl tab rename X login`입니다.
 
 ```yaml
 tabs:
@@ -333,13 +334,13 @@ orchestrator? [claude/opus] / none
   agent 2 이름? [tester] >
   tester 종류/모델? opencode / (기본)
   tester 역할? [테스트 작성] >
-빌드 쉘 추가? y → 쉘 이름? [build] → 빌드 명령? npm run build
-기본 flow(구현→테스트→빌드→검토) 만들까요? y
+빌드 쉘 추가? y → 쉘 이름? [build] → 테스트 명령? (비우면 tester가 판정) >
+기본 loop flow(통과할 때까지 반복) 만들까요? y
 ✔ .herdr-flow/config.yaml 생성
 검사 중... ✔ 오류 0, 경고 0
 ```
 
-[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team`, `review-team`, `docs-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
+[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team`, `review-team`, `docs-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). `hctrl init`의 기본 flow는 [loop](#42-loop-통과할-때까지-자동-반복)입니다: 테스트 명령을 적으면 그 명령이 판정해 첫 agent로 되돌리고, 비우면 마지막 agent가 판정해 바로 앞 agent로 되돌립니다(agent가 1개이고 명령이 없으면 만들지 않습니다). 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
 
 ### 검사: `hctrl check` (자동)
 
@@ -351,7 +352,7 @@ orchestrator? [claude/opus] / none
 ```
 $ hctrl check
 ✘ tabs.X.agents.x2.modle: 알 수 없는 키 → 'model'인가요?
-✘ flows.build-review-x.steps[2].agent: 'x3' 없음 (탭 X의 agent: x1, x2)
+✘ flows.x-pipeline.steps[2].agent: 'x3' 없음 (탭 X의 agent: x1, x2)
 ⚠ tabs.Y: pane 5개 → 'Y-2' 탭으로 1개 넘어감
 오류 2, 경고 1
 ```
@@ -498,7 +499,7 @@ claude는 bypass 모드를 처음 켤 때 확인 창을 띄웁니다. 이 창이
 
 | 역할 | 하는 일 |
 |---|---|
-| orchestrator (큰 창) | 흐름을 시작하고(`hctrl run`), 결과를 검토하고, 실패하면 작업 agent에게 수정을 지시합니다. 직접 코딩은 하지 않습니다. |
+| orchestrator (큰 창) | 흐름을 시작하고(`hctrl run`, `hctrl loop`), 결과를 검토하고, 실패하면 작업 agent에게 수정을 지시합니다. 직접 코딩은 하지 않습니다. |
 | 작업 agent (작은 창) | 구현, 테스트 등 지시받은 일을 하고 결과를 파일로 남깁니다. |
 | `hctrl` (화면 밖) | 정해진 순서를 확실하게 실행하고 결과 파일을 넘깁니다. |
 
@@ -667,7 +668,7 @@ hctrl tab rename X login   # 탭 ID 변경 (창과 agent는 그대로)
 
 ```yaml
 flows:
-  build-review-x:
+  x-pipeline:
     steps:
       - agent: x1
         prompt: "기능 X 구현. 결과 요약을 {out} 에 써줘"
@@ -686,11 +687,21 @@ flows:
 |---|---|
 | `{out}` | 이번 단계 결과 파일 경로 (`.herdr-flow/runs/<run-id>/step-N.md`, 쉘은 `.log`) |
 | `{prev}` | 직전 단계 결과 파일 경로 |
+| `{feedback}` | (loop) 마지막으로 FAIL을 낸 결과 파일 경로 |
+| `{round}` | (loop) 지금 회차 |
+| `{junit}` | (loop의 shell 단계) hctrl이 정하는 JUnit XML 경로 |
+
+| 설정 키 | 위치 | 의미 |
+|---|---|---|
+| `tab` | flow | 이 flow가 속한 탭 |
+| `rounds` | flow | (loop) 최대 회차, 첫 실행 포함. 기본 3, 최대 10 |
+| `fail_to` | 단계 | 이 단계를 판정 단계로 만듭니다. FAIL이면 그 agent의 단계로 되돌아갑니다 |
+| `on_fail`, `max_retries`, `timeout` | 단계 | 실패 시 계속/중단, 재시도 횟수, 시간 제한 |
 
 실행은 다음과 같이 합니다.
 
 ```bash
-hctrl run build-review-x
+hctrl run x-pipeline
 ```
 
 ```
@@ -703,8 +714,8 @@ hctrl run build-review-x
 - 실행 중에도 각 창에서 agent가 일하는 모습을 볼 수 있습니다.
 - **직접 입력은 해당 agent가 잠겨 있지 않을 때만** 하세요. `hctrl status`에 "잠금: run 0042 사용 중"으로 표시됩니다. 실행 중에 직접 입력하면 완료 판단이 틀어질 수 있습니다.
 - agent가 `done`이 돼도 결과 파일(`{out}`)을 쓰지 않았으면 그 단계는 실패로 처리됩니다.
-- 서로 다른 탭의 flow는 동시에 실행할 수 있습니다. 예: `hctrl run build-review-x`와 `hctrl run build-review-y`
-- orchestrator가 있는 탭에서는 orchestrator 창에 "build-review-x 돌리고 결과 검토해줘"라고 말로 시켜도 됩니다. orchestrator는 내부적으로 `hctrl run --detach`와 `hctrl wait <run-id>`를 사용합니다.
+- 서로 다른 탭의 flow는 동시에 실행할 수 있습니다. 예: `hctrl run x-pipeline`와 `hctrl run y-pipeline`
+- orchestrator가 있는 탭에서는 orchestrator 창에 "x-pipeline 돌리고 결과 검토해줘"라고 말로 시켜도 됩니다. orchestrator는 내부적으로 `hctrl run --detach`와 `hctrl wait <run-id>`를 사용합니다.
 
 ## 4.1 A / B 실행 구분
 
@@ -718,7 +729,7 @@ hctrl run build-review-x
 | 조건 | 항상 가능 | 탭에 orchestrator가 있어야 함 (`none`이면 오류) |
 
 ```bash
-hctrl run build-review-x               # A
+hctrl run x-pipeline               # A
 hctrl ask X "로그인 기능 완성하고 빌드까지 통과시켜줘"   # B
 ```
 
@@ -734,6 +745,30 @@ hctrl stop <run-id|job-id>                       # 실행 중인 flow나 지시 
 ```
 
 orchestrator에는 상한(`limits`)이 걸립니다. 사용자의 지시 한 번(`hctrl ask` 또는 orchestrator 창에 직접 입력한 새 메시지)마다 지시할 수 있는 횟수와 시간이 정해져 있고, 넘으면 `hctrl`이 멈추고 알려줍니다. 시간 상한(`max_minutes_per_ask`)은 orchestrator 자신이 쓴 시간만 셉니다. orchestrator가 `hctrl send/run`으로 맡긴 작업이 실행 중인 동안(작업 agent를 기다리는 시간)은 빠집니다. orchestrator가 아무것도 하지 않고 쉬는 시간(idle·done)도 빠집니다(hc 탭이 실행 중일 때 기록하며, hc 탭이 없으면 빠지지 않습니다). 120분·20회를 넘는 긴 반복(/loop)은 무인 구간(`/hctrl:auto`, `hctrl auto on`)으로 돌리면 구간 예산이 적용됩니다. 새 지시를 입력하면 상한이 다시 시작됩니다. 직접 입력은 orchestrator의 대화 기록에서 확인합니다(claude는 대화 기록 파일, opencode는 opencode DB `~/.local/share/opencode/opencode.db`를 읽기 전용으로). `[hctrl]`로 시작하는 hctrl의 알림이나 도구 결과로는 초기화되지 않으므로 LLM이 이 상한을 무시할 수 없습니다. opencode는 플러그인(예: oh-my-opencode의 반복 실행)이 표시 없이 사용자 메시지를 넣을 수 있어서, `[`나 `<`로 시작하는 메시지는 직접 입력으로 보지 않습니다. 그런 메시지로 시작하는 지시라면 `hctrl ask`를 쓰세요.
+
+## 4.2 loop: 통과할 때까지 자동 반복
+
+판정 단계가 FAIL이면 앞의 agent로 되돌아가 다시 하는 flow입니다. 예: 구현 → 테스트, 실패하면 다시 구현. 개발이 아닌 일(작성 → 검토)에도 씁니다.
+
+**말로 시키기**: orchestrator 창에 "loop로 해줘"라고 하면 됩니다. loop가 없는 탭이면 orchestrator가 초안을 보여 주고 동의를 받은 뒤 만듭니다.
+
+**명령으로 하기**
+
+```bash
+hctrl loop X                          # 탭 X의 loop 실행 (여러 개면 --flow 이름)
+hctrl loop add X --steps x1,x2 --judge x2 --fail-to x1        # loop 만들기
+hctrl loop add X --steps x1 --judge xbuild --fail-to x1 --run "python -m pytest --junitxml={junit}"
+hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop를 의견과 함께 더 돌리기
+```
+
+- 시작하기 전에 `.herdr-flow/work/<탭>/task.md`에 `## 완료 기준`이 있어야 합니다(worktree 탭이면 그 worktree 아래). 판정자는 이것을 기준으로 봅니다.
+- `loop add`는 터미널에서 빠진 것을 번호로 묻고 초안을 보여 줍니다. 터미널이 아니면 `--steps`, `--judge`, `--fail-to`(쉘 판정이면 `--run`도)를 모두 줘야 합니다. `config.yaml`을 새로 쓰므로 직접 적어 둔 주석은 사라집니다. 만든 지시문은 고쳐 써도 됩니다.
+- **판정**: agent는 결과 파일 마지막 줄에 `판정: PASS` 또는 `판정: FAIL`을 씁니다(안내는 hctrl이 지시에 붙입니다). 줄이 없으면 한 번 더 묻고, 그래도 없으면 FAIL입니다. 쉘은 exit code로 판정합니다.
+- **기준선**: 쉘 판정이면 시작할 때 명령을 한 번 실행해 둡니다. 원래 실패하던 테스트가 있으면, 명령에 `{junit}`을 넣은 경우에만 "새로 생긴 실패"를 가려 판정합니다. 수집 오류가 있거나 실패 목록을 읽을 수 없으면 시작하지 않고 알려 줍니다.
+- agent가 `결정 필요:`를 쓰면 질문으로 멈춥니다. `hctrl answer`로 답합니다.
+- **동시 실행**: 한 탭에서는 loop가 도는 동안 그 탭의 `send`/`run`을 거부합니다. 다른 탭은 동시에 돌 수 있지만 작업 폴더가 겹치면 확인을 묻습니다(`--same-folder`). 겹치지 않게 하려면 `worktree`를 쓰세요.
+- 끝나면 `.herdr-flow/runs/<run-id>/summary.md`에 종료 사유와 회차별 판정이 남습니다. 진행 상황은 `hctrl status`에 `2/3회차 · x2 FAIL → x1 진행 중`처럼 보입니다.
+- loop 전체가 orchestrator의 지시 1회로 셉니다.
 
 ## 5. 멈췄을 때
 
@@ -1064,7 +1099,7 @@ x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, fallback_model: openai
 
 ```bash
 cd ~/study/BackEnd/projA && hctrl   # 프로젝트 세션 열기 (첫 실행 시 창 자동 구성)
-hctrl run build-review-x          # A: 정해진 순서대로 자동 실행
+hctrl run x-pipeline          # A: 정해진 순서대로 자동 실행
 hctrl ask X "로그인 기능 완성해줘"   # B: orchestrator에게 맡기기
 hctrl zoom x1              # 필요할 때 크게 보기
 ```

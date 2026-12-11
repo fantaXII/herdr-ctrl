@@ -149,8 +149,40 @@ def tab_flows(data: dict, tab_id: str) -> list[str]:
     return out
 
 
-def build(project: Project, tab_id: str) -> dict:
-    """Template content from the project's SAVED config.yaml and role files."""
+def work_path_fix(old: str, new: str):
+    """text → the same with the team work folder `.herdr-flow/work/<old>/` renamed to `<new>/` (other values as they
+    are). The trailing slash keeps `dev` from matching `dev-team`. Saving templates and renaming tabs share it."""
+    before, after = f".herdr-flow/work/{old}/", f".herdr-flow/work/{new}/"
+    return lambda x: x.replace(before, after) if isinstance(x, str) else x
+
+
+def fix_flow_paths(flow, fix) -> list[tuple[int, str, str]]:
+    """Apply `fix` to a flow's step prompts and commands in place. Returns (step index, key, new text) of the changed."""
+    changed = []
+    for i, st in enumerate((flow.get("steps") or []) if isinstance(flow, dict) else []):
+        if isinstance(st, dict):
+            for key in ("prompt", "run"):
+                if key in st and fix(st[key]) != st[key]:
+                    st[key] = fix(st[key])
+                    changed.append((i, key, st[key]))
+    return changed
+
+
+def _move_work(content: dict, old: str, new: str) -> dict:
+    """{tab, flows, roles} with the work folder of `old` renamed to `new`'s in step prompts, commands and role texts:
+    a template names its own folder, instantiate() turns it into the new tab's."""
+    if not old or not new or old == new:
+        return content
+    fix = work_path_fix(old, new)
+    flows = copy.deepcopy(content["flows"])
+    for f in flows.values():
+        fix_flow_paths(f, fix)
+    return {**content, "flows": flows, "roles": {k: fix(v) for k, v in content["roles"].items()}}
+
+
+def build(project: Project, tab_id: str, name: str | None = None) -> dict:
+    """Template content from the project's SAVED config.yaml and role files. `name`: the template it is saved as,
+    whose work folder replaces the tab's."""
     data = str_keys(yaml.safe_load(project.config_path.read_text())) if project.config_path.exists() else None
     if not isinstance(data, dict) or not isinstance((data.get("tabs") or {}).get(tab_id), dict):
         raise TemplateError(f"저장된 설정에 탭 '{tab_id}'이 없습니다 (먼저 저장하세요)")
@@ -169,7 +201,8 @@ def build(project: Project, tab_id: str) -> dict:
         if f.get("tab"):
             f["tab"] = TAB_MARK
         flows[fname] = f
-    return {"tab": tab, "flows": flows, "roles": _role_texts(project, data, tab_id)}
+    content = {"tab": tab, "flows": flows, "roles": _role_texts(project, data, tab_id)}
+    return _move_work(content, tab_id, name) if name else content
 
 
 def _role_texts(project: Project, data: dict, tab_id: str) -> dict[str, str]:
@@ -323,6 +356,7 @@ def rename(old: str, new: str, scope: str | None = None, project: Project | None
     if dst.exists() or _builtin_file(new):
         raise TemplateError(f"템플릿 '{new}'이 이미 있습니다")
     doc = yaml.safe_load(src.read_text())
+    doc.update(_move_work({"flows": doc.get("flows") or {}, "roles": doc.get("roles") or {}}, old, new))
     doc["name"] = new
     dst.write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=120))
     src.unlink()
@@ -339,7 +373,7 @@ def copy_template(name: str, from_scope: str, to_scope: str, new_name: str | Non
     t = load(name, scope=from_scope, project=project)
     target = new_name or name
     _check_name(target)
-    content = {"tab": t["tab"], "flows": t["flows"], "roles": t["roles"]}
+    content = _move_work({"tab": t["tab"], "flows": t["flows"], "roles": t["roles"]}, name, target)
     return save(target, content, source=t["source"], overwrite=overwrite, description=t["description"],
                 scope=to_scope, project=project)
 
@@ -513,7 +547,8 @@ def commit_import(text: str, name: str | None = None, scope: str = "user", overw
     if not name:
         raise TemplateError("이름이 없습니다: 이름을 지정하세요")
     _check_name(name)
-    return save(name, {"tab": doc["tab"], "flows": doc["flows"], "roles": doc["roles"]},
+    content = {"tab": doc["tab"], "flows": doc["flows"], "roles": doc["roles"]}
+    return save(name, _move_work(content, doc["name"], name),
                 source={"imported": True}, overwrite=overwrite, description=doc["description"],
                 scope=scope, project=project)
 
@@ -533,7 +568,8 @@ def update(name: str, scope: str, doc: dict, new_name: str | None = None,
     text = yaml.safe_dump({k: doc.get(k) for k in ("description", "tab", "flows", "roles")}, allow_unicode=True,
                           sort_keys=False, width=120)
     checked = parse_import(text)
-    path = save(new_name, {"tab": checked["tab"], "flows": checked["flows"], "roles": checked["roles"]},
+    content = {"tab": checked["tab"], "flows": checked["flows"], "roles": checked["roles"]}
+    path = save(new_name, _move_work(content, name, new_name),
                 source=old["source"], overwrite=new_name == name, description=checked["description"],
                 scope=scope, project=project)
     if new_name != name:

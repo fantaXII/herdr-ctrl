@@ -260,11 +260,30 @@ def agent_rules(cfg: Config, m: Member) -> str:
     return text
 
 
+ORCH_LOOP_RULES = """## loop (통과할 때까지 자동 반복)
+- loop flow는 판정 단계가 FAIL이면 지정한 agent로 되돌아가 다시 하는 flow입니다. 위 flow 목록에 'loop'로 표시됩니다.
+- 사용자가 loop로 해 달라고 하면:
+  - 이 탭에 loop flow가 있으면 `.herdr-flow/work/{tab}/task.md`(작업 agent의 작업 폴더 기준)에 목표·범위·`## 완료 기준`을 쓰고 `hctrl loop {tab} --detach` → `hctrl wait <run-id>`. loop flow가 여러 개면 `--flow <이름>`. 파일을 쓸 수 없으면 작업 agent에게 `hctrl send`로 쓰게 합니다.
+  - 끝나면 `{runs}/<run-id>/summary.md`와 바뀐 내용을 직접 확인한 뒤 보고합니다.
+  - loop flow가 없으면 초안(순서 / 합격 판정 / 불합격이면 돌려보낼 곳 / 최대 회차)을 보여 주고 모르는 것만 물은 뒤, **동의를 받고** `hctrl loop add {tab} --steps a,b --judge b --fail-to a`를 실행합니다 (판정자가 쉘이면 `--run "<테스트 명령>"`). 필요한 agent가 없으면 추가할지 먼저 묻습니다.
+- "loop"라는 말 없이 "될 때까지", "통과할 때까지"처럼 말하면 loop를 **제안**하고, 사용자가 좋다고 해야 시작합니다. 같은 문제로 두 번째 수정을 시키게 될 때도 한 번만 제안합니다. 거절하면 그 작업에서는 다시 묻지 않습니다.
+- loop가 도는 동안 이 탭에 `hctrl send`/`run`을 하지 않습니다. `hctrl wait`가 '질문 대기'면 `hctrl pending`으로 보고 `hctrl answer`로 답합니다 (누가 답하는지는 아래 '무인 모드' 규칙을 따릅니다).
+- 회차 초과로 끝나면 사용자에게 보고하고, 의견을 받으면 `hctrl loop {tab} --continue "<의견>" --detach`.
+- 작업 폴더가 겹친다는 거절이 나오면 사용자에게 확인한 뒤에만 `--same-folder`를 붙입니다.
+"""
+
+
+def _flow_line(f) -> str:
+    line = f"- {f.name}: " + " → ".join(s.target for s in f.steps)
+    judges = [f"{s.target} 판정 → FAIL이면 {s.fail_to}" for s in f.steps if s.fail_to]
+    return line + (f"  (loop: {', '.join(judges)}, 최대 {f.rounds}회)" if judges else "")
+
+
 def auto_rules(cfg: Config, m: Member) -> str:
     """What hctrl adds to `m`'s prompt on its own (shown in the UI so people need not write it)."""
     if m.type == "orch":
         return ("- 내 탭의 작업자 목록 (각자의 한 줄 역할 포함), 사용할 수 있는 flow\n"
-                "- hctrl 명령 사용법, 금지 사항, 작업 상한\n\n" + ORCH_DECISION_RULES)
+                "- hctrl 명령 사용법, loop 사용 규칙, 금지 사항, 작업 상한\n\n" + ORCH_DECISION_RULES)
     return agent_rules(cfg, m)
 
 
@@ -315,7 +334,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         else:
             lines.append(f"- {m.name}: {m.kind}{'/' + m.model if m.model else ''} — 역할: {one or '-'}")
     lines += ["", "## 사용 가능한 flow"]
-    lines += [f"- {f.name}: " + " → ".join(s.target for s in f.steps) for f in flows] or ["- (없음)"]
+    lines += [_flow_line(f) for f in flows] or ["- (없음)"]
     lines += [
         "", "## 사용하는 명령 (Bash 도구로 실행)",
         "- `hctrl run <flow> --detach` → run-id 출력. 이어서 `hctrl wait <run-id>`로 결과 확인",
@@ -335,6 +354,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "LLM 오류로 멈춘 agent는 hctrl이 알아서 이어서 하라고 다시 지시합니다 (같은 지시 재전송이 아님).",
         "- 같은 파일을 두 agent에게 동시에 맡기지 않습니다.",
         "", ORCH_DECISION_RULES.rstrip(),
+        "", ORCH_LOOP_RULES.format(tab=tab.name, runs=project.runs_dir).rstrip(),
         "", "## 상한 (hctrl이 강제)",
         f"- 사용자의 지시 1회(hctrl ask 또는 이 창에 직접 입력)당 지시 {lim['max_steps_per_ask']}회, {lim['max_minutes_per_ask']}분(작업 agent를 기다린 시간과 쉬는 시간 제외), "
         f"같은 agent에게 같은 지시 반복 {lim['max_retries_per_agent']}회",

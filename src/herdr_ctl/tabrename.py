@@ -5,6 +5,8 @@ herdr agent. All of them move together, so panes and agents keep running: no rel
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import re
 import shutil
 from pathlib import Path
@@ -12,12 +14,23 @@ from typing import Callable
 
 from .config import TAB_RE, CONTROL_TAB, check_file, orch_name
 from .herdr import READY_STATES, HerdrError, agent_status
+from .project import FLOW_DIR
+from .roles import _record, role_file
 from .state import State, config_lock, lock_holder, same_process_alive
-from .up import Ctx
+from .templates import fix_flow_paths, tab_flows, work_path_fix
+from .up import Ctx, member_cwd
 
 
 class RenameError(RuntimeError):
     pass
+
+
+def move_work_in_data(data: dict, old: str, new: str) -> list[tuple[str, int, str, str]]:
+    """In the flows of the renamed tab (`new` is its id in `data`), point `.herdr-flow/work/<old>/` at the new folder.
+    Returns (flow, step index, key, new text) of what changed. Other tabs' flows stay as they are."""
+    fix = work_path_fix(old, new)
+    return [(name, i, key, text) for name in tab_flows(data, new)
+            for i, key, text in fix_flow_paths(data["flows"][name], fix)]
 
 
 def rename_in_data(data: dict, old: str, new: str) -> dict:
@@ -36,6 +49,7 @@ def rename_in_data(data: dict, old: str, new: str) -> dict:
             for k in ("agent", "fail_to"):
                 if st.get(k) == o_old:
                     st[k] = o_new
+    move_work_in_data(data, old, new)
     return data
 
 
@@ -135,6 +149,78 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
         (p.var_dir / "briefs" / f"{o_old}.md").unlink(missing_ok=True)
 
 
+def _work_bases(ctx: Ctx, old: str) -> list[Path]:
+    """Folders that may hold the tab's `.herdr-flow/work/<tab>/`: the project, its worktree, its members' own folders."""
+    tab = ctx.cfg.tab(old)
+    wt = (ctx.state["worktrees"].get(old) or {}).get("cwd")
+    bases = [ctx.project.root, *([Path(wt)] if wt else []), *(Path(member_cwd(ctx, tab, m)) for m in tab.members)]
+    return list({b.resolve(): None for b in bases})
+
+
+def _move_work_folder(base: Path, old: str, new: str) -> str | None:
+    """`work/<old>` → `work/<new>` under `base`, never over or into something already there. A symlink is moved as the
+    link it is. What to tell the person, None when there was nothing to move."""
+    src, dst = (base / FLOW_DIR / "work" / n for n in (old, new))
+    if not os.path.lexists(src):
+        return None
+    try:
+        # on a case-insensitive filesystem a case-only rename finds itself at the new name
+        itself = old.lower() == new.lower() and not dst.is_symlink() and dst.exists() and os.path.samefile(src, dst)
+        if os.path.lexists(dst) and not itself:
+            return (f"⚠ {dst}가 이미 있어 {src}를 옮기지 않았습니다 (덮어쓰거나 합치지 않음). 새 지시는 {dst}를 봅니다. "
+                    f"task.md 등 필요한 파일은 {src}에서 확인해 옮기세요")
+        if itself:
+            step = src.with_name(f".{old}.renaming")
+            src.rename(step)
+            src = step
+        src.rename(dst)
+    except OSError as e:
+        return f"⚠ 작업 폴더를 옮기지 못했습니다: {src} → {dst} ({e}). 직접 옮기세요"
+    return f"작업 폴더 이동: {base / FLOW_DIR / 'work' / old} → {dst}"
+
+
+def _follow_work(ctx: Ctx, renames: dict[str, str], bases: dict[str, list[Path]]) -> list[str]:
+    """After config.yaml is saved: the renamed tabs' work folders and the paths in their members' role details.
+    `ctx.cfg` is the config from before. A failure is reported, the rename stands."""
+    p = ctx.project
+
+    def file_of(m, tab_id: str) -> Path:
+        if m.type == "orch" and not m.role_file:  # _migrate has already moved it to the new name
+            return p.roles_dir / f"{orch_name(tab_id)}.md"
+        return role_file(p, m)
+
+    others = set()  # role files another tab uses too are not ours to change
+    for t in ctx.cfg.tabs:
+        if t.name not in renames:
+            for m in t.members:
+                if m.type != "shell":
+                    with contextlib.suppress(RuntimeError):
+                        others.add(role_file(p, m).resolve())
+    report, changed = [], []
+    for old, new in renames.items():
+        report += [line for base in bases[old] if (line := _move_work_folder(base, old, new))]
+        fix = work_path_fix(old, new)
+        for m in ctx.cfg.tab(old).members:
+            if m.type == "shell":
+                continue
+            name = orch_name(new) if m.type == "orch" else m.name
+            try:
+                f = file_of(m, new)
+                if not f.is_file() or f.resolve() in others or not f.resolve().is_relative_to(p.root.resolve()):
+                    continue
+                before = f.read_text()
+                after = fix(before)
+                if after != before:
+                    f.write_text(after)
+                    _record(p, name, "user", f"탭 ID {old} → {new}: 작업 폴더 경로", before, after)
+                    changed.append(name)
+            except (OSError, RuntimeError, UnicodeDecodeError) as e:
+                report.append(f"⚠ {name}의 역할 상세를 고치지 못했습니다: {e}")
+    if changed:
+        report.append(f"역할 상세의 작업 폴더 경로를 바꿨습니다: {', '.join(changed)} (실행 중인 agent에 알리기: hctrl changes)")
+    return report
+
+
 def _live(ctx: Ctx, renames: dict[str, str], report: list[str]) -> None:
     """Running session: rename the orchestrator agents and the herdr tab labels, tell orchestrators."""
     from .roles import render_orchestrator_rules
@@ -187,11 +273,13 @@ def rename_tabs(project, renames: dict[str, str], write: Callable[[], None], h=N
         state = State(project)
         ctx = Ctx(project, cfg, h, state)
         check(ctx, renames)
+        bases = {old: _work_bases(ctx, old) for old in renames}  # before the state moves to the new ids
         for old, new in renames.items():
             _migrate(ctx, old, new)
         state.save()
         write()
-    report = [f"탭 ID {o} → {n}" for o, n in renames.items()]
+        moved = _follow_work(ctx, renames, bases)
+    report = [f"탭 ID {o} → {n}" for o, n in renames.items()] + moved
     cfg2, issues = check_file(project.config_path)
     if cfg2 is None:
         return report
