@@ -1243,7 +1243,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             body = json.loads(self.rfile.read(n) or b"{}")
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):  # RecursionError: deeply nested
             self._json(400, {"error": "JSON 형식 오류"})
             return
         if not isinstance(body, dict):

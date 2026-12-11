@@ -513,7 +513,9 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
             else:
                 c.keys(wt, WORKTREE_KEYS, f"{tpath}.worktree")
                 for k in WORKTREE_KEYS:
-                    c.text(wt, k, f"{tpath}.worktree")
+                    v = c.text(wt, k, f"{tpath}.worktree")
+                    if isinstance(v, str) and v.startswith("-"):  # git would read it as an option
+                        c.err(f"{tpath}.worktree.{k}", "'-'로 시작하는 이름은 git 옵션으로 읽혀 쓸 수 없습니다")
                 if root and not (root / ".git").exists():
                     c.err(f"{tpath}.worktree", "git 저장소가 아니어서 worktree를 쓸 수 없습니다")
         limits = dict(DEFAULT_LIMITS)

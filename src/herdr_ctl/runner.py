@@ -2040,10 +2040,14 @@ def spawn_worker(project: Project, rec: dict, resume: bool = False, resend: bool
     with open(log, "ab") as f:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, env=env,
                              start_new_session=True, cwd=str(project.root))
-    rec["pid"] = p.pid
-    rec["pid_start"] = proc_start(p.pid)
-    save_run(project, rec)
-    return p.pid
+    # only the pid goes to disk, onto the run as it is now: the worker may have saved progress since `rec` was read
+    pid, start = p.pid, proc_start(p.pid)
+    latest = read_json(run_dir(project, rec["id"]) / "run.json")  # (no lock: the worker saves without one)
+    if latest is not None:
+        latest["pid"], latest["pid_start"] = pid, start
+        save_run(project, latest)
+    rec["pid"], rec["pid_start"] = pid, start  # the caller goes on with its copy
+    return pid
 
 
 def check_resume(project: Project, run_id: str) -> dict:

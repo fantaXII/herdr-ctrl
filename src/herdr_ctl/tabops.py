@@ -127,7 +127,7 @@ def remove_worktree(ctx: Ctx, tab: TabCfg, force: bool = False, delete_branch: b
     done.append(f"worktree 폴더 정리: {info['path']}")
     if delete_branch and info["merged"] and info["has_branch"]:
         # merged (also squash/rebase, which `branch -d` cannot see): -D is safe here
-        if _git(root, "branch", "-D", info["branch"])[0] == 0:
+        if _git(root, "branch", "-D", "--", info["branch"])[0] == 0:
             done.append(f"브랜치 삭제: {info['branch']} ({info['base']}에 병합됨)")
     elif info["has_branch"]:
         done.append(f"브랜치 유지: {info['branch']}")

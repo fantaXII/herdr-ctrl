@@ -910,7 +910,7 @@ function tabFlowNames(d, tid) {
   for (const [f, fl] of Object.entries(d.flows || {})) {
     if (!fl || typeof fl !== "object") continue;
     const steps = Array.isArray(fl.steps) ? fl.steps : [];
-    if (fl.tab ? fl.tab === tid : steps.length > 0 && steps.every((st) => st && mine.has(st.agent || st.shell))) out.push(f);
+    if (fl.tab ? String(fl.tab).toLowerCase() === tid.toLowerCase() : steps.length > 0 && steps.every((st) => st && mine.has(st.agent || st.shell))) out.push(f);
   }
   return out;
 }
@@ -927,7 +927,7 @@ function tabSource(tid) {
   for (const [f, fl] of Object.entries(d.flows || {})) {
     if (!fl || typeof fl !== "object") continue;
     const steps = Array.isArray(fl.steps) ? fl.steps : [];
-    if (fl.tab ? fl.tab === tid : steps.length > 0 && steps.every((st) => st && mine.has(st.agent || st.shell))) flows[f] = fl;
+    if (fl.tab ? String(fl.tab).toLowerCase() === tid.toLowerCase() : steps.length > 0 && steps.every((st) => st && mine.has(st.agent || st.shell))) flows[f] = fl;
   }
   return { kind: "tab", id: tid, tab: d.tabs[tid], flows, orchKey: tid.toLowerCase() + "-orch" };
 }

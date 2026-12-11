@@ -212,7 +212,8 @@ def test_page_flow_rule_matches_tab_flows():
     data["flows"].update({"free": {"steps": [{"agent": "coder", "prompt": "x"}, {"shell": "build", "run": "y"}]},
                           "mixed": {"steps": [{"agent": "coder", "prompt": "x"}, {"agent": "one", "prompt": "y"}]},
                           "orch": {"steps": [{"agent": "dev-orch", "prompt": "x"}]},
-                          "other": {"tab": "solo", "steps": [{"agent": "coder", "prompt": "x"}]}})
+                          "other": {"tab": "solo", "steps": [{"agent": "coder", "prompt": "x"}]},
+                          "upper": {"tab": "DEV", "steps": [{"agent": "coder", "prompt": "x"}]}})
     if shutil.which("node") is None:
         pytest.skip("node가 없습니다")
     js = piece("tabFlowNames") + piece("allMembers") + piece("hasOrch") + \
@@ -480,3 +481,11 @@ def test_page_template_editor_does_not_use_the_loop_widgets():
     editor = "".join(piece(n) for n in re.findall(r"^(?:async )?function (editTpl\w*)\(", PAGE, re.MULTILINE))
     assert editor and not re.search(r"loopHead|loopCard|openAddLoop|setTestCommand|loopForm", editor)
     assert "[판정]" in piece("renderPipe") and "loopHead(fname, f)" in piece("renderFlows")
+
+
+def test_tab_flows_tab_name_ignores_case():
+    data = yaml.safe_load(CONFIG)
+    data["flows"]["lower"] = {"tab": "DEV", "steps": [{"agent": "coder", "prompt": "x"}]}
+    assert "lower" in tab_flows(data, "dev") and "lower" in tab_flows(data, "Dev")
+    data["flows"]["bad"] = {"tab": 5, "steps": [{"agent": "coder", "prompt": "x"}]}
+    assert "bad" not in tab_flows(data, "dev")  # a non-string tab neither matches nor raises

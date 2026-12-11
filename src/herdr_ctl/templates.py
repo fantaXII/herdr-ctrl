@@ -140,7 +140,7 @@ def tab_flows(data: dict, tab_id: str) -> list[str]:
         if not isinstance(f, dict):
             continue
         if f.get("tab"):
-            if f["tab"] == tab_id:
+            if isinstance(f["tab"], str) and f["tab"].lower() == tab_id.lower():  # as config.py resolves it
                 out.append(fname)
             continue
         steps = f.get("steps") if isinstance(f.get("steps"), list) else []

@@ -914,3 +914,9 @@ def test_apply_failure_is_saved_listed_and_shown(client, tmp_path, herdr):
     assert [x["error"] for x in ch["changes"] if x["name"] == "x1"] == [c["error"]]
     page = (Path(ui_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
     assert "지난 반영 실패" in page and "c.error" in page and 'r.includes("✘")' in page
+
+
+def test_deeply_nested_json_is_400(client):
+    r, payload = client.req("POST", "/api/projects", raw=b"[" * 100000 + b"]" * 100000,
+                            headers={"Content-Type": "application/json"})
+    assert r.status == 400 and "JSON" in payload.decode()

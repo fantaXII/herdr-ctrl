@@ -297,3 +297,11 @@ def test_numeric_tab_ids_are_allowed(tmp_path):
     assert [i for i in issues if i.level == "error"] == []
     assert [t.name for t in cfg.tabs] == ["1", "2"] and cfg.tab("1").orchestrator.name == "1-orch"
     assert data["flows"]["f"]["tab"] == "1"
+
+
+def test_worktree_names_cannot_start_with_dash(tmp_path):
+    (tmp_path / ".git").mkdir()
+    for key, text in (("branch", "{ branch: -D }"), ("base", "{ branch: ok, base: --all }")):
+        t = SAMPLE.replace("role_update: confirm", f"role_update: confirm\n    worktree: {text}")
+        cfg, issues = check(t, root=tmp_path)
+        assert cfg is None and f"tabs.X.worktree.{key}" in paths(issues, "error")

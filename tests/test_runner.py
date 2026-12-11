@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -402,3 +403,25 @@ def test_opencode_waits_longer_after_a_start(monkeypatch):
     assert runner_mod.ready_grace_s("claude") == runner_mod.READY_GRACE_S
     monkeypatch.setenv("HC_READY_GRACE_S", "3")
     assert runner_mod.ready_grace_s("opencode") == 3.0
+
+
+def test_spawn_worker_keeps_progress_the_worker_saved(ready, monkeypatch):
+    """The CLI saves only the pid onto the run as it is on disk, not its older copy of the whole run."""
+    import subprocess
+
+    from herdr_ctl import runner as R
+    rec = create_run(ready.project, ready.cfg.flows["build-review-x"])
+
+    class P:
+        pid = os.getpid()
+
+    def popen(*a, **k):  # the worker is up and has already saved progress
+        disk = R.load_run(ready.project, rec["id"])
+        disk.update(status="running", current=1)
+        R.save_run(ready.project, disk)
+        return P()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    pid = R.spawn_worker(ready.project, rec)
+    disk = R.load_run(ready.project, rec["id"])
+    assert (disk["status"], disk["current"], disk["pid"]) == ("running", 1, pid)
+    assert rec["pid"] == pid and rec["pid_start"] == disk["pid_start"]  # the caller's copy has it too
