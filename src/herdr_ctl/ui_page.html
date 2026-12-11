@@ -1062,6 +1062,7 @@ function copyTab(o, plan, quiet) {
     if (c.tab) c.tab = o.id;  // pinned flows follow the new tab; untabbed ones stay untabbed
     for (const st of c.steps || []) {
       if (st.agent in map) st.agent = map[st.agent]; if (st.shell in map) st.shell = map[st.shell];
+      if (st.fail_to in map) st.fail_to = map[st.fail_to];
       if (st.prompt) st.prompt = fix(st.prompt); if (st.run) st.run = fix(st.run);
     }
     d.flows[n] = c;
@@ -1382,6 +1383,7 @@ function editTplRename(o, from, to, isShell) {  // member rename: flow steps, pr
   for (const f of Object.values(o.flows)) for (const st of f.steps || []) {
     if (st.agent === from) st.agent = to;
     if (st.shell === from) st.shell = to;
+    if (st.fail_to === from) st.fail_to = to;
     if (st.prompt) st.prompt = renameRefs(st.prompt, map);
     if (st.run) st.run = renameRefs(st.run, map);
   }
@@ -1390,7 +1392,7 @@ function editTplRename(o, from, to, isShell) {  // member rename: flow steps, pr
 function editTplRemove(o, name, isShell) {
   const users = Object.entries(o.flows).flatMap(([fn, f]) => (f.steps || []).filter((st) => st.agent === name || st.shell === name).map(() => fn));
   if (users.length && !confirm("'" + name + "'을(를) 쓰는 flow 단계 " + users.length + "개도 함께 지울까요? (" + [...new Set(users)].join(", ") + ")")) return;
-  for (const f of Object.values(o.flows)) f.steps = (f.steps || []).filter((st) => st.agent !== name && st.shell !== name);
+  o.err = Object.entries(o.flows).map(([fn, f]) => removeSteps(fn, f, (st) => st.agent === name || st.shell === name)).filter(Boolean).join("\n");
   if (isShell) delete o.tab.shells[name]; else { delete o.tab.agents[name]; delete o.roles[name]; }
   editTplBody(o);
 }
@@ -1444,7 +1446,7 @@ function editTplBody(o) {
           h("span", { class: "row", style: "gap:2px;flex-wrap:nowrap" },
             h("button", { "aria-label": "위로", disabled: i === 0, onclick: () => move(i, -1) }, "↑"),
             h("button", { "aria-label": "아래로", disabled: i === f.steps.length - 1, onclick: () => move(i, 1) }, "↓"),
-            h("button", { class: "danger", "aria-label": "단계 삭제", onclick: () => { f.steps.splice(i, 1); redraw(); } }, "×")))),
+            h("button", { class: "danger", "aria-label": "단계 삭제", onclick: () => { o.err = removeSteps(fn, f, (x) => x === st); redraw(); } }, "×")))),
         h("p", { class: "row small", style: "margin-bottom:0" },
           h("button", { disabled: !members.length, onclick: () => { f.steps.push({ agent: members[0], prompt: "" }); redraw(); } }, "+ agent 단계"),
           h("button", { disabled: !shells.length, title: shells.length ? "" : "쉘 멤버가 없습니다", onclick: () => { f.steps.push({ shell: shells[0], run: "" }); redraw(); } }, "+ shell 단계 ⚠")));
@@ -1782,14 +1784,26 @@ function stepsNote(names) {
   return hits.length ? names.join(", ") + "을(를) 쓰는 " + hits.map(([f, n]) => "flow '" + f + "'의 단계 " + n + "개").join(", ") +
     "도 함께 삭제합니다 (단계가 남지 않는 flow는 flow째 삭제)." : "";
 }
+// Takes the steps `gone` picks out of flow `f`. A verdict (`fail_to`) whose target step goes with them is removed too, and
+// `rounds` once no loop is left, so the flow stays valid. Returns what to tell the user ("" when nothing was removed so).
+function removeSteps(fname, f, gone) {
+  const found = (list, i) => list.slice(0, i).some((p) => p.agent === list[i].fail_to);
+  const had = (f.steps || []).filter((st, i) => st.fail_to && found(f.steps, i));
+  f.steps = (f.steps || []).filter((st) => !gone(st));
+  const lost = [];
+  f.steps.forEach((st, i) => { if (had.includes(st) && !found(f.steps, i)) { delete st.fail_to; lost.push(i + 1); } });
+  if (had.length && !f.steps.some((st) => st.fail_to)) delete f.rounds;
+  return lost.length ? "flow '" + fname + "': 되돌아갈 단계가 없어져 " + lost.join(", ") + "단계의 판정(fail_to)을 지웠습니다" : "";
+}
 function dropSteps(names, asked = false) {
   const { uses, hits } = stepHits(names);
   if (!hits.length) return true;
   if (!asked && !confirm(stepsNote(names) + "\n계속할까요?")) return false;
   for (const [fname] of hits) {
     const f = S.data.flows[fname];
-    f.steps = f.steps.filter((st) => !uses(st));
+    const note = removeSteps(fname, f, uses);
     if (!f.steps.length) delete S.data.flows[fname];
+    else if (note) toast(note, null, true);
   }
   return true;
 }
@@ -1803,6 +1817,7 @@ function renameMember(oldName, newName, prose) {
     for (const st of (f && f.steps) || []) {
       if (st.agent === oldName) st.agent = newName;
       if (st.shell === oldName) st.shell = newName;
+      if (st.fail_to === oldName) st.fail_to = newName;
       if (typeof st.prompt === "string") st.prompt = fix(st.prompt);
       if (typeof st.run === "string") st.run = fix(st.run);
     }
@@ -3029,6 +3044,7 @@ function renderStep(f, st, i, members, fname) {
     const s = e.target.value === "shell"
       ? { shell: (members.find((m) => m.type === "shell") || {}).name || "", run: "", on_fail: "stop" }
       : { agent: (members.find((m) => m.type === "agent") || {}).name || "", prompt: "" };
+    if (st.fail_to) s.fail_to = st.fail_to;  // changing the kind keeps the verdict
     f.steps[i] = s; changed(); } },
     h("option", { value: "agent", selected: !isShell }, "agent"), h("option", { value: "shell", selected: isShell }, "shell"));
   const targetSel = h("select", { "aria-label": "대상", onchange: (e) => { if (isShell) st.shell = e.target.value; else st.agent = e.target.value; changed(); } },
@@ -3044,7 +3060,7 @@ function renderStep(f, st, i, members, fname) {
     h("div", { class: "row", style: "flex-wrap:nowrap" },
       h("button", { title: "위로", onclick: () => move(-1), disabled: i === 0 }, "↑"),
       h("button", { title: "아래로", onclick: () => move(1), disabled: i === f.steps.length - 1 }, "↓"),
-      h("button", { class: "danger", title: "삭제", onclick: () => { f.steps.splice(i, 1); changed(); } }, "✕")));
+      h("button", { class: "danger", title: "삭제", onclick: () => { const note = removeSteps(fname, f, (x) => x === st); if (note) toast(note, null, true); changed(); } }, "✕")));
 }
 
 // ------------------------------------------------------------------ apply

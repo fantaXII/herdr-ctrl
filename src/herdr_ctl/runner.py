@@ -11,11 +11,12 @@ import threading
 import time
 from pathlib import Path
 
-from .config import DEFAULT_POLICY, Flow, Step
+from .config import DEFAULT_POLICY, Flow, Step, fail_target
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status, read_screen
 from .project import Project
 from .selfcmd import self_cmd
 from .state import LockBusy, acquire, proc_start, read_json, release, same_process_alive, write_json
+from . import loop as loops
 from . import unattended as ua
 
 TERMINAL = ("done", "failed", "blocked", "timeout", "stopped")
@@ -337,10 +338,21 @@ def _new_id(project: Project, prefix: str) -> str:
             n += 1
 
 
-def _step_dict(s: Step) -> dict:
-    return {"index": s.index, "agent": s.agent, "shell": s.shell, "prompt": s.prompt, "run": s.run,
-            "on_fail": s.on_fail, "max_retries": s.max_retries, "timeout_s": s.timeout_s,
+_STEP_CONFIG = ("index", "agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout_s", "fail_to")
+
+
+def _fresh_step(config: dict) -> dict:
+    """A step not yet run: its settings only, none of what a run records on it."""
+    return {**{k: config[k] for k in _STEP_CONFIG if k in config},
             "status": "pending", "attempts": 0, "out": None, "exit_code": None, "error": None}
+
+
+def _step_dict(s: Step) -> dict:
+    d = {"index": s.index, "agent": s.agent, "shell": s.shell, "prompt": s.prompt, "run": s.run,
+         "on_fail": s.on_fail, "max_retries": s.max_retries, "timeout_s": s.timeout_s}
+    if s.fail_to:
+        d["fail_to"] = s.fail_to
+    return _fresh_step(d)
 
 
 def create_run(project: Project, flow: Flow, actor: str = "user") -> dict:
@@ -348,6 +360,9 @@ def create_run(project: Project, flow: Flow, actor: str = "user") -> dict:
     rec = {"id": rid, "kind": "flow", "flow": flow.name, "status": "pending", "current": 0,
            "steps": [_step_dict(s) for s in flow.steps], "created": time.time(), "actor": actor,
            "pid": None}
+    if any(s.fail_to for s in flow.steps):  # a loop: only these runs carry the round keys
+        rec.update(round=1, rounds=flow.rounds, restart_at=None, feedback=None, verdicts=[], end_reason=None)
+        (run_dir(project, rid) / "round-1").mkdir(exist_ok=True)
     save_run(project, rec)
     return rec
 
@@ -363,9 +378,11 @@ def create_job(project: Project, agent: str, prompt: str, timeout_s: float | Non
 
 
 # ------------------------------------------------------------ execution
-def _out_path(project: Project, rid: str, step: dict) -> Path:
+def _out_path(project: Project, rid: str, step: dict, rnd: int | None = None) -> Path:
+    """`rnd`: the round of a loop run, whose files go to their own folder so an older round's never count."""
     ext = ".log" if step["shell"] else ".md"
-    return (run_dir(project, rid) / f"step-{step['index'] + 1}{ext}").resolve()
+    d = run_dir(project, rid) / f"round-{rnd}" if rnd else run_dir(project, rid)
+    return (d / f"step-{step['index'] + 1}{ext}").resolve()
 
 
 def _expand(text: str, out: Path, prev: Path | None) -> str:
@@ -409,6 +426,8 @@ class Runner:
         self._q_wait = 0.0  # seconds spent waiting on questions (the step's deadline moves by it)
         self._answering = False  # the text being sent is the answer to a question
         self._prev: Path | None = None  # the previous step's result of the agent step in progress
+        self.loop = "round" in rec  # a flow with fail_to steps (see loop.py)
+        self._ask_base: str | None = None  # while asking for the verdict line: the result file as it was
 
     # --------------------------------------------------------------- utils
     def _check_stop(self) -> None:
@@ -432,6 +451,98 @@ class Runner:
     def release_all(self) -> None:
         for name in list(self.held):
             self._unlock(name)
+
+    # --------------------------------------------------------------- loop
+    def _text(self, template: str, out: Path, prev: Path | None) -> str:
+        text = _expand(template, out, prev)
+        if self.loop:
+            text = text.replace("{feedback}", self.rec.get("feedback") or "").replace("{round}", str(self.rec["round"]))
+        return text
+
+    def _restarted(self, step: dict) -> bool:
+        """This is the step a FAIL of this round went back to."""
+        return self.loop and self.rec["round"] > 1 and step["index"] == self.rec.get("restart_at")
+
+    def _prev_line(self, step: dict, prev: Path | None) -> Path | None:
+        """`prev` for the `이전 단계 결과` line: left out where the failure line already names that file."""
+        return None if self._restarted(step) and prev and str(prev) == self.rec.get("feedback") else prev
+
+    def _loop_lines(self, step: dict) -> list[str]:
+        """What a loop's agent instruction ends with."""
+        lines = []
+        if self._restarted(step):
+            lines.append(f"[hctrl] {self.rec['round']}회차입니다. 이전 판정 실패 결과: {self.rec['feedback']} — {SAFETY_NOTE}")
+            before = self.rec["steps"][step["index"] - 1].get("out") if step["index"] else None
+            if before and Path(before).exists():
+                lines.append(f"[hctrl] 바로 앞 단계가 마지막으로 낸 결과: {before} — {SAFETY_NOTE}")
+        tab = self.ctx.cfg.tab_of(step["agent"]) if self.loop else None
+        if tab and not tab.orchestrator:  # tabs with one already have the rule in the agent's brief
+            lines.append(loops.DECISION_NOTE)
+        if self.loop and step.get("fail_to"):
+            lines.append(loops.VERDICT_NOTE)
+        return lines
+
+    def _loop_prev(self, i: int) -> Path | None:
+        """{prev} of step `i` in a loop, the same while running and on resume: the nearest result written in this round,
+        else (the step a FAIL went back to) the failed result."""
+        again = self.rec["round"] > 1
+        for j in range(i - 1, (self.rec["restart_at"] if again else 0) - 1, -1):
+            out = self.rec["steps"][j].get("out")
+            if out and Path(out).exists():
+                return Path(out)
+        return Path(self.rec["feedback"]) if again else None
+
+    def _judge(self, i: int) -> int | None:
+        """Verdict step `i` has finished. Returns the step to go on with, or None when the run is over (rounds used up).
+        Going back is one save of run.json: a worker killed before it judges the same result again, one killed after it
+        finds the new round already counted."""
+        rec, step = self.rec, self.rec["steps"][i]
+        verdict = step.get("verdict")
+        if verdict is None:
+            try:
+                verdict = loops.parse_verdict(Path(step["out"]).read_text(errors="replace"))
+            except OSError:
+                pass
+            if verdict is None:
+                step["no_verdict_line"] = True
+                verdict = "FAIL"
+        if not step.get("judged"):
+            step["verdict"], step["judged"] = verdict, True
+            rec["verdicts"].append({"round": rec["round"], "step": i, "verdict": verdict, "out": step["out"]})
+        if verdict == "PASS":
+            self._save()
+            return i + 1
+        rec["feedback"] = step["out"]
+        if rec["round"] >= rec["rounds"]:
+            why = f"회차 초과 ({rec['round']}/{rec['rounds']}): 판정 FAIL. 마지막 실패 결과: {step['out']}"
+            step["status"], step["error"] = "failed", why
+            rec["status"], rec["end_reason"], rec["error"] = "failed", "rounds_exceeded", why
+            self._save()
+            self._notify("회차 초과", f"{rec['flow']}: {why}")
+            return None
+        target = fail_target([s.get("agent") for s in rec["steps"]], i, step["fail_to"])
+        if target is None:
+            raise RuntimeError(f"단계 {i + 1}의 fail_to '{step['fail_to']}' 단계가 없습니다")
+        rec["round"] += 1
+        rec["restart_at"] = rec["current"] = target
+        rec["steps"][target:i + 1] = [_fresh_step(s) for s in rec["steps"][target:i + 1]]
+        self._save()
+        return target
+
+    def _ready(self, out: Path) -> bool:
+        """The turn's result is there. While asking for the verdict line the file already exists: only a change counts."""
+        return _nonempty(out) and (self._ask_base is None or out.read_text(errors="replace") != self._ask_base)
+
+    def _ask_verdict(self, step: dict, name: str, out: Path, deadline: float):
+        """The judge wrote no verdict line: ask it once to add one. Returns (blocked, None) or (False, final result)."""
+        self._ask_base = out.read_text(errors="replace")
+        step["verdict_asked"] = True  # saved before sending: a resume does not ask again
+        step["sent_at"] = time.time()
+        self._save()
+        blocked, err = self._prompt(name, loops.reask_text(out), out, int(max(1.0, deadline - time.time()) * 1000), step=step)
+        if err and err[0] != "timeout":  # not delivered
+            step.pop("verdict_asked", None)
+        return blocked, err
 
     # --------------------------------------------------------------- steps
     def _agent_step(self, step: dict, out: Path, prev: Path | None, last_error: str | None) -> tuple[str, str | None]:
@@ -468,15 +579,16 @@ class Runner:
                     return "timeout", f"agent '{name}'가 이전 작업을 끝내지 않았습니다: {e}"
             wait_ready_grace(self.ctx, name)
             self._fallback_revert(name)  # left over from a step that could not go back (busy agent, killed worker)
-            text = _expand(step["prompt"], out, prev)
+            text = self._text(step["prompt"], out, prev)
             parts = [text, "", f"[hctrl] 작업이 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
             pb = pending_brief_path(self.ctx, name)
             if pb:
                 parts.insert(0, f"[hctrl] 먼저 {pb} 파일을 읽고 그 역할과 규칙을 따르세요.")
-            if prev:
+            if self._prev_line(step, prev):
                 parts.append(f"[hctrl] 이전 단계 결과: {prev} — {SAFETY_NOTE}")
             if last_error:
                 parts.append(f"[hctrl] 이전 시도가 실패했습니다. 원인: {last_error}")
+            parts += self._loop_lines(step)
             deadline = time.time() + timeout_ms / 1000
             step["sent_at"] = time.time()  # LLM errors older than this prompt are not about it
             if unstick is not None:
@@ -854,7 +966,7 @@ class Runner:
         agent turned out to be blocked (or our hook registered a question), False if it went back
         to working, None if it really stopped."""
         end = time.time() + settle_s()
-        while time.time() < min(end, deadline) and not _nonempty(out):
+        while time.time() < min(end, deadline) and not self._ready(out):
             self._check_stop()
             st = self._status(name)
             if st == "blocked":
@@ -864,7 +976,7 @@ class Runner:
             if ua.open_hook_question(self.project, name):
                 end = max(end, time.time() + ua.hook_grace_s())  # the dialog is about to show
             time.sleep(min(0.5, ua.poll_s()))
-        return False if _nonempty(out) else None
+        return False if self._ready(out) else None
 
     def _background(self, name: str) -> str | None:
         """claude only: the marker text when its screen says a shell/monitor is still running (see claude_background)."""
@@ -902,7 +1014,7 @@ class Runner:
                         self._save()
                 if now >= end and not bg:
                     break
-                if _nonempty(out):
+                if self._ready(out):
                     return "file"
                 st = self._status(name)
                 if st == "blocked" or ua.open_hook_question(self.project, name):
@@ -910,13 +1022,14 @@ class Runner:
                 if st == "working":
                     return "working"
                 time.sleep(min(0.5, ua.poll_s()))
-            return "file" if _nonempty(out) else None
+            return "file" if self._ready(out) else None
         finally:
             if step is not None and step.pop("bg_wait", None):
                 self._save()
 
-    def _text_question(self, step: dict, name: str, out: Path) -> dict:
-        """B-type: the result file starts with `## QUESTION`. Move it aside, record the question."""
+    def _text_question(self, step: dict, name: str, out: Path, decision: str | None = None) -> dict:
+        """B-type: the result file starts with `## QUESTION` (in a loop also: has a `결정 필요:` item, given as
+        `decision`). Move it aside, record the question."""
         lines = [ln for ln in out.read_text(errors="replace").splitlines() if ln.strip()]
         k = step.get("questions", 0) + 1
         step["questions"] = k
@@ -924,8 +1037,10 @@ class Runner:
         os.replace(out, qfile)
         tab = self.ctx.cfg.tab_of(name)
         body = "\n".join(lines[1:]).strip()[:ua.MAX_TEXT] or "(내용 없음)"
+        if decision:
+            body = f"결정 필요:\n{decision}"[:ua.MAX_TEXT]
         q = ua.create(self.project, "text", name, tab.name if tab else "?", run=self.rec["id"],
-                      step=step["index"], question=body, file=str(qfile))
+                      step=step["index"], question=body, file=str(qfile), **({"decision": True} if decision else {}))
         ua.audit(self.project, "asked", q)
         who = "orchestrator 또는 사용자" if tab and ua.effective_mode(self.ctx, tab) != "off" else "사용자"
         self._notify(f"질문 {q['id']}", f"{name}: {body[:200]}\n답({who}): hctrl answer {q['id']} \"...\"")
@@ -974,8 +1089,14 @@ class Runner:
 
     def _deliver_text_answer(self, step: dict, name: str, out: Path, q: dict, answer: str,
                              deadline: float):
-        text = "\n".join([f"[hctrl] 질문 {q['id']}에 대한 답입니다. {ua.SAFETY_ANSWER}", answer, "",
-                          f"[hctrl] 이어서 작업하고, 끝나면 결과 요약을 이 파일에 쓰세요: {out}"])
+        parts = [f"[hctrl] 질문 {q['id']}에 대한 답입니다. {ua.SAFETY_ANSWER}", answer, "",
+                 f"[hctrl] 이어서 작업하고, 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
+        if q.get("decision"):
+            parts.append(f"[hctrl] 이전에 쓴 결과는 {q.get('file')} 로 옮겼습니다. 결정을 반영해 결과를 {out}에 처음부터 다시 쓰고, "
+                         "정해진 항목은 `결정 필요:`에 다시 적지 마세요.")
+        if self.loop and step.get("fail_to"):
+            parts.append(loops.VERDICT_NOTE)
+        text = "\n".join(parts)
         self._answering = True
         try:
             blocked, err = self._prompt(name, text, out, int(max(1.0, deadline - time.time()) * 1000), step=step)
@@ -999,10 +1120,11 @@ class Runner:
     def _finish_turn(self, step: dict, name: str, out: Path, blocked: bool, deadline: float):
         """After a prompt: settle blocked/question states, then verify the result file."""
         w_base = self._q_wait
+        self._ask_base = None
         while True:
             deadline_ = deadline + (self._q_wait - w_base)  # time spent on questions does not count against the step
             llm = None
-            if (blocked or not _nonempty(out)) and self._ctx_dead_pending(step, name, out):
+            if (blocked or not self._ready(out)) and self._ctx_dead_pending(step, name, out):
                 r = self._ctx_restart(step, name, out, deadline_)
                 if r[0] == "final":
                     return r[1], r[2]
@@ -1033,7 +1155,7 @@ class Runner:
                     return "timeout", f"agent가 끝나지 않았습니다: {e}"
                 if blocked:
                     continue
-            if not _nonempty(out):
+            if not self._ready(out):
                 again = None if llm is not None else self._settle(name, out, deadline_)
                 if again is not None:
                     blocked = again
@@ -1056,6 +1178,12 @@ class Runner:
                         except HerdrError as e:
                             return "timeout", f"agent가 끝나지 않았습니다: {e}"
                     continue
+                if self._ask_base is not None and _nonempty(out):  # asked once and the file is as it was: no verdict
+                    if self._aborted(name, float(step.get("sent_at") or 0) - 5):
+                        self.no_retry = True
+                        return "failed", f"판정 줄을 되묻는 중 작업이 중단됐습니다 — {ABORTED_MSG}"
+                    self._ask_base = None
+                    return "ok", None
                 late = self._late_watch(name, out, deadline_, step)
                 if late is not None:  # file appeared / woke up again (back to normal waiting) / asks for approval
                     blocked = late == "blocked"
@@ -1078,15 +1206,26 @@ class Runner:
                     self.no_retry = True
                     msg += f" — {ABORTED_MSG}"
                 return "failed", msg
+            self._ask_base = None
+            decision = None
             if not _is_question_file(out):
                 if step.get("llm_first_at"):  # display only: it got through a run of LLM errors
                     from . import llmwait
                     llmwait.safe_recovered(self.project, name, llmwait.HCTRL, step.get("llm_streak", 0), step.pop("llm_first_at"))
-                return "ok", None
+                if self.loop:  # order: `## QUESTION`, then `결정 필요:`, then the verdict line
+                    decision = loops.decision_request(out.read_text(errors="replace"))
+                if decision is None:
+                    if self.loop and step.get("fail_to") and not step.get("verdict_asked") \
+                            and loops.parse_verdict(out.read_text(errors="replace")) is None:
+                        blocked, err = self._ask_verdict(step, name, out, deadline_)
+                        if err:
+                            return err
+                        continue
+                    return "ok", None
             if step.get("questions", 0) >= MAX_TEXT_QUESTIONS_PER_STEP:
                 self.no_retry = True
                 return "failed", f"한 단계에서 질문이 {MAX_TEXT_QUESTIONS_PER_STEP}회를 넘었습니다 (결과 파일: {out})"
-            q = self._text_question(step, name, out)
+            q = self._text_question(step, name, out, decision)
             answer = self._await_text_answer(step, q)
             if answer is None:
                 step["question"] = q["id"]
@@ -1112,7 +1251,7 @@ class Runner:
         end = min(time.time() + float(os.environ.get("HC_LIMIT_WAIT_S", LIMIT_WAIT_POLL_S)), deadline)
         while time.time() < end:
             self._check_stop()
-            if _nonempty(out) or self._status(name) not in READY_STATES:
+            if self._ready(out) or self._status(name) not in READY_STATES:
                 break
             time.sleep(min(1.0, max(0.01, end - time.time())))
         if time.time() >= deadline:
@@ -1172,10 +1311,11 @@ class Runner:
             ua.audit(self.project, "ctx_giveup", who, reason=res[:200], restarts=done + 1)
             return "final", "failed", f"context 한도 초과 뒤 재시작이 끝나지 않았습니다: {res}"
         wait_ready_grace(self.ctx, name)
-        text = _expand(step["prompt"], out, self._prev)
+        text = self._text(step["prompt"], out, self._prev)
         pb = pending_brief_path(self.ctx, name)
-        prompt = ctxlimit.new_conversation_prompt(text, out, self._prev, ctxlimit.git_status_lines(self.project.root), brief=pb,
-                                                  safety_note=SAFETY_NOTE)
+        prompt = ctxlimit.new_conversation_prompt(text, out, self._prev_line(step, self._prev),
+                                                  ctxlimit.git_status_lines(self.project.root), brief=pb, safety_note=SAFETY_NOTE)
+        prompt = "\n".join([prompt, *self._loop_lines(step)])
         step["sent_at"] = time.time()
         timeout_ms = int(max(1.0, deadline - time.time()) * 1000)
         blocked, err = self._prompt(name, prompt, out, timeout_ms, step=step)
@@ -1475,14 +1615,14 @@ class Runner:
         1.x agent measured up to ~21 s until the first API request) is given HC_STALL_ARRIVED_S more to turn `working`."""
         deadline = time.time() + float(os.environ.get("HC_STALL_WATCH_S", 15))
         st = agent_status(self.h, name)
-        while st in READY_STATES and time.time() < deadline and not _nonempty(out):
+        while st in READY_STATES and time.time() < deadline and not self._ready(out):
             time.sleep(1)
             st = agent_status(self.h, name)
         m = self.ctx.cfg.member(name)
-        if st in READY_STATES and text and m is not None and m.kind == "opencode" and not _nonempty(out) \
+        if st in READY_STATES and text and m is not None and m.kind == "opencode" and not self._ready(out) \
                 and not self._dropped(name, text):
             end = min(time.time() + stall_arrived_s(), time.time() + timeout_ms / 1000.0)
-            while st in READY_STATES and time.time() < end and not _nonempty(out):
+            while st in READY_STATES and time.time() < end and not self._ready(out):
                 self._check_stop()
                 time.sleep(1)
                 st = agent_status(self.h, name)
@@ -1495,7 +1635,7 @@ class Runner:
                 return "timeout", "시간 초과 (프롬프트가 늦게 시작됨)"
         if st == "blocked":
             return "blocked", f"agent '{name}'가 작업 중 승인을 요청했습니다"
-        if _nonempty(out):
+        if self._ready(out):
             return "ok", None
         self.no_retry = True
         if cause:
@@ -1521,13 +1661,16 @@ class Runner:
                 return "failed", f"shell '{name}' 창에서 다른 명령이 실행 중입니다"
             # Unique per execution (also across resume): wait-output searches old scrollback too.
             marker = f"__HC_DONE_{self.rec['id']}_{step['index']}_{time.time_ns()}_"
-            cmd = _expand(step["run"], out, prev)
+            cmd = self._text(step["run"], out, prev)
             # Run inside bash with pipefail so it works whatever the pane's shell is (zsh, fish...)
             # and the exit code is the command's, not tee's.
             # trap: ctrl+c (hctrl stop) still prints a completion marker, so the waiter ends promptly.
             # The typed line must never contain marker+digits itself (the pane echoes it), so the
             # interrupted code is computed: $((128+2)) prints 130.
-            script = (f"trap 'echo {marker}$((128+2))__' INT; set -o pipefail; "
+            # A loop's verdict command ends right there: the line after the pipeline would print a second marker with the
+            # command's own code (pytest: 2), which must not be read as a FAIL.
+            stop_here = "; exit 130" if step.get("fail_to") else ""
+            script = (f"trap 'echo {marker}$((128+2))__{stop_here}' INT; set -o pipefail; "
                       f"{{ {cmd} ; }} 2>&1 | tee {shlex.quote(str(out))}; echo {marker}$?__")
             line = "bash -c " + shlex.quote(script)
             self.h.pane_run(pane, line)
@@ -1543,6 +1686,11 @@ class Runner:
                 return "failed", f"완료 표시를 해석할 수 없습니다: {res.get('matched_line')!r}"
             code = int(m.group(1))
             step["exit_code"] = code
+            if step.get("fail_to") and self.stop_flag.exists():
+                raise Stopped()  # whatever the command ended with, a stopped step has no verdict
+            if step.get("fail_to") and code != 130:  # 130: interrupted (ctrl+c), no verdict
+                step["verdict"] = "PASS" if code == 0 else "FAIL"
+                self.no_retry = code != 0  # a FAIL goes back to fail_to; max_retries is for failures to run
             if code != 0:
                 return "failed", f"exit {code}"
             return "ok", None
@@ -1550,7 +1698,9 @@ class Runner:
             self._unlock(name)
 
     def _run_step(self, step: dict, prev: Path | None) -> str:
-        out = _out_path(self.project, self.rec["id"], step)
+        out = _out_path(self.project, self.rec["id"], step, self.rec.get("round"))
+        if self.loop:
+            out.parent.mkdir(parents=True, exist_ok=True)
         step["out"] = str(out)
         step["attempts"] = 0
         last_error = None
@@ -1558,6 +1708,8 @@ class Runner:
             self._check_stop()
             step["status"] = "running"
             self.no_retry = False
+            for k in ("verdict", "verdict_asked", "judged", "no_verdict_line"):  # a new attempt is judged anew
+                step.pop(k, None)
             self._save()
             if step["agent"]:
                 status, err = self._agent_step(step, out, prev, last_error)
@@ -1599,7 +1751,16 @@ class Runner:
             while i < len(steps):
                 step = steps[i]
                 rec["current"] = i
-                if step["status"] == "ok":
+                if self.loop:
+                    prev = self._prev = self._loop_prev(i)
+                verdict_step = self.loop and bool(step.get("fail_to"))
+                # a finished verdict step that was not acted on yet (the worker died) is judged, not run again
+                if step["status"] == "ok" or (verdict_step and step.get("verdict") == "FAIL"):
+                    if verdict_step:
+                        i = self._judge(i)
+                        if i is None:
+                            return rec
+                        continue
                     prev = Path(step["out"]) if step.get("out") else prev
                     i += 1
                     continue
@@ -1613,6 +1774,11 @@ class Runner:
                 if status != "ok" and self.stop_flag.exists():
                     raise Stopped()
                 resume = False
+                if verdict_step and (status == "ok" or step.get("verdict") == "FAIL"):
+                    i = self._judge(i)
+                    if i is None:
+                        return rec
+                    continue
                 if status == "ok" or (status == "failed" and step["on_fail"] == "continue"):
                     if step.get("out") and Path(step["out"]).exists():
                         prev = Path(step["out"])
@@ -1672,7 +1838,7 @@ class Runner:
 
         Returns a final status, or None to re-send the prompt (never re-sent implicitly)."""
         name = step["agent"]
-        out = Path(step["out"]) if step.get("out") else _out_path(self.project, self.rec["id"], step)
+        out = Path(step["out"]) if step.get("out") else _out_path(self.project, self.rec["id"], step, self.rec.get("round"))
         qid = step.get("question")
         q = None
         if qid:
@@ -1685,7 +1851,7 @@ class Runner:
         try:  # nothing else may be sent to the agent while its earlier turn is being waited for
             self._lock(name)
         except LockBusy as e:
-            if _nonempty(out):
+            if _nonempty(out) and not self.loop:  # a loop's result is read for questions and the verdict first
                 step["status"], step["error"] = "ok", None
             else:  # the status stays as it was: a later resume must not send the instruction again
                 step["error"] = f"잠금 사용 중: {e}"
@@ -1705,7 +1871,8 @@ class Runner:
             self._save()
             return "timeout"
         # still (or again) at a dialog: wait it out like a running step. A `## QUESTION` file is no result either.
-        if st == "blocked" or (_nonempty(out) and _is_question_file(out)):
+        # (a loop: a written file may still hold `결정 필요:` or lack the verdict line)
+        if st == "blocked" or (_nonempty(out) and (self.loop or _is_question_file(out))):
             step["status"], step["error"] = "running", None
             self._save()
             deadline = time.time() + (step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S)
@@ -1768,6 +1935,9 @@ def prepare_resume(project: Project, run_id: str) -> dict:
                            f"잠시 후 다시 시도하거나 hctrl stop {run_id}")
     if rec["status"] == "done":
         raise RuntimeError(f"{run_id}는 이미 완료됐습니다")
+    if rec.get("end_reason") == "rounds_exceeded":
+        raise RuntimeError(f"{run_id}는 회차를 다 써서 끝났습니다 ({rec['round']}/{rec['rounds']}). resume은 회차 상한을 넘기지 않습니다. "
+                           f"마지막 실패 결과({rec.get('feedback')})를 보고 원인을 고친 뒤 hctrl run {rec['flow']}로 새로 시작하세요")
     stop_flag = run_dir(project, run_id) / "stop"
     stop_flag.unlink(missing_ok=True)
     rec["resume_from"] = rec["current"]
@@ -1911,7 +2081,8 @@ def summary(rec: dict) -> list[str]:
         if s.get("exit_code") is not None:
             line += f" exit {s['exit_code']}"
         if s.get("out"):
-            line += f"  {Path(s['out']).name}"
+            out = Path(s["out"])
+            line += f"  {out.parent.name}/{out.name}" if out.parent.name.startswith("round-") else f"  {out.name}"
         if s.get("approval_wait") and rec["status"] not in TERMINAL:
             line += f"  (승인 대기, 사용자 처리 필요: {s['approval_wait']})"
         if s.get("bg_wait"):

@@ -31,8 +31,11 @@ def rename_in_data(data: dict, old: str, new: str) -> dict:
         if isinstance(f.get("tab"), str) and f["tab"].lower() == old.lower():
             f["tab"] = new
         for st in f.get("steps") or []:
-            if isinstance(st, dict) and st.get("agent") == o_old:
-                st["agent"] = o_new
+            if not isinstance(st, dict):
+                continue
+            for k in ("agent", "fail_to"):
+                if st.get(k) == o_old:
+                    st[k] = o_new
     return data
 
 

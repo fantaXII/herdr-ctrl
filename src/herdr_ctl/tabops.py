@@ -17,7 +17,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .config import TabCfg, check_data, load_yaml
+from .config import TabCfg, check_data, drop_fail_to, load_yaml
 from .herdr import HerdrError
 from .state import config_lock
 from .up import Ctx, down, git_branch, load_sessions, up, update_sessions
@@ -300,8 +300,12 @@ def remove_from_config(ctx: Ctx, tab: TabCfg) -> list[str]:
                 keep = [s for s in steps if not (isinstance(s, dict) and (s.get("agent") or s.get("shell")) in names)]
                 if len(keep) != len(steps):
                     if keep:
+                        lost = drop_fail_to(f, keep)
                         f["steps"] = keep
                         dropped.append(f"flow '{fname}'에서 이 탭 단계 {len(steps) - len(keep)}개 제거")
+                        if lost:
+                            dropped.append(f"flow '{fname}': 되돌아갈 단계가 없어져 {', '.join(map(str, lost))}단계의 "
+                                           "판정(fail_to)을 지웠습니다")
                     else:
                         flows.pop(fname)
                         dropped.append(f"flow 삭제: {fname}")
@@ -327,7 +331,11 @@ def delete_plan(ctx: Ctx, tab: TabCfg) -> list[str]:
         if fname in own or (steps and len(hit) == len(steps)):
             out.append(f"flow {fname}")
         elif hit:
-            out.append(f"flow {fname}의 이 탭 단계 {len(hit)}개")
+            note = f"flow {fname}의 이 탭 단계 {len(hit)}개"
+            trial = {**f, "steps": [dict(s) if isinstance(s, dict) else s for s in steps]}  # a copy to try it on
+            if drop_fail_to(trial, [t for t, s in zip(trial["steps"], steps) if s not in hit]):
+                note += " (남는 단계의 판정 fail_to도 해제)"
+            out.append(note)
     return out
 
 

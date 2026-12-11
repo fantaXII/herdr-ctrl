@@ -783,7 +783,10 @@ def _strings(v) -> list[str]:
 
 def _is_result_file(ctx, target: Path) -> bool:
     runs = ctx.project.runs_dir.resolve()
-    return target.parent.parent == runs and re.fullmatch(r"step-\d+\.(md|log)", target.name) is not None
+    d = target.parent
+    if re.fullmatch(r"round-\d+", d.name):  # a loop run keeps each round in its own folder
+        d = d.parent
+    return d.parent == runs and re.fullmatch(r"step-\d+\.(md|log)", target.name) is not None
 
 
 # ----------------------------------------------------------------- answers

@@ -28,13 +28,14 @@ WORKTREE_KEYS = {"branch", "base"}
 LIMIT_KEYS = {"max_steps_per_ask", "max_minutes_per_ask", "max_retries_per_agent"}
 POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny", "answer_work_timeout", "flood_guard",
                "llm_retry_max", "llm_retry_interval", "llm_error_patterns", "stall_notice", "llm_context_restart"}
-FLOW_KEYS = {"steps", "tab"}
-STEP_KEYS = {"agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout"}
+FLOW_KEYS = {"steps", "tab", "rounds"}
+STEP_KEYS = {"agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout", "fail_to"}
 
 # "bypass" skips every permission check (claude bypassPermissions): work agents only, opt-in per agent
 PERMISSIONS = ("ask", "edit", "auto", "readonly", "bypass")
 ROLE_UPDATE = ("confirm", "auto", "off")
 ON_FAIL = ("stop", "continue")
+DEFAULT_ROUNDS, MAX_ROUNDS = 3, 10  # loop flows (steps with fail_to)
 UNATTENDED = ("off", "questions", "approve")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # claude --effort
 DANGEROUS_ARGS = ("--dangerously-skip-permissions", "bypassPermissions", "--yolo",
@@ -154,6 +155,7 @@ class Step:
     on_fail: str = "stop"
     max_retries: int = 0
     timeout_s: float | None = None
+    fail_to: str | None = None  # makes this a verdict step: on FAIL, back to that agent's step
 
     @property
     def target(self) -> str:
@@ -165,6 +167,33 @@ class Flow:
     name: str
     steps: list[Step]
     tab: str | None = None
+    rounds: int = DEFAULT_ROUNDS  # only for a loop flow (some step has fail_to); the first run counts
+
+
+def fail_target(agents: list, i: int, name: str) -> int | None:
+    """The step `fail_to: name` of step `i` goes back to: the nearest earlier one run by that agent. `agents` is every
+    step's agent (None for a shell step). The checks and the runner both use this."""
+    return next((j for j in range(i - 1, -1, -1) if agents[j] == name), None)
+
+
+def drop_fail_to(flow: dict, keep: list) -> list[int]:
+    """`flow` (config data) is about to keep only the steps `keep`. Removes the `fail_to` of kept steps whose target
+    step goes away (and `rounds` when no loop is left), so the saved config stays valid. Returns the new step numbers
+    (1-based) that lost it. Call before assigning `keep` to the flow."""
+    def agents(steps):
+        return [s.get("agent") if isinstance(s, dict) else None for s in steps]
+
+    steps = flow.get("steps") or []
+    had = {id(s) for i, s in enumerate(steps)
+           if isinstance(s, dict) and s.get("fail_to") and fail_target(agents(steps), i, s["fail_to"]) is not None}
+    lost = []
+    for i, s in enumerate(keep):
+        if id(s) in had and fail_target(agents(keep), i, s["fail_to"]) is None:
+            del s["fail_to"]
+            lost.append(i + 1)
+    if had and not any(isinstance(s, dict) and s.get("fail_to") for s in keep):
+        flow.pop("rounds", None)
+    return lost
 
 
 @dataclass
@@ -657,6 +686,7 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
         flows_raw = {}
     agent_names = {m.name for t in tabs for m in t.members if m.is_agent}
     shell_names = {m.name for t in tabs for m in t.members if m.type == "shell"}
+    orch_names = {t.orchestrator.name for t in tabs if t.orchestrator}
     for fname, fdata in flows_raw.items():
         fpath = f"flows.{fname}"
         if not isinstance(fdata, dict) or not isinstance(fdata.get("steps"), list) or not fdata["steps"]:
@@ -669,6 +699,17 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
             ftab = next((t for t in tabs if t.name.lower() == ftab_name.lower()), None)
             if ftab is None:
                 c.err(f"{fpath}.tab", f"'{ftab_name}' 탭이 없습니다 (탭: {', '.join(t.name for t in tabs) or '-'})")
+        loop = any(isinstance(s, dict) and s.get("fail_to") is not None for s in fdata["steps"])
+        rounds = DEFAULT_ROUNDS
+        if fdata.get("rounds") is not None:
+            v = fdata["rounds"]
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= MAX_ROUNDS:
+                c.err(f"{fpath}.rounds", f"1 이상 {MAX_ROUNDS} 이하의 정수여야 합니다")
+            else:
+                rounds = v
+            if not loop:
+                c.warn(f"{fpath}.rounds", "fail_to가 있는 단계가 없어 rounds는 쓰이지 않습니다")
+        agent_of_step = [s.get("agent") if isinstance(s, dict) else None for s in fdata["steps"]]
         steps = []
         for i, sdata in enumerate(fdata["steps"]):
             spath = f"{fpath}.steps[{i}]"
@@ -688,6 +729,8 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     c.err(f"{spath}.agent", f"'{agent}' 없음 (agent: {', '.join(sorted(agent_names)) or '-'})")
                 if not prompt:
                     c.err(f"{spath}.prompt", "agent 단계에는 prompt가 필요합니다")
+                if loop and agent in orch_names:
+                    c.err(f"{spath}.agent", "loop flow(fail_to가 있는 flow)에는 orchestrator 단계를 둘 수 없습니다")
             if shell:
                 if shell not in shell_names:
                     c.err(f"{spath}.shell", f"'{shell}' 없음 (shell: {', '.join(sorted(shell_names)) or '-'})")
@@ -710,10 +753,16 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
             except ValueError as e:
                 c.err(f"{spath}.timeout", str(e))
                 timeout_s = None
+            fail_to = c.text(sdata, "fail_to", spath)
+            if fail_to is not None:
+                if fail_target(agent_of_step, i, fail_to) is None:
+                    c.err(f"{spath}.fail_to", f"이 단계보다 앞에 agent '{fail_to}'의 단계가 없습니다")
+                if on_fail == "continue":
+                    c.err(f"{spath}.fail_to", "on_fail: continue와 함께 쓸 수 없습니다")
             if i == 0 and "{prev}" in (prompt or run or ""):
                 c.warn(spath, "첫 단계에는 {prev}가 없습니다 (빈 값으로 치환됨)")
-            steps.append(Step(i, agent, shell, prompt, run, on_fail, mr, timeout_s))
-        flows[str(fname)] = Flow(str(fname), steps, ftab.name if ftab else None)
+            steps.append(Step(i, agent, shell, prompt, run, on_fail, mr, timeout_s, fail_to))
+        flows[str(fname)] = Flow(str(fname), steps, ftab.name if ftab else None, rounds)
 
     has_error = any(i.level == "error" for i in c.issues)
     cfg = None if has_error else Config(session=session, tabs=tabs, flows=flows, raw=data)
