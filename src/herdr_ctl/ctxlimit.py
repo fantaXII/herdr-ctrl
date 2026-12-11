@@ -415,6 +415,8 @@ def job_lines(project, orch: str, limit: int = JOBS_MAX) -> list[str]:
         steps = r.get("steps") or []
         outs = [str(s.get("out")) for s in steps if s.get("out")][:3]
         line = f"{r.get('id')} ({r.get('flow')}) {r.get('status')} 단계 {int(r.get('current') or 0) + 1}/{len(steps)}"
+        if "round" in r:
+            line += f" {r['round']}/{r['rounds']}회차"
         if outs:
             line += " 결과 파일: " + ", ".join(outs)
         if r in live and r.get("pid") and not same_process_alive(r["pid"], r.get("pid_start")):

@@ -3,6 +3,13 @@ adds to the instructions. The rounds themselves are run by runner.py."""
 from __future__ import annotations
 
 import re
+from collections import Counter
+from pathlib import Path
+from xml.parsers import expat
+
+MAX_JUNIT_BYTES = 20 * 1024 * 1024
+BASELINE_HELP = ("고치는 방법: shell 단계의 run에 `--junitxml={junit}`처럼 JUnit XML을 쓰게 하거나(hctrl이 경로를 정합니다), "
+                 "알려진 실패를 명령에서 제외하거나(`--deselect` 등), 기존 실패와 비교해 exit code를 내는 스크립트를 run에 적으세요.")
 
 VERDICT_NOTE = ("[hctrl] 이 단계는 판정 단계입니다. 결과 파일의 맨 마지막 줄에 `판정: PASS` 또는 `판정: FAIL` 한 줄을 쓰세요. "
                 "`역할 조정 제안:` 같은 다른 항목은 판정 줄보다 앞에 쓰세요.")
@@ -85,3 +92,59 @@ def _continuation(lines: list[str], i: int, fenced: list[bool], level: int) -> l
     while body and not body[-1].strip():
         body.pop()
     return body
+
+
+class _Refused(Exception):
+    pass
+
+
+def junit_failures(path: Path) -> Counter | None:
+    """`_read_junit`'s failed test cases, or None when there is no report to trust."""
+    found = _read_junit(path)
+    return None if found is None else found[0]
+
+
+def junit_collection_errors(path: Path) -> list[str]:
+    """Modules the runner could not even collect (pytest: an `<error>` test case with an empty classname). pytest then
+    runs nothing, so the report says nothing about the tests."""
+    found = _read_junit(path)
+    return [] if found is None else sorted(found[1])
+
+
+def _read_junit(path: Path) -> tuple[Counter, set[str]] | None:
+    """The failed test cases of a JUnit XML report (`classname::name` -> how many entries), or None when there is no
+    report to trust: missing, too big, not XML, not JUnit, or with a DTD / entity declarations (refused unread)."""
+    def refuse(*_):
+        raise _Refused()
+
+    found: Counter = Counter()
+    collection: set[str] = set()
+    stack: list[list] = []  # [tag, test id, failed, classname is empty]
+
+    def start(tag, attrs):
+        if not stack and tag not in ("testsuites", "testsuite"):
+            raise _Refused()
+        if tag in ("failure", "error") and stack and stack[-1][0] == "testcase":
+            stack[-1][2] = True
+            if tag == "error" and stack[-1][3]:
+                collection.add(stack[-1][1] or "(이름 없음)")
+        name = "::".join(x for x in (attrs.get("classname") or attrs.get("file"), attrs.get("name")) if x)
+        stack.append([tag, name, False, attrs.get("classname") == ""])
+
+    def end(_tag):
+        tag, name, failed, _ = stack.pop()
+        if tag == "testcase" and failed:
+            found[name or "(이름 없음)"] += 1
+
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_JUNIT_BYTES + 1)
+        if len(data) > MAX_JUNIT_BYTES:
+            return None
+        p = expat.ParserCreate()
+        p.StartDoctypeDeclHandler = p.EntityDeclHandler = p.ExternalEntityRefHandler = refuse
+        p.StartElementHandler, p.EndElementHandler = start, end
+        p.Parse(data, True)
+    except (OSError, expat.ExpatError, _Refused, ValueError):
+        return None
+    return found, collection

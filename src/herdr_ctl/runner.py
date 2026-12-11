@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 from .config import DEFAULT_POLICY, Flow, Step, fail_target
@@ -355,13 +356,18 @@ def _step_dict(s: Step) -> dict:
     return _fresh_step(d)
 
 
-def create_run(project: Project, flow: Flow, actor: str = "user") -> dict:
+def create_run(project: Project, flow: Flow, actor: str = "user", tab: str | None = None,
+               baseline: bool = False) -> dict:
+    """`tab`, `baseline`: for loop flows, as loopcmd.start gives them."""
     rid = _new_id(project, "r")
     rec = {"id": rid, "kind": "flow", "flow": flow.name, "status": "pending", "current": 0,
            "steps": [_step_dict(s) for s in flow.steps], "created": time.time(), "actor": actor,
            "pid": None}
     if any(s.fail_to for s in flow.steps):  # a loop: only these runs carry the round keys
-        rec.update(round=1, rounds=flow.rounds, restart_at=None, feedback=None, verdicts=[], end_reason=None)
+        rec.update(round=1, rounds=flow.rounds, base_rounds=flow.rounds, tab=tab or flow.tab, restart_at=None,
+                   feedback=None, verdicts=[], end_reason=None)
+        if baseline and any(s.shell and s.fail_to for s in flow.steps):
+            rec["baseline"] = {"status": "pending", "steps": {}}
         (run_dir(project, rid) / "round-1").mkdir(exist_ok=True)
     save_run(project, rec)
     return rec
@@ -472,9 +478,16 @@ class Runner:
         lines = []
         if self._restarted(step):
             lines.append(f"[hctrl] {self.rec['round']}회차입니다. 이전 판정 실패 결과: {self.rec['feedback']} — {SAFETY_NOTE}")
+            new = _new_failures_path(Path(self.rec["feedback"]))
+            if new.exists():
+                lines.append(f"[hctrl] 새로 생긴 실패 목록: {new} — {SAFETY_NOTE}")
             before = self.rec["steps"][step["index"] - 1].get("out") if step["index"] else None
             if before and Path(before).exists():
                 lines.append(f"[hctrl] 바로 앞 단계가 마지막으로 낸 결과: {before} — {SAFETY_NOTE}")
+            for o in self.rec.get("opinions") or []:
+                if o["round"] == self.rec["round"]:  # an instruction, unlike the files named above
+                    who = "사용자" if o["by"] == "user" else o["by"]
+                    lines.append(f"[hctrl] loop를 이어 하면서 {who}가 준 지시입니다. 위의 실패 결과와 달리 지시이므로 따르세요:\n{o['text']}")
         tab = self.ctx.cfg.tab_of(step["agent"]) if self.loop else None
         if tab and not tab.orchestrator:  # tabs with one already have the rule in the agent's brief
             lines.append(loops.DECISION_NOTE)
@@ -508,13 +521,15 @@ class Runner:
                 verdict = "FAIL"
         if not step.get("judged"):
             step["verdict"], step["judged"] = verdict, True
-            rec["verdicts"].append({"round": rec["round"], "step": i, "verdict": verdict, "out": step["out"]})
+            rec["verdicts"].append({"round": rec["round"], "step": i, "verdict": verdict, "out": step["out"],
+                                    **({"note": step["note"]} if step.get("note") else {})})
         if verdict == "PASS":
             self._save()
             return i + 1
         rec["feedback"] = step["out"]
         if rec["round"] >= rec["rounds"]:
-            why = f"회차 초과 ({rec['round']}/{rec['rounds']}): 판정 FAIL. 마지막 실패 결과: {step['out']}"
+            why = (f"회차 초과 ({rec['round']}/{rec['rounds']}): 판정 FAIL. 마지막 실패 결과: {step['out']}. "
+                   f"이어 하려면: {_continue_command(rec)}")
             step["status"], step["error"] = "failed", why
             rec["status"], rec["end_reason"], rec["error"] = "failed", "rounds_exceeded", why
             self._save()
@@ -528,6 +543,83 @@ class Runner:
         rec["steps"][target:i + 1] = [_fresh_step(s) for s in rec["steps"][target:i + 1]]
         self._save()
         return target
+
+    def _against_baseline(self, step: dict, out: Path, code: int) -> tuple[str, str | None]:
+        """A verdict command ended non-zero: PASS only when the baseline had failures and every failure now is one of
+        them. Returns (verdict, why it passed). What is new goes into a file next to the log."""
+        base = ((self.rec.get("baseline") or {}).get("steps") or {}).get(str(step["index"]))
+        known = Counter(base["failures"]) if base and base["exit"] else None
+        xml = out.with_suffix(".xml")
+        if known is None and "{junit}" not in step["run"]:
+            return "FAIL", None
+        now = loops.junit_failures(xml)
+        # a higher exit code than the baseline's: the command ended in a worse way (interrupted, internal error, killed),
+        # so a list with nothing new does not mean the tests ran. (A lower one is fine: tools that exit with a count.)
+        worse = (f"exit {code}가 기준선의 exit {base['exit']}보다 큽니다 (중단·내부 오류·강제 종료일 수 있어 FAIL). 로그를 보세요: {out}\n"
+                 if known is not None and code > base["exit"] else "")
+        if not now:
+            text = (f"JUnit XML에서 실패 목록을 읽지 못했습니다 (파일: {xml}, exit {code}). 로그를 보세요: {out}\n" if now is None
+                    else f"명령은 exit {code}로 끝났지만 JUnit XML에 실패한 테스트가 없습니다. 로그를 보세요: {out}\n")
+        else:
+            new = now - known if known else now
+            if known and not new and not worse:
+                return "PASS", f"기준선에 있던 실패 {sum(now.values())}건뿐이라 PASS (exit {code})"
+            text = "".join(f"{name}" + (f" (x{n})" if n > 1 else "") + "\n" for name, n in sorted(new.items()))
+        _new_failures_path(out).write_text(worse + text)
+        return "FAIL", None
+
+    def _baseline(self) -> bool:
+        """Before the first instruction: run each verdict command once, so that later failures can be told from the ones
+        that were there. False: the run is over (its status says how). Killed in between, a resume runs what is missing:
+        no step has been sent while the baseline is not done."""
+        rec, b = self.rec, self.rec["baseline"]
+        b["status"], rec["end_reason"] = "running", None
+        rec.pop("error", None)
+        for config in rec["steps"]:
+            key = str(config["index"])
+            if not (config.get("shell") and config.get("fail_to")) or key in b["steps"]:
+                continue
+            b["current"] = config["index"]
+            self._save()
+            out = (run_dir(self.project, rec["id"]) / "baseline" / f"step-{config['index'] + 1}.log").resolve()
+            out.parent.mkdir(exist_ok=True)
+            attempts = 0
+            while True:
+                self._check_stop()
+                step = {**_fresh_step(config), "baseline": True}
+                self.no_retry = False
+                status, err = self._shell_step(step, out, None)
+                if step.get("verdict"):  # the command ran to its end
+                    break
+                attempts += 1
+                if status != "failed" or self.no_retry or attempts > step["max_retries"]:
+                    b["status"] = "pending"
+                    rec["status"], rec["error"] = status, f"테스트 기준선을 잡지 못했습니다 ({config['shell']}): {err}"
+                    self._notify(status, f"{rec['flow']}: {rec['error']}")
+                    return False
+            code, failures, why = step["exit_code"], Counter(), None
+            if code:
+                xml = out.with_suffix(".xml")
+                failures = loops.junit_failures(xml) if "{junit}" in config["run"] else None
+                broken = loops.junit_collection_errors(xml) if failures else []
+                if not failures:
+                    why = (f"테스트 기준선: '{config['shell']}' 명령이 시작 전부터 exit {code}인데 실패 목록(JUnit XML)을 읽을 수 없어 "
+                           f"agent에게 지시하지 않고 끝냈습니다. 로그: {out}. {loops.BASELINE_HELP}")
+                elif broken:
+                    why = (f"테스트 기준선: '{config['shell']}' 명령에 수집 오류가 있습니다 ({', '.join(broken[:5])}"
+                           f"{' 외' if len(broken) > 5 else ''}). 테스트가 실행되지 않아 이후의 '기존 실패뿐'을 믿을 수 없으므로 "
+                           f"agent에게 지시하지 않고 끝냈습니다. 수집 오류를 먼저 고치거나 그 파일을 명령에서 제외하세요(`--ignore=...`). 로그: {out}")
+                if why:
+                    b["status"] = "failed"
+                    rec["status"], rec["end_reason"], rec["error"] = "failed", "baseline_unusable", why
+                    self._notify("기준선 실패", f"{rec['flow']}: {why}")
+                    return False
+            b["steps"][key] = {"exit": code, "failures": dict(failures), "log": str(out)}
+            self._save()
+        b["status"] = "done"
+        b.pop("current", None)
+        self._save()
+        return True
 
     def _ready(self, out: Path) -> bool:
         """The turn's result is there. While asking for the verdict line the file already exists: only a change counts."""
@@ -1662,6 +1754,12 @@ class Runner:
             # Unique per execution (also across resume): wait-output searches old scrollback too.
             marker = f"__HC_DONE_{self.rec['id']}_{step['index']}_{time.time_ns()}_"
             cmd = self._text(step["run"], out, prev)
+            if self.loop:
+                xml = out.with_suffix(".xml")
+                if "{junit}" in cmd:  # an older report must never be read as this run's
+                    xml.unlink(missing_ok=True)
+                    cmd = cmd.replace("{junit}", shlex.quote(str(xml)))
+                _new_failures_path(out).unlink(missing_ok=True)
             # Run inside bash with pipefail so it works whatever the pane's shell is (zsh, fish...)
             # and the exit code is the command's, not tee's.
             # trap: ctrl+c (hctrl stop) still prints a completion marker, so the waiter ends promptly.
@@ -1689,8 +1787,14 @@ class Runner:
             if step.get("fail_to") and self.stop_flag.exists():
                 raise Stopped()  # whatever the command ended with, a stopped step has no verdict
             if step.get("fail_to") and code != 130:  # 130: interrupted (ctrl+c), no verdict
-                step["verdict"] = "PASS" if code == 0 else "FAIL"
-                self.no_retry = code != 0  # a FAIL goes back to fail_to; max_retries is for failures to run
+                verdict, note = ("PASS", None) if code == 0 else ("FAIL", None)
+                if code and not step.get("baseline"):
+                    verdict, note = self._against_baseline(step, out, code)
+                step["verdict"] = verdict
+                self.no_retry = verdict == "FAIL"  # a FAIL goes back to fail_to; max_retries is for failures to run
+                if note:  # exit_code keeps the command's own code; `note` says why this is a PASS
+                    step["note"] = note
+                    return "ok", None
             if code != 0:
                 return "failed", f"exit {code}"
             return "ok", None
@@ -1708,7 +1812,7 @@ class Runner:
             self._check_stop()
             step["status"] = "running"
             self.no_retry = False
-            for k in ("verdict", "verdict_asked", "judged", "no_verdict_line"):  # a new attempt is judged anew
+            for k in ("verdict", "verdict_asked", "judged", "no_verdict_line", "note"):  # a new attempt is judged anew
                 step.pop(k, None)
             self._save()
             if step["agent"]:
@@ -1748,6 +1852,8 @@ class Runner:
         i = rec["current"] if start is None else start
         prev = Path(steps[i - 1]["out"]) if i > 0 and steps[i - 1].get("out") else None
         try:
+            if self.loop and rec.get("baseline") and rec["baseline"]["status"] != "done" and not self._baseline():
+                return rec
             while i < len(steps):
                 step = steps[i]
                 rec["current"] = i
@@ -1808,6 +1914,7 @@ class Runner:
             rec["ended"] = time.time()
             self.release_all()
             self._save()
+            write_summary(self.project, rec)
 
     def _resume_text_question(self, step: dict, name: str, out: Path, q: dict) -> str:
         timeout_ms = int((step["timeout_s"] or DEFAULT_AGENT_TIMEOUT_S) * 1000)
@@ -1928,7 +2035,8 @@ def spawn_worker(project: Project, rec: dict, resume: bool = False, resend: bool
     return p.pid
 
 
-def prepare_resume(project: Project, run_id: str) -> dict:
+def check_resume(project: Project, run_id: str) -> dict:
+    """The run, when `hctrl resume` may go on with it. Changes nothing."""
     rec = load_run(project, run_id)
     if rec.get("pid") and rec["pid"] != os.getpid() and same_process_alive(rec["pid"], rec.get("pid_start")):
         raise RuntimeError(f"{run_id}의 실행 프로세스(pid {rec['pid']})가 아직 살아 있습니다. "
@@ -1937,7 +2045,12 @@ def prepare_resume(project: Project, run_id: str) -> dict:
         raise RuntimeError(f"{run_id}는 이미 완료됐습니다")
     if rec.get("end_reason") == "rounds_exceeded":
         raise RuntimeError(f"{run_id}는 회차를 다 써서 끝났습니다 ({rec['round']}/{rec['rounds']}). resume은 회차 상한을 넘기지 않습니다. "
-                           f"마지막 실패 결과({rec.get('feedback')})를 보고 원인을 고친 뒤 hctrl run {rec['flow']}로 새로 시작하세요")
+                           f"마지막 실패 결과({rec.get('feedback')})를 보고 의견을 주어 이어 하세요: {_continue_command(rec)}")
+    return rec
+
+
+def prepare_resume(project: Project, run_id: str) -> dict:
+    rec = check_resume(project, run_id)
     stop_flag = run_dir(project, run_id) / "stop"
     stop_flag.unlink(missing_ok=True)
     rec["resume_from"] = rec["current"]
@@ -1969,6 +2082,7 @@ def wait(project: Project, run_id: str, timeout_s: float | None = None, poll: fl
             rec["status"] = "failed"
             rec.setdefault("error", "실행 프로세스가 비정상 종료됐습니다 (worker.log 확인)")
             save_run(project, rec)
+            write_summary(project, rec)
             return rec
         if deadline and time.time() > deadline:
             return rec
@@ -2032,6 +2146,9 @@ def stop(ctx, run_id: str) -> dict:
             pass
     ua.expire_for_run(project, run_id, "실행이 중단됨 (hctrl stop)")
     cur = rec["steps"][min(rec["current"], len(rec["steps"]) - 1)]
+    base = rec.get("baseline") or {}
+    if base.get("status") == "running" and base.get("current") is not None:
+        cur = {**rec["steps"][base["current"]], "status": "running"}  # the baseline command is what runs now
     if cur.get("status") in ("running", QUESTION):
         try:
             if cur.get("agent"):
@@ -2066,13 +2183,77 @@ def stop(ctx, run_id: str) -> dict:
         if cur["status"] in ("running", QUESTION):  # its worker is gone: stopped on purpose, so `resume` sends it again
             cur["status"] = "stopped"
         save_run(project, rec)
+        write_summary(project, rec)
     from .orchestrator import orch_job_span
     orch_job_span(project, run_id, start=False)  # a killed worker never ran its own finally
     return rec
 
 
+def _continue_command(rec: dict) -> str:
+    return f"hctrl loop {rec.get('tab') or '<탭>'} --continue \"의견\""
+
+
+def _new_failures_path(out: Path) -> Path:
+    return out.with_name(f"{out.stem}.new-failures.txt")
+
+
+def _who(rec: dict, i: int) -> str:
+    return rec["steps"][i].get("agent") or rec["steps"][i].get("shell")
+
+
+def loop_progress(rec: dict) -> str:
+    """The loop part of the `hctrl status` line: "2/3회차 · tester FAIL → coder 진행 중"."""
+    head = f"{rec['round']}/{rec['rounds']}회차 · "
+    base = rec.get("baseline") or {}
+    if base and base.get("status") != "done":
+        i = base.get("current")
+        return head + "기준선 실행 중" + (f" ({_who(rec, i)})" if i is not None else "")
+    now = _who(rec, min(rec.get("current", 0), len(rec["steps"]) - 1))
+    failed = [v for v in rec["verdicts"] if v["verdict"] == "FAIL" and v["round"] == rec["round"] - 1]
+    if failed:
+        head += f"{_who(rec, failed[-1]['step'])} FAIL → "
+    return head + now + (" 질문 대기" if rec.get("status") == QUESTION else " 진행 중")
+
+
+def _end_reason(rec: dict) -> str:
+    if rec["status"] == "done":
+        return "모든 판정 PASS"
+    if rec.get("end_reason") == "rounds_exceeded":
+        return f"회차 초과 ({rec['round']}/{rec['rounds']})"
+    if rec.get("end_reason") == "baseline_unusable":
+        return "테스트 기준선을 쓸 수 없음"
+    cur = rec["steps"][min(rec.get("current", 0), len(rec["steps"]) - 1)]
+    why = cur.get("error") or rec.get("error")
+    return f"{rec['status']}" + (f" — {why}" if why else "")
+
+
+def write_summary(project: Project, rec: dict) -> None:
+    """runs/<id>/summary.md of a loop run that ended. A failure here never changes the run."""
+    if "round" not in rec or rec.get("status") not in TERMINAL:
+        return
+    try:
+        def cell(text) -> str:
+            return str(text or "").replace("|", "\\|").replace("\n", " ")
+
+        lines = [f"# {rec['id']} {rec['flow']}: {rec['status']}", "", f"- 종료 사유: {_end_reason(rec)}",
+                 f"- 회차: {rec['round']}/{rec['rounds']}"]
+        if rec.get("error"):
+            lines.append(f"- 안내: {rec['error']}")
+        lines += ["", "## 회차별 판정", "", "| 회차 | 단계 | 대상 | 판정 | 결과 파일 | 비고 |", "|---|---|---|---|---|---|"]
+        lines += [f"| {v['round']} | {v['step'] + 1} | {cell(_who(rec, v['step']))} | {v['verdict']} | {cell(v['out'])} | "
+                  f"{cell(v.get('note'))} |" for v in rec["verdicts"]]
+        outs = [s["out"] for s in rec["steps"] if s.get("out") and Path(s["out"]).exists()]
+        lines += ["", f"- 마지막 결과: {outs[-1] if outs else '없음'}", f"- 마지막 실패 결과: {rec.get('feedback') or '없음'}"]
+        lines += [f"- {o['round']}회차 의견 ({o['by']}): {o['file']}" for o in rec.get("opinions") or []]
+        (run_dir(project, rec["id"]) / "summary.md").write_text("\n".join(lines) + "\n")
+    except Exception as e:  # noqa: BLE001 - the run's result must not depend on this file
+        print(f"[hctrl] summary.md를 쓰지 못했습니다: {e}", file=sys.stderr)
+
+
 def summary(rec: dict) -> list[str]:
     lines = [f"{rec['id']} {rec['flow']}: {rec['status']}"]
+    if "round" in rec:
+        lines[0] += f"  ({rec['round']}/{rec['rounds']}회차)"
     for s in rec["steps"]:
         who = s["agent"] or s["shell"]
         mark = {"ok": "✔", "failed": "✘", "blocked": "⏸", "timeout": "⌛", "stopped": "■",
@@ -2083,6 +2264,8 @@ def summary(rec: dict) -> list[str]:
         if s.get("out"):
             out = Path(s["out"])
             line += f"  {out.parent.name}/{out.name}" if out.parent.name.startswith("round-") else f"  {out.name}"
+        if s.get("note"):
+            line += f"  ({s['note']})"
         if s.get("approval_wait") and rec["status"] not in TERMINAL:
             line += f"  (승인 대기, 사용자 처리 필요: {s['approval_wait']})"
         if s.get("bg_wait"):
@@ -2096,5 +2279,12 @@ def summary(rec: dict) -> list[str]:
         elif s["status"] == QUESTION and s.get("question"):
             line += f"  — 질문 {s['question']} 답변 대기 (hctrl pending / hctrl answer {s['question']} ...)"
         lines.append(line)
+    if "round" in rec:
+        if rec["verdicts"]:
+            lines.append("  판정: " + " · ".join(f"{v['round']}회차 {_who(rec, v['step'])} {v['verdict']}" for v in rec["verdicts"]))
+        if rec["status"] in TERMINAL:
+            lines.append(f"  종료 사유: {_end_reason(rec)}")
+            if rec.get("end_reason") == "baseline_unusable":  # no step shows it
+                lines.append(f"  {rec['error']}")
     return lines
 

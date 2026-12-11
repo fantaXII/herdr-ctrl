@@ -115,6 +115,11 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
         fp = st["applied"].get(n)
         if isinstance(fp, dict) and fp.get("tab") == old:
             fp["tab"] = new
+    # ended loop runs keep their tab (a running one refuses the rename): `--continue` and its hints use the new id
+    from .runner import list_runs, save_run
+    for r in list_runs(p):
+        if "round" in r and r.get("tab") == old:
+            save_run(p, {**r, "tab": new})
     # files
     (p.flow_dir / f"orchestrator-{old}.md").unlink(missing_ok=True)  # re-rendered under the new id
     _move(p.secure_dir / f"ask-{old}.json", p.secure_dir / f"ask-{new}.json")

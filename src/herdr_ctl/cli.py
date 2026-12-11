@@ -16,12 +16,12 @@ import yaml
 from . import roles as roles_mod
 from .config import check_file, format_issues, orch_name, str_keys
 from .herdr import Herdr, HerdrError, clean_env
-from .orchestrator import LimitExceeded, ScopeError, current_actor, enforce, guard, record_orch_job
+from .orchestrator import LimitExceeded, ScopeError, check_scope, current_actor, enforce, guard, record_orch_job
 from .project import Project, find_project, load_registry, project_by_name, register
 from .state import LockBusy, State
 from .up import Ctx
 
-SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "send", "wait", "stop",
+SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
                "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
 
@@ -745,7 +745,66 @@ def ended_tab_of_flow(cfg, flow_name: str) -> str | None:
     return None
 
 
+def _confirm_for(actor):
+    """A y/N question only to a person at a terminal."""
+    return (lambda q: _ask(q) in ("y", "yes")) if actor.kind == "user" and tty() else None
+
+
+def cmd_loop(args) -> int:
+    from . import loopcmd
+    words = list(args.words)
+    if words[:1] == ["add"]:
+        raise Fail("hctrl loop add는 아직 없습니다 (이름이 'add'인 탭은 hctrl loop --tab add)")
+    if len(words) > 1 or (words and args.tab):
+        raise Fail("탭은 하나만 지정합니다: hctrl loop <탭>")
+    name = args.tab or (words[0] if words else None)
+    ctx = load_ctx(args)
+    actor = current_actor(ctx)
+    check_scope(ctx, actor, [])
+    cont = args.cont is not None
+    if cont and args.flow:
+        raise Fail("--continue는 지난 loop를 이어 가므로 --flow를 쓰지 않습니다")
+    if name is None:
+        if not cont:
+            raise Fail(f"탭을 지정하세요: hctrl loop <탭> (탭: {', '.join(t.name for t in ctx.cfg.open_tabs) or '-'})")
+        name = actor.tab if actor.kind == "orch" else loopcmd.continue_tab(ctx)
+    tab = ctx.cfg.tab(name)
+    if tab is None:
+        raise Fail(f"탭 '{name}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
+    check_scope(ctx, actor, [m.name for m in tab.agents + tab.shells])
+    if cont:
+        rec = loopcmd.continue_loop(ctx, actor, tab, args.cont, same_folder=args.same_folder, confirm=_confirm_for(actor))
+    else:
+        loopcmd.closed_refusal(tab, "이 loop")
+        rec = loopcmd.start(ctx, actor, ctx.cfg.flows[_choose_flow(ctx, actor, tab, args.flow)],
+                            same_folder=args.same_folder, confirm=_confirm_for(actor))
+    return _finish(ctx, rec, args.detach)
+
+
+def _choose_flow(ctx, actor, tab, wanted: str | None) -> str:
+    """The tab's loop flow. With several, a person picks; never the first one silently."""
+    from .loopcmd import loop_flows
+    found = loop_flows(ctx.cfg, tab)
+    if wanted:
+        if wanted not in found:
+            raise Fail(f"'{wanted}'은 탭 '{tab.name}'의 loop flow가 아닙니다 (loop flow: {', '.join(found) or '-'})")
+        return wanted
+    if not found:
+        raise Fail(f"탭 '{tab.name}'에 loop flow가 없습니다. config.yaml의 그 탭 flow에서 판정할 단계에 `fail_to: <되돌아갈 agent>`를 "
+                   "적으세요 (hctrl check로 확인)")
+    if len(found) == 1:
+        return found[0]
+    listing = "\n".join(f"  {i}) {n}: " + " → ".join(s.target for s in ctx.cfg.flows[n].steps) for i, n in enumerate(found, 1))
+    if _confirm_for(actor) is None:
+        raise Fail(f"탭 '{tab.name}'에 loop flow가 여러 개입니다. --flow 이름으로 지정하세요:\n{listing}")
+    answer = _ask(f"{listing}\n실행할 loop flow 번호 > ")
+    if not answer.isdigit() or not 1 <= int(answer) <= len(found):
+        raise Fail("번호를 고르지 않아 시작하지 않았습니다")
+    return found[int(answer) - 1]
+
+
 def cmd_run(args) -> int:
+    from . import loopcmd
     from .runner import create_run
     ctx = load_ctx(args)
     flow = ctx.cfg.flows.get(args.flow)
@@ -756,9 +815,17 @@ def cmd_run(args) -> int:
         raise Fail(f"flow '{args.flow}'은 종료된 탭 '{ended}'의 flow라 실행할 수 없습니다. "
                    f"먼저 탭을 다시 여세요: hctrl tab reopen {ended}")
     actor = current_actor(ctx)
-    enforce(ctx, actor, sorted({s.target for s in flow.steps}), None)
-    rec = create_run(ctx.project, flow, actor=str(actor))
-    record_orch_job(ctx, actor, rec)
+    if loopcmd.is_loop(flow):  # the same checks and baseline as `hctrl loop`
+        rec = loopcmd.start(ctx, actor, flow, same_folder=args.same_folder, confirm=_confirm_for(actor))
+        return _finish(ctx, rec, args.detach)
+    targets = sorted({s.target for s in flow.steps})
+    check_scope(ctx, actor, targets)
+    with loopcmd.start_lock(ctx.project):
+        loopcmd.refuse_during_loop(ctx, targets)
+        enforce(ctx, actor, targets, None)
+        rec = create_run(ctx.project, flow, actor=str(actor))
+        loopcmd.claim(ctx.project, rec)
+        record_orch_job(ctx, actor, rec)
     return _finish(ctx, rec, args.detach)
 
 
@@ -770,9 +837,15 @@ def cmd_send(args) -> int:
     if m is None or not m.is_agent:
         raise Fail(f"agent '{args.agent}'가 설정에 없습니다")
     actor = current_actor(ctx)
-    enforce(ctx, actor, [args.agent], args.text)
-    rec = create_job(ctx.project, args.agent, args.text, parse_duration(args.timeout), actor=str(actor))
-    record_orch_job(ctx, actor, rec)
+    check_scope(ctx, actor, [args.agent])
+    timeout = parse_duration(args.timeout)
+    from . import loopcmd
+    with loopcmd.start_lock(ctx.project):
+        loopcmd.refuse_during_loop(ctx, [args.agent])
+        enforce(ctx, actor, [args.agent], args.text)
+        rec = create_job(ctx.project, args.agent, args.text, timeout, actor=str(actor))
+        loopcmd.claim(ctx.project, rec)
+        record_orch_job(ctx, actor, rec)
     return _finish(ctx, rec, args.detach)
 
 
@@ -968,11 +1041,28 @@ def cmd_stop(args) -> int:
 
 
 def cmd_resume(args) -> int:
-    from .runner import execute, load_run, prepare_resume, spawn_worker, summary
+    from .runner import (
+        check_resume,
+        execute,
+        load_run,
+        prepare_resume,
+        spawn_worker,
+        summary,
+    )
     ctx = load_ctx(args)
     targets = sorted({s["agent"] or s["shell"] for s in load_run(ctx.project, args.id)["steps"]})
-    guard(ctx, current_actor(ctx), "resume", targets, budget=True)
-    rec = prepare_resume(ctx.project, args.id)
+    actor = current_actor(ctx)
+    guard(ctx, actor, "resume", targets)
+    from . import loopcmd
+    with loopcmd.start_lock(ctx.project):  # refused resumes use no budget
+        rec = check_resume(ctx.project, args.id)
+        loopcmd.refuse_during_loop(ctx, targets, own=args.id)
+        if "round" in rec:
+            for tab in loopcmd.run_tabs(ctx.cfg, rec):
+                loopcmd.refuse_busy_tab(ctx, tab, own=args.id)
+        guard(ctx, actor, "resume", targets, budget=True)
+        rec = prepare_resume(ctx.project, args.id)
+        loopcmd.claim(ctx.project, rec)
     if args.detach:
         spawn_worker(ctx.project, rec, resume=True, resend=args.resend)
         print(rec["id"])
@@ -1326,6 +1416,14 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("run", help="flow 실행 (A 방식)")
     s.add_argument("flow")
     s.add_argument("--detach", action="store_true")
+    s.add_argument("--same-folder", action="store_true", help="loop flow: 다른 탭의 loop와 작업 폴더가 겹쳐도 시작")
+    s = sub.add_parser("loop", help="탭의 loop flow 실행: loop <탭> | loop [<탭>] --continue \"의견\"")
+    s.add_argument("words", nargs="*", metavar="탭")
+    s.add_argument("--tab", help="탭 이름 (명령 단어와 겹칠 때)")
+    s.add_argument("--flow", help="loop flow가 여러 개일 때")
+    s.add_argument("--continue", dest="cont", metavar="의견", help="회차 초과로 끝난 loop를 의견과 함께 더 돌림")
+    s.add_argument("--detach", action="store_true")
+    s.add_argument("--same-folder", action="store_true", help="다른 탭의 loop와 작업 폴더가 겹쳐도 시작")
     s = sub.add_parser("send", help="agent 하나에 지시")
     s.add_argument("agent")
     s.add_argument("text")
@@ -1400,7 +1498,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down, "status": cmd_status,
-            "zoom": cmd_zoom, "run": cmd_run, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
+            "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
             "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
@@ -1408,7 +1506,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)
-LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "resume", "wait", "ask", "send", "up", "down", "changes",
+LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "loop", "resume", "wait", "ask", "send", "up", "down", "changes",
                 "restart", "init", "role"}
 
 

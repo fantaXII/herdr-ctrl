@@ -2,6 +2,7 @@
 import yaml
 
 from herdr_ctl import cli
+from herdr_ctl.orchestrator import Actor
 from herdr_ctl.templates import tab_flows
 from conftest import SAMPLE, make_ctx, make_project
 
@@ -43,5 +44,6 @@ def test_run_allows_open_tab_flow(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("herdr_ctl.runner.create_run", lambda *a, **k: {"id": "r"})
     monkeypatch.setattr(cli, "record_orch_job", lambda *a, **k: None)
     monkeypatch.setattr(cli, "enforce", lambda *a, **k: None)
-    monkeypatch.setattr(cli, "current_actor", lambda ctx: "user")
+    monkeypatch.setattr(cli, "current_actor", lambda ctx: Actor("user"))
+    monkeypatch.setattr("herdr_ctl.loopcmd.claim", lambda *a, **k: None)  # the stub record is not a real run
     assert cli.main(["run", "y-pinned"]) == 0

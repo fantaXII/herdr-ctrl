@@ -336,7 +336,7 @@ def record_orch_job(ctx, actor: Actor, rec: dict) -> None:
         jobs = read_json(path) or {}
         cut = time.time() - JOB_LEDGER_KEEP_S
         jobs = {k: v for k, v in jobs.items() if float(v.get("created") or 0) > cut}
-        jobs[rec["id"]] = {"orch": actor.name, "created": rec["created"], "spans": []}
+        jobs.setdefault(rec["id"], {"orch": actor.name, "created": rec["created"], "spans": []})  # --continue: keep its spans
         write_json(path, jobs)
 
 
@@ -402,8 +402,8 @@ def _orch_minutes(ctx, actor: Actor, started: float) -> float:
     return max(0.0, now - started - waited) / 60
 
 
-def enforce(ctx, actor: Actor, targets: list[str], prompt: str | None) -> None:
-    """Called before hctrl send/run. No-op for the user; checks scope + budget for an orchestrator."""
+def check_scope(ctx, actor: Actor, targets: list[str]) -> None:
+    """Who may give work to `targets` (send / run / loop). Uses no budget."""
     if actor.kind == "foreign":
         raise ScopeError("다른 프로젝트의 agent 창에서는 이 프로젝트를 조작할 수 없습니다")
     if actor.kind == "agent":
@@ -416,6 +416,14 @@ def enforce(ctx, actor: Actor, targets: list[str], prompt: str | None) -> None:
         raise ScopeError(f"다른 탭의 agent에게는 지시할 수 없습니다: {', '.join(foreign)}")
     if actor.name in targets:
         raise ScopeError("orchestrator 자신에게는 지시할 수 없습니다")
+
+
+def enforce(ctx, actor: Actor, targets: list[str], prompt: str | None) -> None:
+    """Called before hctrl send/run. No-op for the user; checks scope + budget for an orchestrator."""
+    check_scope(ctx, actor, targets)
+    if actor.kind != "orch":
+        return
+    tab = ctx.cfg.tab(actor.tab)
     from . import unattended as ua
     path = _budget_path(ctx, tab)
     interval = ua.interval_state(ctx, tab)  # an `hctrl auto on` interval's own budget replaces the per-ask caps
