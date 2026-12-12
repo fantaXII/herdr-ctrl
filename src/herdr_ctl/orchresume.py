@@ -118,7 +118,7 @@ def _dim_after(params: str, dim: bool) -> bool:
 
 
 # the cursor drawn over the first letter of a dim text (2.1.337: `❯ \x1b[7mR\x1b[0m\x1b[2mesend your message to try again`)
-CURSOR_ON_DIM_RE = re.compile(r"\x1b\[7m.\x1b\[(?:0|27)?m(?=\x1b\[(?:0;)?2m)")
+CURSOR_ON_DIM_RE = re.compile(r"\x1b\[(?:0;)?7m.\x1b\[(?:0|27)?m(?=\x1b\[(?:0;)?2m)")
 
 
 def without_dim(screen: str) -> str:
@@ -137,19 +137,163 @@ def without_dim(screen: str) -> str:
     return "".join(out).replace("\r", "")
 
 
+_OC_BOTTOM_RE = re.compile(r"^\s*╹▀+")
+_OC_STATUS_RE = re.compile(r"^\s*┃\s+\S.*·\s*\S")
+_OC_DEFAULT_MUTED_RGB = (128, 128, 128)
+
+
+def _oc_dot_rgb(status_raw_lines: list[str]) -> set[tuple[int, int, int]]:
+    """Extract the 24-bit RGB foreground colour used to draw `·` in opencode's status block (custom theme textMuted)."""
+    found: set[tuple[int, int, int]] = set()
+    for line in status_raw_lines:
+        fg: tuple[int, int, int] | None = None
+        pos = 0
+        for m in [*ESCAPE_RE.finditer(line), None]:
+            part = line[pos:m.start() if m else len(line)]
+            if "·" in part and fg is not None and fg not in ((255, 255, 255), (238, 238, 238)):
+                found.add(fg)
+            if m is None:
+                break
+            pos = m.end()
+            if m.group(1) is not None:
+                codes = [int(c) if c else 0 for c in m.group(1).split(";")]
+                i = 0
+                while i < len(codes):
+                    c = codes[i]
+                    if c in (0, 39) or 30 <= c <= 37 or 90 <= c <= 97:
+                        fg = None
+                        i += 1
+                    elif c == 38:
+                        if i + 4 < len(codes) and codes[i + 1] == 2:
+                            fg = (codes[i + 2], codes[i + 3], codes[i + 4])
+                            i += 5
+                        elif i + 2 < len(codes) and codes[i + 1] == 5:
+                            fg = None
+                            i += 3
+                        else:
+                            i += 1
+                    elif c in (48, 58):
+                        if i + 4 < len(codes) and codes[i + 1] == 2:
+                            i += 5
+                        elif i + 2 < len(codes) and codes[i + 1] == 5:
+                            i += 3
+                        else:
+                            i += 1
+                    else:
+                        i += 1
+    return found
+
+
+def _oc_strip_muted(raw_after_bar: str, muted_rgbs: set[tuple[int, int, int]]) -> str:
+    """Strip muted (placeholder) spans and all ANSI/control escapes from the part of an opencode box line after `┃`."""
+    out: list[str] = []
+    muted = False
+    pos = 0
+    for m in [*ESCAPE_RE.finditer(raw_after_bar), None]:
+        part = raw_after_bar[pos:m.start() if m else len(raw_after_bar)]
+        if not muted:
+            out.append(part)
+        if m is None:
+            break
+        pos = m.end()
+        if m.group(1) is not None:
+            codes = [int(c) if c else 0 for c in m.group(1).split(";")]
+            i = 0
+            while i < len(codes):
+                c = codes[i]
+                if c == 0:
+                    muted = False
+                    i += 1
+                elif c in (2, 90):
+                    muted = True
+                    i += 1
+                elif c in (22, 39) or 30 <= c <= 37 or 91 <= c <= 97:
+                    muted = False
+                    i += 1
+                elif c == 38:
+                    if i + 2 < len(codes) and codes[i + 1] == 5:
+                        muted = codes[i + 2] == 8
+                        i += 3
+                    elif i + 4 < len(codes) and codes[i + 1] == 2:
+                        muted = (codes[i + 2], codes[i + 3], codes[i + 4]) in muted_rgbs
+                        i += 5
+                    else:
+                        i += 1
+                elif c in (48, 58):
+                    if i + 2 < len(codes) and codes[i + 1] == 5:
+                        i += 3
+                    elif i + 4 < len(codes) and codes[i + 1] == 2:
+                        i += 5
+                    else:
+                        i += 1
+                else:
+                    i += 1
+    return "".join(out).replace("\r", "")
+
+
+def _oc_is_placeholder(joined: str) -> bool:
+    if joined.startswith("Ask anything"):
+        return True
+    if joined.endswith("...") or joined.endswith("…"):
+        head = joined[:-3] if joined.endswith("...") else joined[:-1]
+        if len(head) >= 3 and "ask anything…".startswith(head.lower()):
+            return True
+    return False
+
+
 def opencode_box(screen: str) -> str:
-    """The text in opencode's input box: the `┃` lines above its `<agent> · <model> <provider>` line. "" when empty or not
-    found (the placeholder is `Ask anything…`)."""
-    lines = screen.splitlines()
-    ends = [i for i, ln in enumerate(lines) if re.match(r"^\s*┃\s+\S.* · \S", ln)]
-    if not ends:
-        return ""
-    i, text = ends[-1] - 1, []
-    while i >= 0 and re.match(r"^\s*┃", lines[i]):
-        text.append(re.sub(r"^\s*┃\s*", "", lines[i]).strip())
-        i -= 1
-    joined = " ".join(t for t in reversed(text) if t)
-    return "" if joined.startswith("Ask anything") else joined
+    """The text in opencode's input box above its status block (`<agent> · <model>` or model-only in narrow panes).
+    "" when empty or not found (placeholder is muted gray in ANSI or `Ask anything…` in plain text)."""
+    raw_lines = screen.splitlines()
+    has_ansi = "\x1b" in screen
+    plain_lines = [ESCAPE_RE.sub("", ln).replace("\r", "") for ln in raw_lines] if has_ansi else raw_lines
+
+    def cell_plain(ln: str) -> str:
+        return re.sub(r"^\s*┃\s*", "", ln).strip()
+
+    bottoms = [i for i, ln in enumerate(plain_lines) if _OC_BOTTOM_RE.match(ln)]
+    if bottoms:
+        b = bottoms[-1]
+        top = b - 1
+        while top >= 0 and re.match(r"^\s*┃", plain_lines[top]):
+            top -= 1
+        box_idx = list(range(top + 1, b))
+        j = len(box_idx) - 1
+        while j >= 0 and not cell_plain(plain_lines[box_idx[j]]):
+            j -= 1
+        status_idx: list[int] = []
+        while j >= 0 and cell_plain(plain_lines[box_idx[j]]):
+            status_idx.append(box_idx[j])
+            j -= 1
+        if j <= 0:
+            return ""
+        input_idx = box_idx[:j]
+    else:
+        ends = [i for i, ln in enumerate(plain_lines) if _OC_STATUS_RE.match(ln)]
+        if not ends:
+            return ""
+        status_idx = [ends[-1]]
+        i = ends[-1] - 1
+        input_idx = []
+        while i >= 0 and re.match(r"^\s*┃", plain_lines[i]):
+            input_idx.append(i)
+            i -= 1
+        input_idx.reverse()
+
+    muted_rgbs = {_OC_DEFAULT_MUTED_RGB} | (_oc_dot_rgb([raw_lines[k] for k in status_idx]) if has_ansi else set())
+    parts: list[str] = []
+    for idx in input_idx:
+        if has_ansi:
+            raw = raw_lines[idx]
+            bar = raw.find("┃")
+            after = raw[bar + 1:] if bar >= 0 else raw
+            t = _oc_strip_muted(after, muted_rgbs).strip()
+        else:
+            t = cell_plain(plain_lines[idx])
+        if t:
+            parts.append(t)
+    joined = " ".join(parts)
+    return "" if not joined or _oc_is_placeholder(joined) else joined
 
 
 def input_has_text(kind: str, screen: str) -> bool:
@@ -177,7 +321,7 @@ def draft_in_pane(h, pane_id: str | None, kind: str | None) -> bool:
     if not pane_id:
         return False
     kind = kind or "claude"
-    extra = {"ansi": True} if kind in ("claude", "agy") else {}  # dim/gray text in claude/agy's box is a suggestion/placeholder, not a draft
+    extra = {"ansi": True} if kind in ("claude", "agy", "opencode") else {}  # dim/gray text in claude/agy/opencode's box is a suggestion/placeholder, not a draft
     try:
         screen = h.pane_read(pane_id, lines=80, source="visible", **extra)
     except HerdrError:

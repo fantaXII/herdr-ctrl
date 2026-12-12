@@ -671,3 +671,168 @@ def test_claude_wait_shows_the_count_from_one_again_after_a_success(lv):
     run(lv, r, t + 20, t + 22)
     assert r.st[ORCH]["streak"] == 0
     assert llmwait.load(lv.project)[ORCH]["n"] == 1
+
+
+# ---------------------------------------------------- opencode 1.19.4 / 2.4.3 input box (measured in j0098)
+_OC1_WIDE_EMPTY = "\n".join([
+    '\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m          \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;10;10;10m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[0m',
+    '\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m          \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;10;10;10m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[0m\x1b[38;2;128;128;128m\x1b[48;2;30;30;30mAsk anything… "Fix a TODO in the codebase"\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                              \x1b[0m',
+    '\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m          \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;10;10;10m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m                                                                          \x1b[0m',
+    '\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m          \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;10;10;10m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m  \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;30;30;30mBuild\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m \x1b[0m\x1b[38;2;128;128;128m\x1b[48;2;30;30;30m·\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m \x1b[0m\x1b[38;2;238;238;238m\x1b[48;2;30;30;30mClaude Sonnet 4.6\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;30;30;30m \x1b[0m\x1b[38;2;128;128;128m\x1b[48;2;30;30;30mGitHub Copilot\x1b[0m',
+    '\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;10;10;10m          \x1b[0m\x1b[38;2;92;156;245m\x1b[48;2;10;10;10m╹\x1b[0m\x1b[38;2;30;30;30m\x1b[48;2;10;10;10m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC1_36_EMPTY = "\n".join([
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m                               \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m  \x1b[38;2;128;128;128mAsk anything… "Fix a TODO \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m  \x1b[38;2;128;128;128min the codebase"\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m                               \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245mBuil\x1b[38;2;128;128;128m·\x1b[38;2;238;238;238mClaude Sonnet 4.6 \x1b[38;2;128;128;128mGit\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m  \x1b[38;2;92;156;245md\x1b[0m                      \x1b[38;2;128;128;128mHub\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                         \x1b[38;2;128;128;128m Co\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                         \x1b[38;2;128;128;128mpil\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                         \x1b[38;2;128;128;128mot\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m                               \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m\x1b[48;2;30;30;30m                               \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC1_22_EMPTY = "\n".join([
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                 ',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;128;128;128mAsk \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;128;128;128manything… \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;128;128;128m"Fix a TODO \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;128;128;128min the \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;128;128;128mcodebase"\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                 ',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;92;156;245mBui\x1b[38;2;128;128;128m·\x1b[38;2;238;238;238mClaude \x1b[38;2;128;128;128mG\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;92;156;245mld\x1b[0m  \x1b[38;2;238;238;238mSonnet \x1b[38;2;128;128;128mi\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m      \x1b[38;2;238;238;238m4.6\x1b[0m     \x1b[38;2;128;128;128mt\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC1_WIDE_TYPED = _OC1_WIDE_EMPTY.replace(
+    '\x1b[38;2;128;128;128m\x1b[48;2;30;30;30mAsk anything… "Fix a TODO in the codebase"',
+    '\x1b[38;2;238;238;238m\x1b[48;2;30;30;30mhello draft test',
+)
+
+_OC1_45_TYPED = "\n".join([
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;238;238;238m\x1b[48;2;30;30;30mhello draft test\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;92;156;245mBuild\x1b[38;2;128;128;128m·\x1b[38;2;238;238;238mClaude Sonnet 4.6 \x1b[38;2;128;128;128mGitHub \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m                          \x1b[38;2;128;128;128mCopilot\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC1_22_TYPED = "\n".join([
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;238;238;238m\x1b[48;2;30;30;30mhello draft \x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;238;238;238m\x1b[48;2;30;30;30mtest\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;92;156;245mBui\x1b[38;2;128;128;128m·\x1b[38;2;238;238;238mClaude \x1b[38;2;128;128;128mG\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m  \x1b[38;2;92;156;245mld\x1b[0m  \x1b[38;2;238;238;238mSonnet \x1b[38;2;128;128;128mi\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m┃\x1b[0m      \x1b[38;2;238;238;238m4.6\x1b[0m     \x1b[38;2;128;128;128mt\x1b[0m',
+    '\x1b[0m  \x1b[38;2;92;156;245m╹\x1b[38;2;30;30;30m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC2_WIDE_EMPTY = "\n".join([
+    '\x1b[0m          \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                                                                          \x1b[0m',
+    '\x1b[0m          \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m  \x1b[38;2;128;128;128mAsk anything… "Fix a TODO in the codebase"\x1b[0m',
+    '\x1b[0m          \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                                                                          \x1b[0m',
+    '\x1b[0m          \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m  \x1b[38;2;118;153;254mBuild\x1b[0m \x1b[38;2;128;128;128m·\x1b[0m\x1b[38;2;255;255;255m GPT-6.3 Astra \x1b[38;2;128;128;128mOpenCode\x1b[0m',
+    '\x1b[0m          \x1b[38;2;118;153;254m╹\x1b[38;2;32;32;32m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC2_36_EMPTY = "\n".join([
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                                 \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m \x1b[38;2;128;128;128mAsk anything… "Fix a TODO in th\x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                                 \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m GPT-6.3 Astra                   \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m╹\x1b[38;2;32;32;32m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC2_22_EMPTY = "\n".join([
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                   \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m \x1b[38;2;128;128;128mAsk anything… "Fi\x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[48;2;32;32;32m                   \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m┃\x1b[0m\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m GPT-6.3 Astra     \x1b[0m',
+    '\x1b[0m \x1b[38;2;118;153;254m╹\x1b[38;2;32;32;32m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\x1b[0m',
+])
+
+_OC2_36_TYPED = _OC2_36_EMPTY.replace(
+    '\x1b[38;2;128;128;128mAsk anything… "Fix a TODO in th',
+    '\x1b[38;2;255;255;255mhello draft test               ',
+)
+
+_OC2_22_TYPED = _OC2_22_EMPTY.replace(
+    '\x1b[38;2;128;128;128mAsk anything… "Fi',
+    '\x1b[38;2;255;255;255mhello draft test ',
+)
+
+
+@pytest.mark.parametrize("screen", [
+    _OC1_WIDE_EMPTY,
+    _OC1_36_EMPTY,
+    _OC1_22_EMPTY,
+    _OC2_WIDE_EMPTY,
+    _OC2_36_EMPTY,
+    _OC2_22_EMPTY,
+])
+def test_opencode_empty_box_across_versions_and_widths(screen):
+    assert O.opencode_box(screen) == ""
+    assert O.input_has_text("opencode", screen) is False
+
+
+@pytest.mark.parametrize("screen", [
+    _OC1_WIDE_TYPED,
+    _OC1_45_TYPED,
+    _OC1_22_TYPED,
+    _OC2_36_TYPED,
+    _OC2_22_TYPED,
+    O.ESCAPE_RE.sub("", _OC2_36_TYPED),
+    O.ESCAPE_RE.sub("", _OC2_22_TYPED),
+])
+def test_opencode_typed_box_across_versions_and_widths(screen):
+    assert O.opencode_box(screen) == "hello draft test"
+    assert O.input_has_text("opencode", screen) is True
+
+
+def test_opencode_placeholder_arbitrary_text_and_custom_theme_muted_rgb():
+    arbitrary = _OC1_WIDE_EMPTY.replace('Ask anything… "Fix a TODO in the codebase"', "Type any custom future prompt...")
+    assert O.opencode_box(arbitrary) == ""
+    assert O.input_has_text("opencode", arbitrary) is False
+
+    custom_theme = "\n".join([
+        '\x1b[0m  \x1b[38;2;137;180;250m┃\x1b[0m',
+        '\x1b[0m  \x1b[38;2;137;180;250m┃\x1b[0m  \x1b[38;2;108;112;134mCustom theme placeholder text\x1b[0m',
+        '\x1b[0m  \x1b[38;2;137;180;250m┃\x1b[0m',
+        '\x1b[0m  \x1b[38;2;137;180;250m┃\x1b[0m  \x1b[38;2;137;180;250mBuild\x1b[0m \x1b[38;2;108;112;134m·\x1b[0m \x1b[38;2;205;214;244mModel\x1b[0m',
+        '\x1b[0m  \x1b[38;2;137;180;250m╹\x1b[0m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀',
+    ])
+    assert O.opencode_box(custom_theme) == ""
+    assert O.input_has_text("opencode", custom_theme) is False
+
+
+def test_opencode_plain_text_placeholder_fallback():
+    narrow_plain = " ┃\n ┃ Ask any…\n ┃\n ┃ GPT-6.3 Astra\n ╹▀▀▀▀▀▀▀▀▀▀\n"
+    real_draft = " ┃\n ┃ Ask for help\n ┃\n ┃ GPT-6.3 Astra\n ╹▀▀▀▀▀▀▀▀▀▀\n"
+    assert O.input_has_text("opencode", narrow_plain) is False
+    assert O.opencode_box(real_draft) == "Ask for help"
+    assert O.input_has_text("opencode", real_draft) is True
+
+
+def test_draft_in_pane_passes_ansi_for_opencode():
+    calls = []
+
+    class H:
+        def __init__(self, screen):
+            self.screen = screen
+
+        def pane_read(self, pane_id, lines=80, source="visible", ansi=False):
+            calls.append((pane_id, lines, source, ansi))
+            return self.screen if ansi else O.ESCAPE_RE.sub("", self.screen)
+
+    assert O.draft_in_pane(H(_OC2_22_EMPTY), "w1:p1", "opencode") is False
+    assert O.draft_in_pane(H(_OC2_22_TYPED), "w1:p1", "opencode") is True
+    assert calls == [("w1:p1", 80, "visible", True), ("w1:p1", 80, "visible", True)]

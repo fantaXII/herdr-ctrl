@@ -2133,7 +2133,7 @@ def _interrupt(ctx, name: str) -> None:
         ctx.h.agent_send_keys(name, "esc")
     end = time.monotonic() + ESC_BOX_S
     while True:
-        if "[hctrl]" in opencode_box(ctx.h.pane_read(a["pane_id"], lines=80, source="visible")):
+        if "[hctrl]" in opencode_box(ctx.h.pane_read(a["pane_id"], lines=80, source="visible", ansi=True)):
             ctx.h.agent_send_keys(name, "ctrl+c")
             return
         if time.monotonic() >= end:
