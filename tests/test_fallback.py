@@ -283,6 +283,16 @@ def test_claude_second_error_fails_with_both(tmp_path, monkeypatch, fake_opencod
     assert [model_arg(a)[0] for n, a in starts if n == "c1"] == ["sonnet", "haiku"]
 
 
+def test_claude_turn_failed_reads_a_row_written_within_the_timestamp_resolution(tmp_path, monkeypatch, fake_opencode):  # noqa: F811
+    """A row's timestamp is cut to milliseconds: an error written less than 1 ms after the switch must still count as the new turn's
+    (this made test_claude_second_error_fails_with_both fail on a fast runner); one written clearly earlier is the replayed old one."""
+    ctx, _ = claude_ctx(tmp_path, monkeypatch, fake_opencode)
+    t = 1_700_000_000.125  # exact in binary and on a millisecond (iso() cuts, so .123 would read as .122)
+    transcript(ctx, [row("user", t - 0.01, "x"), row("assistant", t, R429, isApiErrorMessage=True)])
+    assert fallback.claude_turn_failed(ctx, "c1", t + 0.0007) is True
+    assert fallback.claude_turn_failed(ctx, "c1", t + 0.01) is False
+
+
 def test_claude_replayed_error_line_is_no_second_error(tmp_path, monkeypatch, fake_opencode):  # noqa: F811
     """After the switch the turn ends normally without a result; the old error is still on the screen."""
     ctx, _ = claude_ctx(tmp_path, monkeypatch, fake_opencode)

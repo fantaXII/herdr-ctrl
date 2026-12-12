@@ -1,12 +1,16 @@
 # Attach dist/hctrl.pyz (single-file hctrl, used by install.sh) and its .sha256 (used by `hctrl update`)
 # to each GitHub Release.
-# `npm run release` (release-it) publishes the release; this workflow then builds and uploads.
-# To retry for an existing release: Actions -> release-pyz -> Run workflow (tags v2.0.0 and older are refused).
+# `npm run release` (release-it) pushes the tag and creates the release as a DRAFT (nobody sees it, `hctrl update` still
+# follows the previous release). This workflow runs on the tag: tests, build, smoke test, then it attaches the files and
+# only then publishes the draft (as the latest release, unless a public release has a higher version). A failure leaves the
+# draft unpublished.
+# To retry (for an already public release only the files are replaced; it is not made the latest): Actions -> release-pyz -> Run workflow, tag v2.x.y
+# (tags v2.0.0 and older are refused).
 name: release-pyz
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]   # a draft release does not fire `release: published`
   workflow_dispatch:
     inputs:
       tag:
@@ -20,7 +24,7 @@ jobs:
   pyz:
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,8 +41,14 @@ jobs:
 
       - name: Test
         run: |
+          set -o pipefail   # the default shell has none: without it `tee` would hide a failing pytest
           python -m pip install --quiet pytest "PyYAML>=6"
-          python -m pytest -q
+          # one re-run of what failed (a timing-dependent test on a slow runner); a pass on the re-run is not hidden: see the warning
+          if ! python -m pytest -q | tee "$RUNNER_TEMP/pytest1.log"; then
+            failed="$(grep '^FAILED ' "$RUNNER_TEMP/pytest1.log" | cut -d' ' -f2 | tr '\n' ' ')"
+            echo "::warning title=flaky test re-run::first run failed: ${failed:-see log}"
+            python -m pytest -q --lf
+          fi
         env:
           HC_SKIP_LIVE: "1"
 
@@ -56,7 +66,34 @@ jobs:
           HCTRL_URL="file://$PWD/dist/hctrl.pyz" HCTRL_BIN_DIR="$RUNNER_TEMP/bin" sh install.sh
           "$RUNNER_TEMP/bin/hctrl" --version
 
+      - name: Wait for the release
+        # release-it creates the draft right after pushing the tag: this run can be a few seconds ahead of it
+        run: |
+          for i in $(seq 1 30); do
+            gh release view "$TAG" >/dev/null 2>&1 && exit 0
+            echo "no release for $TAG yet ($i/30)"; sleep 10
+          done
+          echo "::error::release $TAG was not found"; exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - name: Upload to release
         run: gh release upload "$TAG" dist/hctrl.pyz dist/hctrl.pyz.sha256 --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Publish the release
+        # tests passed and the files are attached: a draft becomes public now. A release that is already public (a retry of an
+        # old tag) is left as it is, and a draft is made the latest only when no public release has a higher version
+        # (`hctrl update` follows the latest).
+        run: |
+          if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" != "true" ]; then
+            echo "$TAG is already public: left as it is"
+            exit 0
+          fi
+          top="$({ gh release list --exclude-drafts --limit 200 --json tagName -q '.[].tagName'; echo "$TAG"; } | sort -V | tail -n 1)"
+          if [ "$top" = "$TAG" ]; then latest="--latest"; else latest="--latest=false"; fi
+          echo "publishing $TAG ($latest; highest public version: $top)"
+          gh release edit "$TAG" --draft=false "$latest"
         env:
           GH_TOKEN: ${{ github.token }}

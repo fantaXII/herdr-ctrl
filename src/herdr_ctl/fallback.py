@@ -234,7 +234,7 @@ def revert(ctx, name: str, lock_owner: str | None = None) -> str | None:
 def claude_turn_failed(ctx, name: str, since: float) -> bool | None:
     """Did the newest turn of claude agent `name` since `since` end in an API error? None: its transcript cannot tell.
     The screen of a restarted claude replays the old error, so after a switch the screen alone proves nothing."""
-    from .ctxlimit import _row_time
+    from .ctxlimit import _row_time, row_at_or_after
     from .herdr import HerdrError
     from .orchestrator import TAIL_BYTES, claude_transcript
     try:
@@ -259,5 +259,5 @@ def claude_turn_failed(ctx, name: str, since: float) -> bool | None:
         if not isinstance(row, dict) or row.get("type") not in ("user", "assistant") or row.get("isSidechain"):
             continue
         at = _row_time(row)
-        return bool(row.get("isApiErrorMessage")) and at is not None and at >= since
+        return bool(row.get("isApiErrorMessage")) and row_at_or_after(at, since)
     return None

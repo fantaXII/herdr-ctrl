@@ -108,7 +108,7 @@ pipx install -e .       # hctrl(=herdr_ctl) 명령 등록, 소스 수정이 바�
 #   (같은 e2e를 pyz로: HC_TEST_PYZ=dist/hctrl.pyz python3 -m pytest -q tests/test_live.py)
 ```
 
-릴리스(`npm run release`)로 GitHub Release가 만들어지면 `.github/workflows/release-pyz.yml`이 `hctrl.pyz`를 빌드해 그 Release에 첨부합니다.
+릴리스(`npm run release`)는 태그를 push하고 GitHub Release를 **draft**(비공개)로 만듭니다. 태그 push로 `.github/workflows/release-pyz.yml`이 돌아 테스트·빌드·확인을 마치고 `hctrl.pyz`(와 `.sha256`)를 draft에 첨부한 **뒤에야** Release를 공개합니다(최신 release가 됨). 테스트가 실패하면 draft로 남아 공개되지 않고, `hctrl update`는 이전 정상 release를 계속 봅니다. 원인을 고친 뒤 Actions → release-pyz → Run workflow에 태그(예: v2.37.2)를 넣어 다시 돌립니다. 테스트가 실패하면 실패한 것만 한 번 다시 실행하고, 그때 통과해도 경고(`::warning::`)로 남깁니다.
 
 ### 설치 후: agent 연동 확인
 

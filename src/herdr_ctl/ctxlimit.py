@@ -109,6 +109,13 @@ def _opencode(ctx, name: str, since: float, status: str | None, now: float):
     return f"context 한도 초과 (opencode 1.x: {msg[:120]}, {settle_s():g}초 동안 복구되지 않음)", None
 
 
+ROW_TIME_SLACK = 0.001  # a transcript row's timestamp has millisecond resolution (truncated): a row written right after `since` can read up to 1 ms earlier
+
+
+def row_at_or_after(at: float | None, since: float) -> bool:
+    return at is not None and at + ROW_TIME_SLACK >= since
+
+
 def _row_time(row: dict) -> float | None:
     try:
         return datetime.fromisoformat(str(row.get("timestamp")).replace("Z", "+00:00")).timestamp()
@@ -154,7 +161,7 @@ def _claude(ctx, name: str, since: float, status: str | None, now: float):
             return None, None
         text = _row_text(row)
         at = _row_time(row)
-        if at is None or at < since or not is_overflow(text):
+        if not row_at_or_after(at, since) or not is_overflow(text):
             return None, None
         if status.get() not in READY:
             return None, None
