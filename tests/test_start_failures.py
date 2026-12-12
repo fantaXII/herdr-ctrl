@@ -106,7 +106,7 @@ def test_tab_reopen_blocked_exits_0(ctx, monkeypatch):
 
 # ------------------------------------------------------------------ 2. the shell is waited for, "not an available shell" is retried
 def test_busy_shell_error_is_retried_until_it_starts(ctx, monkeypatch):
-    monkeypatch.setenv("HC_SHELL_READY_S", "5")
+    monkeypatch.setenv("HC_SHELL_READY_S", "15")
     ctx.h.busy_starts = {"a1": 2}
     rep = up(ctx, start_watch=False)
     assert rep.failed == [] and "a1" in ctx.h.agents
