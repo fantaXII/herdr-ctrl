@@ -496,11 +496,12 @@ from test_tpl_edit_ui import needs_node, node, piece  # noqa: E402
 PAGE_JS = "".join(piece(n) for n in (
     "PERMS", "permModes", "permKind", "PERM_HELP", "AGY_PERM_HELP", "permHelp", "permSelect",
     "EFFORTS", "EFFORT_HELP", "effortHelp", "AGY_EFFORT_RE", "AGY_LABEL_EFFORT_RE",
-    "agyModelGroups", "agyModelState", "hasEffort", "modelProblem", "modelNotice", "modelControl", "effortControl", "kindSelect", "tabCx",
+    "agyModelGroups", "agyModelState", "hasEffort", "modelProblem", "modelNotice", "modelControl", "effortControl", "newAutoOn", "setNewAuto", "newAutoDefault", "tabUnattended", "kindSelect", "tabCx",
 )) + FAKE + \
     "const typing = new Set(); const TAB_CX = { changed() {} }; " \
     "const markFor = () => null; const roleButton = () => null; " \
-    "S.models = { kinds: ['claude', 'opencode', 'agy'], claude: ['opus', 'sonnet', 'haiku'] }; S.ocMajor = 2;"
+    "S.models = { kinds: ['claude', 'opencode', 'agy'], claude: ['opus', 'sonnet', 'haiku'] }; S.ocMajor = 2; " \
+    "globalThis.localStorage = { getItem: (k) => (k === 'hctrl.newAuto' ? 'off' : null), setItem() {} };  /* the new-agent auto default is on unless switched off; these tests are about other rules */"
 
 
 @needs_node
@@ -992,3 +993,70 @@ def test_orchestrator_permission_outside_advanced_settings():
     cb_start = body.index("changedBits")
     cb_line = body[cb_start : body.index("\n", cb_start)]
     assert '"권한 "' not in cb_line
+
+
+@needs_node
+def test_new_auto_default_is_on_and_follows_kind_unattended_and_orchestrator_rules():
+    r = node(PAGE_JS + """
+    const store = {}; globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+    const pick = (kind, orch, cx, spec) => { spec = spec || {kind: 'claude'}; kindSelect(spec, cx || TAB_CX, orch).props.onchange({target: {value: kind}}); return spec.permission || null; };
+    const unatt = { changed() {}, unattended: true };
+    const on = {
+      oc: pick('opencode', false), claude: pick('claude', false), agy: pick('agy', false),
+      orch: pick('opencode', true), kept: pick('opencode', false, null, {kind: 'claude', permission: 'edit'}),
+      ocUnatt: pick('opencode', false, unatt), claudeUnatt: pick('claude', false, unatt), agyUnatt: pick('agy', false, unatt),
+      ocTpl: pick('opencode', false, { changed() {}, tabUnattended: () => true }) };
+    store['hctrl.newAuto'] = 'off';
+    const off = pick('opencode', false);
+    console.log(JSON.stringify({ on, off }));""")
+    assert r["on"] == {"oc": "auto", "claude": "auto", "agy": "auto", "orch": None, "kept": "edit",
+                       "ocUnatt": None, "claudeUnatt": "auto", "agyUnatt": "auto", "ocTpl": None}
+    assert r["off"] is None
+
+
+@needs_node
+def test_new_auto_default_edge_cases_storage_blocked_ocmajor_and_other_kinds():
+    r = node(PAGE_JS + """
+    globalThis.localStorage = { getItem: () => { throw new Error('blocked'); }, setItem: () => { throw new Error('blocked'); } };
+    const blocked = newAutoDefault({kind: 'opencode'}, false), blockedOn = newAutoOn();
+    setNewAuto(false);  // must not throw when storage is blocked
+    globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+    const fresh = newAutoOn();
+    S.ocMajor = 1;
+    const oc1 = newAutoDefault({kind: 'opencode'}, false);
+    console.log(JSON.stringify({ blocked, blockedOn, fresh, oc1,
+      emptyPerm: newAutoDefault({kind: 'claude', permission: ''}, false),
+      gemini: newAutoDefault({kind: 'gemini'}, false), nullSpec: newAutoDefault(null, false),
+      tabNull: tabUnattended(null), tabOff: tabUnattended({unattended: 'off'}), tabOn: tabUnattended({unattended: 'on'}) }));""")
+    assert r == {"blocked": {"kind": "opencode", "permission": "auto"}, "blockedOn": True, "fresh": True,
+                 "oc1": {"kind": "opencode", "permission": "auto"},
+                 "emptyPerm": {"kind": "claude", "permission": "auto"}, "gemini": {"kind": "gemini"},
+                 "nullSpec": None, "tabNull": False, "tabOff": False, "tabOn": True}
+
+
+@needs_node
+def test_add_agents_gives_new_work_agents_auto_unless_the_option_is_off():
+    pre = "".join(piece(n) for n in ("DEFAULT_ROLES", "ROLE_NAMES", "addAgents", "newAutoOn", "newAutoDefault", "tabUnattended", "permModes", "PERMS"))
+    js = pre + FAKE + """
+    const store = {}; globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+    S.ocMajor = 2; const birth = (n, s) => s; const uniqueName = (b) => b;
+    const mk = (t) => { t.agents = {}; addAgents('w', t, 2); return Object.values(t.agents).map((a) => a.kind + ':' + (a.permission || '-')); };
+    const on = mk({}), unatt = mk({unattended: 'approve'});
+    store['hctrl.newAuto'] = 'off'; const off = mk({});
+    console.log(JSON.stringify({ on, unatt, off }));"""
+    r = node(js)
+    assert r == {"on": ["claude:auto", "opencode:auto"], "unatt": ["claude:auto", "opencode:-"], "off": ["claude:-", "opencode:-"]}
+
+
+@needs_node
+def test_switching_to_opencode_in_an_unattended_tab_drops_an_auto_carried_over_from_another_kind():
+    r = node(PAGE_JS + """
+    const sw = (spec, kind, orch, cx) => { kindSelect(spec, cx, orch).props.onchange({target: {value: kind}}); return spec.permission || null; };
+    const unatt = { changed() {}, unattended: true }, tpl = { changed() {}, tabUnattended: () => true }, attended = { changed() {} };
+    console.log(JSON.stringify({
+      tab: sw({kind: 'claude', permission: 'auto'}, 'opencode', false, unatt),
+      tpl: sw({kind: 'claude', permission: 'auto'}, 'opencode', false, tpl),
+      attended: sw({kind: 'claude', permission: 'auto'}, 'opencode', false, attended),
+      toClaude: sw({kind: 'agy', permission: 'auto'}, 'claude', false, unatt),
+      other: sw({kind: 'claude', permission: 'edit'}, 'opencode', false, unatt) }));""")
+    assert r == {"tab": None, "tpl": None, "attended": "auto", "toClaude": "auto", "other": "edit"}

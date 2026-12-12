@@ -386,6 +386,20 @@ function setHelp(on) {
   document.body.classList.toggle("nohelp", !on);
 }
 document.body.classList.toggle("nohelp", !helpOn());
+// per-viewer convenience only: new work agents start with permission auto. On unless switched off here (storage blocked = on).
+// Never for orchestrators, members that already have a permission, kinds without auto, or opencode in an unattended tab
+// (config.py refuses opencode auto there; claude / agy auto is fine).
+function newAutoOn() { try { return localStorage.getItem("hctrl.newAuto") !== "off"; } catch (e) { return true; } }
+function setNewAuto(on) {
+  try { localStorage.setItem("hctrl.newAuto", on ? "on" : "off"); } catch (e) { /* storage may be blocked */ }
+}
+function newAutoDefault(spec, unattended) {
+  if (!newAutoOn() || !spec || typeof spec !== "object" || spec.permission) return spec;
+  if (spec.kind === "opencode" && unattended) return spec;
+  if (permModes(spec).includes("auto")) spec.permission = "auto";
+  return spec;
+}
+const tabUnattended = (t) => !!(t && t.unattended && t.unattended !== "off");
 
 function dirty() { return S.data && JSON.stringify(S.data) !== JSON.stringify(S.saved); }
 // differs from config.yaml AND from the draft: leaving now loses work
@@ -589,7 +603,10 @@ async function openProject(name) {
         + (cfg.draft.base !== cfg.version ? " 그 뒤에 config.yaml이 바뀌었으니 확인한 뒤 저장하세요." : ""));
     } else if (!cfg.exists) {  // starter config for a project without config.yaml: nothing to lose yet
       for (const t of Object.values(S.data.tabs)) for (const kind of ["agents", "shells"])
-        for (const [n, spec] of Object.entries((t && t[kind]) || {})) if (spec && typeof spec === "object") birth(n, spec);
+        for (const [n, spec] of Object.entries((t && t[kind]) || {})) if (spec && typeof spec === "object") {
+          if (kind === "agents") newAutoDefault(spec, tabUnattended(t));  // before birth: the default is part of the starting point
+          birth(n, spec);
+        }
     }
     S.issues = cfg.issues; S.tab = Object.keys(S.data.tabs || {})[0] || null;
     S.ackWarn = cfg.exists ? warningKey(cfg.issues) : "[]";  // warnings already in the saved file
@@ -1058,6 +1075,7 @@ function copyTab(o, plan, quiet) {
   const rekey = (obj) => Object.fromEntries(Object.entries(obj || {}).map(([k, v]) => [map[k] || k, v]));
   t.agents = rekey(t.agents); t.shells = rekey(t.shells);
   for (const a of Object.values(t.agents)) if (a && typeof a === "object") delete a.role_file;  // own file, not a shared one
+  for (const a of Object.values(t.agents)) newAutoDefault(a, tabUnattended(t));
   delete t.title; delete t.worktree; delete t.cwd;
   if (o.wt) t.worktree = { branch: o.branch };
   d.tabs[o.id] = t;
@@ -1336,7 +1354,7 @@ function editTplCx(o) {
   return { changed: () => editTplRedraw(o), mark: () => null, base: "", taken: (nv) => editTplMembers(o).includes(nv),
     rename: (from, to, isShell) => { if (!editTplRename(o, from, to, isShell)) toast(o.err); editTplBody(o); },
     remove: (name, isShell) => editTplRemove(o, name, isShell),
-    roleBtn: (name) => editTplRoleBtn(o, name) };
+    roleBtn: (name) => editTplRoleBtn(o, name), tabUnattended: () => tabUnattended(o.tab) };
 }
 function editTplRoleBtn(o, key) {
   const n = editTplLines(o, key);
@@ -1375,7 +1393,7 @@ function editTplMembersView(o, cx) {
   return [orchBlock,
     h("div", { class: "card k agent" }, h("h3", {}, h("span", { class: "dot agent" }), h("span", { class: "kname" }, "작업 agent"),
         h("span", { class: "muted small" }, cards.length + "개"), h("span", { class: "grow" }),
-        h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = { kind: "claude", model: "sonnet", role: "" }; editTplBody(o); } }, "+ agent")),
+        h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = newAutoDefault({ kind: "claude", model: "sonnet", role: "" }, tabUnattended(o.tab)); editTplBody(o); } }, "+ agent")),
       cards.length ? h("div", { class: "agrid" }, cards) : h("p", { class: "muted small" }, "agent가 없습니다.")),
     h("div", { class: "card k shell" }, h("h3", {}, h("span", { class: "dot shell" }), h("span", { class: "kname" }, "쉘 창"), h("span", { class: "muted small" }, "(선택)"),
         h("span", { class: "grow" }), h("button", { onclick: () => { o.tab.shells[editTplFreeName(o, "shell")] = {}; editTplBody(o); } }, "+ 쉘")),
@@ -2194,6 +2212,12 @@ function kindSelect(spec, cx = TAB_CX, orch = false) {
       if (!hasEffort(spec)) delete spec.effort;  // claude / agy only
       const ok = permModes(spec, orch);
       if (spec.permission && !ok.includes(spec.permission)) delete spec.permission;  // modes of the old kind do not apply
+      if (!orch) {
+        const unatt = cx.unattended || (cx.tabUnattended && cx.tabUnattended());
+        // config.py refuses opencode auto in an unattended tab: an auto carried over from claude / agy must not stay
+        if (spec.kind === "opencode" && unatt && spec.permission === "auto") delete spec.permission;
+        newAutoDefault(spec, unatt);
+      }
       cx.changed(); } },
     S.models.kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
 }
@@ -2451,7 +2475,13 @@ function renderNav() {
       h("span", {}, h("span", { class: "dot orch" }), " orchestrator (지휘)"), h("span", {}, h("span", { class: "dot agent" }), " 작업 agent"),
       h("span", {}, h("span", { class: "dot shell" }), " 쉘 창"), h("span", {}, h("span", { class: "dot flow" }), " flow"),
       h("button", { class: "link small", style: "justify-self:start;margin-top:4px", onclick: () => { setHelp(!helpOn()); render(); } },
-        helpOn() ? "? 설명 숨기기" : "? 설명 보이기")));
+        helpOn() ? "? 설명 숨기기" : "? 설명 보이기"),
+      h("label", { class: "row small", style: "margin-top:4px", title: "이 PC의 이 브라우저에만 적용됩니다. orchestrator·권한을 이미 정한 멤버는 제외하고, 무인 모드 탭의 opencode도 제외합니다." },
+        h("input", { type: "checkbox", checked: newAutoOn(), "aria-label": "새 agent 기본 권한 auto", onchange: (e) => {
+          if (e.target.checked && !confirm("auto는 대부분의 작업을 승인 없이 진행합니다 (opencode는 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인합니다). 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행할 수 있습니다. 앞으로 새로 만드는 agent의 권한을 auto로 시작할까요?")) {
+            e.target.checked = false; return;
+          }
+          setNewAuto(e.target.checked); } }), "새 agent 기본 권한 auto")));
 }
 function viewTitle(no, label, ...rest) {
   return h("div", { class: "view-title" }, h("h2", {}, h("span", { class: "stepno" }, no), label), ...rest);
@@ -2541,6 +2571,7 @@ function addAgents(tname, t, upTo) {
     const slot = Math.min(i - 1, DEFAULT_ROLES.length - 1);
     const spec = i % 2 ? { kind: "claude", model: "sonnet" } : { kind: "opencode" };
     spec.role = DEFAULT_ROLES[slot];
+    newAutoDefault(spec, tabUnattended(t));
     const name = uniqueName(ROLE_NAMES[slot]);
     t.agents[name] = birth(name, spec);
   }
@@ -2695,6 +2726,8 @@ function renderOrch(tname, t) {
     hasFallback(o) ? frow(["fallback 모델", markFor(opath + ".fallback_model")], fallbackControl(o, TAB_CX, true)) : null,
     hasEffort(o) ? frow(["effort", markFor(opath + ".effort")], effortControl(o), effortHelp(o)) : null,
     frow(["권한", markFor(opath + ".permission")], permSelect(o, "readonly", PERMS, TAB_CX, unatt !== "off"), permHelp(o, "readonly")),
+    o.kind === "opencode" ? frow(["주 agent", markFor(opath + ".primary_agent")], agentControl(o),
+      "OMO가 있으면 Sisyphus 등, 없으면 build/plan. subagent나 없는 이름은 opencode가 기본 agent로 대체합니다.") : null,
     frow("프로젝트 목표",
       h("input", { value: o.goal || "", placeholder: "예: 로그인/결제 모듈 개발", "aria-label": "프로젝트 목표",
         onchange: (e) => { const v = e.target.value.trim(); if (v) o.goal = v; else delete o.goal; changed(); } }),
@@ -2702,7 +2735,7 @@ function renderOrch(tname, t) {
     frow("역할 상세 (prompt)", roleButton(oname),
       "orchestrator 자신의 일하는 방식을 씁니다. 작업자 분담표는 각 agent의 한 줄 역할로 자동으로 만들어집니다.")));
   // rarely changed settings stay folded; non-default values are summarized on the folded line
-  const changedBits = [o.primary_agent ? "주 agent " + o.primary_agent : null,
+  const changedBits = [
     role !== "confirm" ? "역할 정책 " + role : null, unatt !== "off" ? "무인 모드 " + unatt : null, ...policySummary(t)].filter(Boolean);
   const pol = t.unattended_policy && typeof t.unattended_policy === "object" ? t.unattended_policy : {};
   const ppath = "tabs." + tname + ".unattended_policy";
@@ -2713,8 +2746,6 @@ function renderOrch(tname, t) {
     h("summary", {}, "고급 설정 (역할 정책 · 무인 모드)",
       h("span", { class: "advsum" }, changedBits.length ? "· " + changedBits.join(" · ") : "· 모두 기본값")),
     h("div", { class: "form" },
-      o.kind === "opencode" ? frow(["주 agent", markFor(opath + ".primary_agent")], agentControl(o),
-        "OMO가 있으면 Sisyphus 등, 없으면 build/plan. subagent나 없는 이름은 opencode가 기본 agent로 대체합니다.") : null,
       frow(["역할 변경 정책", markFor("tabs." + tname + ".role_update")],
         h("select", { "aria-label": "역할 변경 정책", onchange: (e) => { t.role_update = e.target.value; changed(); } },
           ["confirm", "auto", "off"].map((v) => h("option", { value: v, selected: v === role }, v))),
