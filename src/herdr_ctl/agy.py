@@ -154,7 +154,79 @@ def transcript_canceled(conversation_id: str, since: float) -> bool:
 # ------------------------------------------------------------------ screen
 BORDER_RE = re.compile(r"^\s*[─━╌╍┄]{10,}\s*$")
 MODE_HINT_RE = re.compile(r"^(auto|plan|accept-edits) mode:.*\(shift\+tab to cycle\)\s*$", re.I)
+MODE_HINTS = (
+    "auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    "plan mode: research & plan only (shift+tab to cycle)",
+    "accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+)
 TRUST_TEXT = "do you trust the contents of this project?"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[ -/]*[@-~]")
+# focused pane: inverted cursor over the first letter of a muted placeholder (`\x1b[7mA\x1b[0m\x1b[38;5;8muto...`)
+_CURSOR_ON_MUTED_RE = re.compile(r"\x1b\[(?:0;)?7m.\x1b\[(?:0|27)?m(?=\x1b\[(?:0;)?(?:2|90|38;5;8)m)")
+
+
+def _muted_after(params: str, muted: bool) -> bool:
+    codes = [int(c) if c else 0 for c in params.split(";")]
+    i = 0
+    while i < len(codes):
+        c = codes[i]
+        if c == 0:
+            muted = False
+            i += 1
+        elif c in (2, 90):
+            muted = True
+            i += 1
+        elif c in (22, 39) or 30 <= c <= 37 or 91 <= c <= 97:
+            muted = False
+            i += 1
+        elif c == 38:
+            if i + 2 < len(codes) and codes[i + 1] == 5:
+                muted = codes[i + 2] == 8
+                i += 3
+            elif i + 4 < len(codes) and codes[i + 1] == 2:
+                muted = False
+                i += 5
+            else:
+                i += 1
+        elif c == 48:
+            if i + 2 < len(codes) and codes[i + 1] == 5:
+                i += 3
+            elif i + 4 < len(codes) and codes[i + 1] == 2:
+                i += 5
+            else:
+                i += 1
+        else:
+            i += 1
+    return muted
+
+
+def without_placeholder(line: str) -> str:
+    """Strip muted (dim / gray) placeholder spans and all ANSI escapes from one input-box line."""
+    line = _CURSOR_ON_MUTED_RE.sub("", line)
+    out: list[str] = []
+    muted = False
+    pos = 0
+    for m in _SGR_RE.finditer(line):
+        if not muted:
+            out.append(line[pos:m.start()])
+        pos = m.end()
+        if m.group(1) is not None:
+            muted = _muted_after(m.group(1), muted)
+    if not muted:
+        out.append(line[pos:])
+    return "".join(out)
+
+
+def _is_mode_hint(text: str) -> bool:
+    if MODE_HINT_RE.match(text):
+        return True
+    if text.endswith("...") or text.endswith("…"):
+        head = text[:-3] if text.endswith("...") else text[:-1]
+        low = head.lower()
+        if (len(low) >= 8 and any(h.startswith(low) for h in MODE_HINTS)) or re.match(r"^(auto|plan|accept-edits) mode:", low):
+            return True
+    return False
 
 
 def trust_prompt(screen: str) -> bool:
@@ -172,22 +244,26 @@ def dismissable_notice(screen: str) -> bool:
 
 def input_has_text(screen: str) -> bool:
     """True when the input box holds text typed and not sent. The box is the `> ` block above the last `─` border (the footer
-    is the last line). An empty box is `>` alone, or the dim mode hint right after shift+tab / a start (`> Auto mode: …
-    (shift+tab to cycle)`); a footer that begins `? for shortcuts` also means an empty box. False when the box cannot be found."""
-    lines = screen.splitlines()
-    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    is the last line). When ANSI escapes are present, muted (dim / gray) placeholder spans inside the box are stripped; in
+    plain text, an empty box is `>` alone, a (possibly truncated) mode hint, or a `? for shortcuts` footer. False when the
+    box cannot be found."""
+    raw_lines = screen.splitlines()
+    has_ansi = "\x1b" in screen
+    plain_lines = [_ANSI_RE.sub("", ln) for ln in raw_lines] if has_ansi else raw_lines
+    borders = [i for i, ln in enumerate(plain_lines) if BORDER_RE.match(ln)]
     if len(borders) < 2:
         return False
-    box = lines[borders[-2] + 1:borders[-1]]
-    first = next((ln for ln in box if ln.strip()), None)
+    box = [without_placeholder(ln) for ln in raw_lines[borders[-2] + 1:borders[-1]]] if has_ansi else plain_lines[borders[-2] + 1:borders[-1]]
+    nonempty = [ln for ln in box if ln.strip()]
+    first = nonempty[0] if nonempty else None
     if first is None or not first.lstrip().startswith(">"):
         return False
     text = first.lstrip()[1:].strip()
-    if not text:
+    if not text and len(nonempty) == 1:
         return False
-    if MODE_HINT_RE.match(text):
+    if len(nonempty) == 1 and _is_mode_hint(text):
         return False
-    footer = next((ln.strip() for ln in lines[borders[-1] + 1:] if ln.strip()), "")
+    footer = next((ln.strip() for ln in plain_lines[borders[-1] + 1:] if ln.strip()), "")
     if footer.startswith("? for shortcuts"):
         return False
     return True

@@ -177,7 +177,7 @@ def draft_in_pane(h, pane_id: str | None, kind: str | None) -> bool:
     if not pane_id:
         return False
     kind = kind or "claude"
-    extra = {"ansi": True} if kind == "claude" else {}  # dim text in claude's box is a suggestion, not a draft
+    extra = {"ansi": True} if kind in ("claude", "agy") else {}  # dim/gray text in claude/agy's box is a suggestion/placeholder, not a draft
     try:
         screen = h.pane_read(pane_id, lines=80, source="visible", **extra)
     except HerdrError:

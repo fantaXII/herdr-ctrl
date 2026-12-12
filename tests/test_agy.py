@@ -281,7 +281,7 @@ def test_trust_screen_is_recognised():
 
 def test_blocked_start_on_the_trust_screen_tells_what_to_do(agyctx, monkeypatch):
     agyctx.h.start_status["a2"] = "blocked"
-    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": TRUST)
+    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped", ansi=False: TRUST)
     rep = up(agyctx, start_watch=False)
     why = rep.attention["a2"]
     assert why.startswith("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요")
@@ -290,7 +290,7 @@ def test_blocked_start_on_the_trust_screen_tells_what_to_do(agyctx, monkeypatch)
 
 def test_blocked_start_for_another_reason_keeps_the_generic_text(agyctx, monkeypatch):
     agyctx.h.start_status["a2"] = "blocked"
-    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": "something else")
+    monkeypatch.setattr(agyctx.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped", ansi=False: "something else")
     assert up(agyctx, start_watch=False).attention["a2"] == "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
 
 
@@ -414,8 +414,10 @@ def test_orchestrator_last_user_prompt_follows_herdrs_session(agyctx, tmp_path, 
 
 # ------------------------------------------------------------------ the input box
 BOX = "{body}\n" + "─" * 60 + "\n{box}\n" + "─" * 60 + "\n{footer}\n"
+ANSI_BOX = "{body}\n\x1b[38;5;8m" + "─" * 60 + "\x1b[0m\n{box}\n\x1b[38;5;8m" + "─" * 60 + "\x1b[0m\n{footer}\n"
 FOOT_EMPTY = "? for shortcuts" + " " * 40 + "accept-edits · Gemini 4 Neon · high"
 FOOT_DRAFT = " " * 60 + "accept-edits · Gemini 4 Neon · high"
+FOOT_STATUSLINE = "Gemini 4 Neon │ ✍️ 3% │ ⚡ herdr-ctrl (main*) │ ◑ medium"
 
 
 @pytest.mark.parametrize("box,footer,want", [
@@ -429,11 +431,49 @@ FOOT_DRAFT = " " * 60 + "accept-edits · Gemini 4 Neon · high"
     ("> line1\n  line2", FOOT_DRAFT, True),
     ("> /he", FOOT_DRAFT, True),
     ("> typed but footer still shows the hint", FOOT_EMPTY, False),  # `? for shortcuts` means an empty box
+    # plain-text fallback with statusLine (no `? for shortcuts` footer) and narrow-pane truncated mode hints
+    ("> Auto mode: edits & safe commands auto-approved (shi...", FOOT_STATUSLINE, False),
+    ("> Auto mode: edits & safe commands auto-approved (shi…", FOOT_STATUSLINE, False),
+    ("> Plan mode: research & plan only (shi...", FOOT_STATUSLINE, False),
+    ("> Accept-edits mode: file edits auto-approved…", FOOT_STATUSLINE, False),
+    ("> Auto mode: please fix this", FOOT_STATUSLINE, True),
+    ("> Auto mode: edits...\n  second line", FOOT_STATUSLINE, True),
 ])
 def test_input_has_text_for_agy(box, footer, want):
     screen = BOX.format(body="  ○ Thought for 5s\n  Hello", box=box, footer=footer)
     assert agy.input_has_text(screen) is want
     assert orchresume.input_has_text("agy", screen) is want
+
+
+@pytest.mark.parametrize("box,want", [
+    ("\x1b[0m\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shi...\x1b[0m", False),
+    ("\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAu...\x1b[0m", False),
+    ("\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAny new future placeholder\x1b[0m", False),
+    ("\x1b[38;5;12m> \x1b[0m\x1b[90mgray hint\x1b[0m", False),
+    ("\x1b[38;5;12m> \x1b[0m\x1b[7mA\x1b[0m\x1b[38;5;8muto...\x1b[0m", False),
+    ("\x1b[0m\x1b[38;5;12m>\x1b[0m e/fanta/study/...\n  continuation", True),
+])
+def test_input_has_text_for_agy_ansi(box, want):
+    screen = ANSI_BOX.format(body="  ○ Thought for 5s\n  Hello", box=box, footer=FOOT_STATUSLINE)
+    assert agy.input_has_text(screen) is want
+    assert orchresume.input_has_text("agy", screen) is want
+
+
+def test_draft_in_pane_passes_ansi_for_agy_and_ignores_truncated_placeholder():
+    calls = []
+    screen = ANSI_BOX.format(
+        body="  ○ Thought for 5s\n  Hello",
+        box="\x1b[0m\x1b[38;5;12m> \x1b[0m\x1b[38;5;8mAuto mode: edits & safe commands auto-approved (shi...\x1b[0m",
+        footer=FOOT_STATUSLINE,
+    )
+
+    class H:
+        def pane_read(self, pane_id, lines=80, source="visible", ansi=False):
+            calls.append((pane_id, lines, source, ansi))
+            return screen if ansi else agy._ANSI_RE.sub("", screen)
+
+    assert orchresume.draft_in_pane(H(), "w1:p1", "agy") is False
+    assert calls == [("w1:p1", 80, "visible", True)]
 
 
 def test_input_has_text_without_a_box_assumes_nothing():
@@ -701,7 +741,7 @@ def late_block(agyctx, monkeypatch):
 
 
 def test_success_then_trust_screen_leaves_the_trust_attention_and_sends_no_prompt(late_block, monkeypatch):
-    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": TRUST)
+    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped", ansi=False: TRUST)
     rep = up(late_block, start_watch=False)
     for name in ("a1", "a2", "T-orch" if "T-orch" in late_block.h.agents else next(x.name for x in late_block.cfg.tab("T").members if x.type == "orch")):
         assert rep.attention[name].startswith("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요"), name
@@ -710,7 +750,7 @@ def test_success_then_trust_screen_leaves_the_trust_attention_and_sends_no_promp
 
 
 def test_success_then_another_block_keeps_the_generic_text_and_no_prompt(late_block, monkeypatch):
-    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped": "Some other question?")
+    monkeypatch.setattr(late_block.h, "pane_read", lambda pane, lines=80, source="recent-unwrapped", ansi=False: "Some other question?")
     rep = up(late_block, start_watch=False)
     assert rep.attention["a2"] == "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
     assert late_block.h.agents["a2"].prompts == []

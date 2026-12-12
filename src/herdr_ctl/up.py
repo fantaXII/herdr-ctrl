@@ -621,9 +621,9 @@ def submit_check_s() -> float:
     return float(os.environ.get("HC_SUBMIT_CHECK_S", 1.0))
 
 
-def _agy_screen(h, pane_id: str) -> str:
+def _agy_screen(h, pane_id: str, ansi: bool = False) -> str:
     try:
-        return h.pane_read(pane_id, lines=40, source="visible")
+        return h.pane_read(pane_id, lines=40, source="visible", **({"ansi": True} if ansi else {}))
     except HerdrError:
         return ""
 
@@ -651,7 +651,7 @@ def resend_enter_if_unsent(ctx: Ctx, m: Member, pane_id: str, text: str = "") ->
         return
     from . import agy
     time.sleep(submit_check_s())
-    screen = _agy_screen(ctx.h, pane_id)
+    screen = _agy_screen(ctx.h, pane_id, ansi=True)
     if agy.input_has_text(screen):  # what is in the box is the instruction just sent (the box was free before it)
         try:
             ctx.h.pane_send_keys(pane_id, "Enter")
