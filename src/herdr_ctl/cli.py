@@ -449,9 +449,10 @@ def cmd_up(args) -> int:
     if not ctx.h.session_running(ctx.cfg.session):
         ctx.project.ensure_dirs()
         ctx.h.start_server(ctx.cfg.session, str(ctx.project.var_dir / "server.log"))
-    for line in up(ctx, tab=args.tab, start_watch=not args.no_watch).lines():
+    report = up(ctx, tab=args.tab, start_watch=not args.no_watch)
+    for line in report.lines():
         print(line)
-    return 0
+    return 1 if report.failed else 0
 
 
 def _worktree_mode(args) -> str:
@@ -659,15 +660,16 @@ def cmd_down(args) -> int:
 
 
 def cmd_tab_action(args, ctx) -> int:
-    from .tabops import TabOpError, reopen
+    from .tabops import TabOpError, reopen_report
     tab = ctx.cfg.tab(args.old)
     if tab is None:
         raise Fail(f"탭 '{args.old}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
     try:
         if args.action == "reopen":
-            for line in reopen(ctx, tab.name, resume=not args.fresh):
+            report = reopen_report(ctx, tab.name, resume=not args.fresh)
+            for line in report.lines():
                 print(line)
-            return 0
+            return 1 if report.failed else 0
         if args.action == "end":
             return end_tab(ctx, args, tab.name)
         return delete_tab(ctx, args, tab.name)

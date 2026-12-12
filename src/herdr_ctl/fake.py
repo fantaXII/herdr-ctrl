@@ -275,6 +275,10 @@ class FakeHerdr:
 
     def agent_start(self, name, kind, pane_id, args=None, timeout_ms=60000):
         p = self._pane(pane_id)
+        if getattr(self, "busy_starts", {}).get(name, 0) > 0:  # real herdr: a shell that is still starting up
+            self.busy_starts[name] -= 1
+            self.calls.append(("agent_start_busy", name))
+            raise HerdrError("agent_pane_busy", f"agent target pane {pane_id} is not an available shell")
         if not self.pane_shell_idle(pane_id):
             raise HerdrError("pane_not_available", pane_id)
         if name in self.agents:

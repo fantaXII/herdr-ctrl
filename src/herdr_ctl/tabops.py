@@ -372,14 +372,17 @@ def finish(ctx: Ctx, name: str, mode: str, worktree: str = "keep", delete_branch
     return out
 
 
-def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
+def reopen_report(ctx: Ctx, name: str, resume: bool = True):
     """Open a closed or ended tab again; resume: continue each agent's recorded conversation (an
-    ended tab has none left, so it starts fresh)."""
+    ended tab has none left, so it starts fresh). Returns the UpReport (`failed`: agents that could not be started)."""
     tab = _tab(ctx, name)
     if tab.closed:
         set_closed(ctx, tab.name, False)
-    rep = up(ctx, tab=tab.name, start_watch=False, resume=resume)
-    return rep.lines()
+    return up(ctx, tab=tab.name, start_watch=False, resume=resume)
+
+
+def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
+    return reopen_report(ctx, name, resume).lines()
 
 
 def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True) -> list[str]:

@@ -35,6 +35,7 @@ class UpReport:
     started: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     attention: dict[str, str] = field(default_factory=dict)
+    failed: list[str] = field(default_factory=list)  # members whose agent could not be started (also in attention); a person to answer is not a failure
     notes: list[str] = field(default_factory=list)  # config.yaml → runtime copies the user should see (unattended start mode, deny list)
 
     def lines(self) -> list[str]:
@@ -552,11 +553,33 @@ def _blocked_start_reason(h, m: Member, pane_id: str) -> str:
     return "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
 
 
+SHELL_READY_S = 10.0  # how long to wait for a new pane's shell before `agent start` (herdr: "agent_pane_busy … is not an available shell")
+START_FAILED = "시작 실패"
+RETRY_START_CODES = frozenset({"agent_pane_busy"})  # measured (herdr 0.9.5, r0012): a pane whose shell is still starting up
 START_BLOCK_WATCH_S = 3.0  # agy: how long after a successful start to look for a screen that blocks it (trust is drawn a moment later)
 
 
 def start_block_watch_s() -> float:
     return float(os.environ.get("HC_START_BLOCK_S", START_BLOCK_WATCH_S))
+
+
+def shell_ready_s() -> float:
+    return float(os.environ.get("HC_SHELL_READY_S", SHELL_READY_S))
+
+
+def wait_shell_idle(h, pane_id: str, deadline: float) -> bool:
+    """Poll until the pane's shell is in the foreground (a new pane's shell is still running its startup files for a moment),
+    at least once, until `deadline` (epoch)."""
+    while True:
+        if h.pane_shell_idle(pane_id):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def is_start_failure(why: str | None) -> bool:
+    return bool(why) and why.startswith(START_FAILED)
 
 
 def _blocked_after_start(ctx: Ctx, m: Member, pane_id: str) -> str | None:
@@ -594,6 +617,48 @@ def _agy_trust_prompt(h, pane_id: str) -> bool:
         return False
 
 
+def submit_check_s() -> float:
+    return float(os.environ.get("HC_SUBMIT_CHECK_S", 1.0))
+
+
+def _agy_screen(h, pane_id: str) -> str:
+    try:
+        return h.pane_read(pane_id, lines=40, source="visible")
+    except HerdrError:
+        return ""
+
+
+def dismiss_agy_notice(ctx: Ctx, m: Member, pane_id: str) -> None:
+    """agy draws a dismissable notice over its first screen ("Auto is now the default agent mode … esc to dismiss"): send
+    Escape (up to 3 times) until it is gone, so the first prompt is not taken by it."""
+    if m.kind != "agy":
+        return
+    from . import agy
+    for _ in range(3):
+        if not agy.dismissable_notice(_agy_screen(ctx.h, pane_id)):
+            return
+        try:
+            ctx.h.pane_send_keys(pane_id, "Escape")
+        except HerdrError:
+            return
+        time.sleep(min(0.4, submit_check_s()))
+
+
+def resend_enter_if_unsent(ctx: Ctx, m: Member, pane_id: str, text: str = "") -> None:
+    """agy: when the prompt just sent still sits in the input box (an Enter eaten by a screen that was just closing), press
+    Enter once more."""
+    if m.kind != "agy":
+        return
+    from . import agy
+    time.sleep(submit_check_s())
+    screen = _agy_screen(ctx.h, pane_id)
+    if agy.input_has_text(screen):  # what is in the box is the instruction just sent (the box was free before it)
+        try:
+            ctx.h.pane_send_keys(pane_id, "Enter")
+        except HerdrError:
+            pass
+
+
 def brief_prompt(brief: Path | str) -> str:
     return f"[hctrl] {brief} 파일을 읽고 그 역할과 규칙을 따르세요. 확인했으면 '준비됨'이라고만 답하세요."
 
@@ -629,10 +694,12 @@ def deliver_pending_brief(ctx: Ctx, m: Member) -> bool:
         from . import agy
         if agy.trust_prompt(screen) or agy.parse_dialog(screen):
             return False
+    dismiss_agy_notice(ctx, m, pane_id)
     try:
         ctx.h.agent_prompt(m.name, brief_prompt(pb), wait=False)
     except HerdrError:
         return False
+    resend_enter_if_unsent(ctx, m, pane_id, brief_prompt(pb))
     rec.pop("pending_brief", None)
     ctx.state["attention"].pop(m.name, None)
     rec.setdefault("started_at", time.time())
@@ -647,6 +714,13 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     fallback, fallback.py); what is recorded as applied is still `m`, so it does not look like a config change."""
     h = ctx.h
     launch = replace(m, model=model) if model else m
+    ready_deadline = time.time() + shell_ready_s()
+    try:
+        shell_ready = wait_shell_idle(h, pane_id, ready_deadline)  # herdr refuses `agent start` in a shell that is still starting up
+    except HerdrError:
+        shell_ready = True  # cannot tell: `agent start` says what is wrong
+    if not shell_ready:
+        return f"{START_FAILED}: 창의 셸이 {shell_ready_s():g}초 안에 준비되지 않았습니다 (HC_SHELL_READY_S)"
     if m.kind == "opencode" and not resume:  # a new conversation: the LLM record (kept by agent name) is the old one's
         from .ocadapter import OpenCodeV2
         OpenCodeV2().llm_path(ctx.project, m.name).unlink(missing_ok=True)
@@ -693,12 +767,23 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         else None
     )
     try:
-        h.agent_start(m.name, m.kind, pane_id, args)
+        while True:
+            try:
+                h.agent_start(m.name, m.kind, pane_id, args)
+                break
+            except HerdrError as e:
+                if e.code not in RETRY_START_CODES or time.time() >= ready_deadline:
+                    raise
+                time.sleep(0.3)  # the shell was not ready yet: same deadline, try again
+                try:
+                    wait_shell_idle(h, pane_id, ready_deadline)
+                except HerdrError:
+                    pass
     except HerdrError as e:
         if e.code == "agent_not_ready":
             reason = _blocked_start_reason(h, m, pane_id)
         else:
-            return f"시작 실패: {e}"
+            return f"{START_FAILED}: {e}"
         if prompt_brief_target and ctx.state.member(m.name) is not None:
             ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target
         ctx.state["attention"][m.name] = reason
@@ -727,8 +812,10 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
             ctx.state["attention"][m.name] = reason
             ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
             return reason
+        dismiss_agy_notice(ctx, m, pane_id)
         try:
             h.agent_prompt(m.name, prompt, wait=False)
+            resend_enter_if_unsent(ctx, m, pane_id, prompt)
         except HerdrError:
             if prompt_brief_target and ctx.state.member(m.name) is not None:
                 ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target
@@ -831,18 +918,33 @@ def ensure_agents(ctx: Ctx, group: TabGroup, report: UpReport, resume: bool = Fa
                 if pending_brief_path(ctx, m.name):
                     deliver_pending_brief(ctx, m)
             continue
-        if not h.pane_shell_idle(rec["pane_id"]):
+        if not wait_shell_idle(h, rec["pane_id"], time.time() + shell_ready_s()):
             foreign = FOREIGN_TUI.format(name=m.name)
-            report.attention[m.name] = foreign if st["attention"].get(m.name) == foreign \
-                else "창에서 다른 프로그램이 실행 중이라 agent를 시작할 수 없습니다"
+            if st["attention"].get(m.name) == foreign:
+                report.attention[m.name] = foreign
+            else:
+                _record_start_failure(ctx, report, m.name, "창에서 다른 프로그램이 실행 중이라 agent를 시작할 수 없습니다")
             continue
         rid = resume_id(ctx, m, sessions.get(m.name)) if resume else None
         hand = (handoffs or {}).get(m.name) if not rid else None
         why = start_agent(ctx, m, rec["pane_id"], hand, resume=rid)
         if why is None:
             report.started.append(m.name + (" (이전 대화 이어서)" if rid else " (인수인계)" if hand else ""))
+        elif is_start_failure(why):
+            _record_start_failure(ctx, report, m.name, why)
         else:
             report.attention[m.name] = why
+
+
+def _record_start_failure(ctx: Ctx, report: UpReport, name: str, why: str) -> None:
+    """A start that failed (not one that waits for a person): shown, kept in state["attention"] and written to hc.log, and
+    `hctrl up` / `tab reopen` exit with 1."""
+    report.attention[name] = why
+    if name not in report.failed:
+        report.failed.append(name)
+    ctx.state["attention"][name] = why
+    from .watch import log_line
+    log_line(ctx.project, f"agent {name}: {why}")
 
 
 def _note_sync(report: UpReport, tab: TabCfg, ch: dict | None) -> None:

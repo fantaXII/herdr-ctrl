@@ -163,6 +163,13 @@ def trust_prompt(screen: str) -> bool:
     return TRUST_TEXT in low and "yes, i trust this folder" in low
 
 
+def dismissable_notice(screen: str) -> bool:
+    """A notice box over the first screen that goes away with Esc (measured on 1.5.30: `┃ Auto is now the default agent mode`
+    / `┃ Press Shift+Tab …` / `┃ esc to dismiss` above the input box). Looked for in the last lines only."""
+    tail = [ln.strip().lower() for ln in screen.splitlines() if ln.strip()][-14:]
+    return any(ln.lstrip("┃│| ").startswith("esc to dismiss") for ln in tail)
+
+
 def input_has_text(screen: str) -> bool:
     """True when the input box holds text typed and not sent. The box is the `> ` block above the last `─` border (the footer
     is the last line). An empty box is `>` alone, or the dim mode hint right after shift+tab / a start (`> Auto mode: …
