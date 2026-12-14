@@ -491,6 +491,135 @@ def test_opencode_injected_turns_do_not_reset_the_budget(two, tmp_path, monkeypa
         enforce(a, orch, ["x1"], "a")
 
 
+def _opencode2_db(tmp_path, monkeypatch, a, messages, session="ses_test0001abcd", with_v1=False):
+    """Same, in opencode 2.x's layout: session_message(type, data JSON with "text"). `messages` =
+    [(epoch, type, text[, session_id]), ...]. with_v1 also creates the (empty) 1.x tables, as a real
+    user DB has both."""
+    import json
+    import sqlite3
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    d = tmp_path / "xdg" / "opencode"
+    d.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(d / "opencode.db")
+    if with_v1:
+        con.execute("CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created integer, "
+                    "time_updated integer, data text)")
+        con.execute("CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text, "
+                    "time_created integer, time_updated integer, data text)")
+    con.execute("CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, "
+                "seq integer, time_created integer, time_updated integer, data text)")
+    for i, msg in enumerate(messages):
+        ts, typ, text, sid = list(msg) + [session][len(msg) - 3:]
+        ms = int(ts * 1000)
+        con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                    (f"msg_{i:04d}", sid, typ, i, ms, ms,
+                     json.dumps({"time": {"created": ms}, "text": text, "files": [], "agents": []},
+                                ensure_ascii=False)))
+    con.commit()
+    con.close()
+    real = a.h.agent_get
+    a.h.agent_get = lambda t: {**real(t), "agent_session": {"agent": "opencode", "kind": "id", "value": session}}
+
+
+@pytest.mark.parametrize("with_v1", [False, True])
+def test_typing_to_an_opencode2_orchestrator_starts_a_fresh_budget(two, tmp_path, monkeypatch, with_v1):
+    """opencode 2.x stores messages in session_message, not message/part (1.x tables may sit empty
+    next to it in the same file)."""
+    import time as _t
+    from herdr_ctl.orchestrator import _budget_path
+    from herdr_ctl.state import read_json
+    a, tab = _stale_budget(two)
+    orch = Actor("orch", "x-orch", "X")
+    with pytest.raises(LimitExceeded, match="시간 상한"):
+        enforce(a, orch, ["x1"], "a")
+    now = _t.time() - 60
+    _opencode2_db(tmp_path, monkeypatch, a, [
+        (now - 27 * 3600, "user", "어제 지시"),
+        (now, "user", "진행해줘."),
+        (now + 1, "synthetic", "서버가 재시작됐습니다"),
+        (now + 2, "user", "[hctrl] 'coder'가 재시작됐습니다"),
+        (now + 3, "assistant", "답변입니다"),
+    ], with_v1=with_v1)
+    enforce(a, orch, ["x1"], "b")
+    assert read_json(_budget_path(a, tab))["steps"] == 1
+
+
+def test_opencode2_injected_turns_do_not_reset_the_budget(two, tmp_path, monkeypatch):
+    import time as _t
+    a, _ = _stale_budget(two)
+    orch = Actor("orch", "x-orch", "X")
+    now = _t.time() - 60
+    _opencode2_db(tmp_path, monkeypatch, a, [
+        (now, "synthetic", "Server restarted"),
+        (now, "user", "[SYSTEM DIRECTIVE: OH-MY-OPENCODE - RALPH LOOP 2/100] Continue"),
+        (now, "user", "<system-reminder>[ALL BACKGROUND TASKS FINISHED]</system-reminder>"),
+        (now, "user", "[hctrl] 역할이 변경됐습니다"),
+        (now, "assistant", "답변입니다"),
+        (now, "system", "시스템"),
+        (now, "idle", "x"),
+        (now, "compaction", "요약"),
+        (now, "user", "다른 세션에서 입력", "ses_other0001abcd"),
+    ], with_v1=True)
+    with pytest.raises(LimitExceeded, match="시간 상한"):
+        enforce(a, orch, ["x1"], "a")
+
+
+def test_opencode_last_prompt_takes_the_newer_of_both_layouts(tmp_path, monkeypatch):
+    """No adapter-version check: whichever table has the later typed text wins; a missing table is fine."""
+    from herdr_ctl.orchestrator import opencode_last_user_prompt
+    class _A:  # only .h.agent_get is touched by the helper
+        class h:
+            agent_get = staticmethod(lambda t: {})
+    _opencode2_db(tmp_path, monkeypatch, _A, [(1000.0, "user", "hi")], with_v1=True)
+    assert opencode_last_user_prompt("ses_test0001abcd") == 1000.0
+    assert opencode_last_user_prompt("ses_other0001abcd") is None
+
+
+@pytest.mark.parametrize("v1_at, v2_at, expected", [(2000.0, 1000.0, 2000.0), (1000.0, 2000.0, 2000.0)])
+def test_opencode_last_prompt_max_when_both_layouts_hold_the_same_session(tmp_path, monkeypatch, v1_at, v2_at, expected):
+    """Both tables have typed rows for one session: the later epoch wins regardless of layout order."""
+    import json
+    import sqlite3
+    from herdr_ctl.orchestrator import opencode_last_user_prompt
+    class _A:
+        class h:
+            agent_get = staticmethod(lambda t: {})
+    _opencode_db(tmp_path, monkeypatch, _A, [(v1_at, [{"type": "text", "text": "1.x 입력"}])])
+    con = sqlite3.connect(tmp_path / "xdg" / "opencode" / "opencode.db")
+    con.execute("CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, "
+                "seq integer, time_created integer, time_updated integer, data text)")
+    ms = int(v2_at * 1000)
+    con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                ("msg_2x", "ses_test0001abcd", "user", 0, ms, ms, json.dumps({"text": "2.x 입력"})))
+    con.commit()
+    con.close()
+    assert opencode_last_user_prompt("ses_test0001abcd") == expected
+
+
+def test_opencode2_skips_unusable_rows_and_falls_back_to_an_older_typed_one(tmp_path, monkeypatch):
+    """Failure/boundary path: a row whose data is not JSON, has no text, or is blank-only is not an
+    input; the newest usable typed row is used instead."""
+    import json
+    import sqlite3
+    from herdr_ctl.orchestrator import opencode_last_user_prompt
+    class _A:
+        class h:
+            agent_get = staticmethod(lambda t: {})
+    _opencode2_db(tmp_path, monkeypatch, _A, [(1000.0, "user", "옛날 입력")])
+    con = sqlite3.connect(tmp_path / "xdg" / "opencode" / "opencode.db")
+    rows = [
+        ("msg_bad1", 5000, "not-json{"),
+        ("msg_bad2", 4000, json.dumps({"files": []})),
+        ("msg_bad3", 3000, json.dumps({"text": "   "})),
+    ]
+    for mid, ms, data in rows:
+        con.execute("INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                    (mid, "ses_test0001abcd", "user", 9, ms, ms, data))
+    con.commit()
+    con.close()
+    assert opencode_last_user_prompt("ses_test0001abcd") == 1000.0
+
+
 def test_opencode_without_a_database_keeps_the_budget(two, tmp_path, monkeypatch):
     a, _ = _stale_budget(two)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "nothing"))

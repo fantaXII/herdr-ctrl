@@ -269,26 +269,13 @@ def _typed_into_opencode(text: str) -> bool:
     return not text.lstrip().startswith(("[", "<"))
 
 
-def opencode_last_user_prompt(session_id: str) -> float | None:
-    """When a person last typed into opencode session `session_id` (epoch), from opencode's database
-    (read-only). Parts opencode adds itself are marked synthetic and do not count."""
-    if not re.fullmatch(r"ses_[0-9A-Za-z]{8,80}", session_id or ""):
-        return None
-    path = opencode_db()
-    if not path.is_file():
-        return None
-    import sqlite3
-    try:
-        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        try:
-            rows = con.execute(
-                "SELECT m.id, m.time_created, p.data FROM message m JOIN part p ON p.message_id = m.id "
-                "WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user' "
-                "ORDER BY m.time_created DESC, p.id LIMIT 2000", (session_id,)).fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
+def _opencode1_last_prompt(con, session_id: str) -> float | None:
+    """opencode 1.x layout: message + part, role in message.data. Parts opencode adds itself are
+    marked synthetic and do not count."""
+    rows = con.execute(
+        "SELECT m.id, m.time_created, p.data FROM message m JOIN part p ON p.message_id = m.id "
+        "WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user' "
+        "ORDER BY m.time_created DESC, p.id LIMIT 2000", (session_id,)).fetchall()
     for _mid, created, data in rows:  # newest first; any typed part makes its message count
         try:
             part = json.loads(data)
@@ -303,6 +290,53 @@ def opencode_last_user_prompt(session_id: str) -> float | None:
             except (TypeError, ValueError):
                 return None
     return None
+
+
+def _opencode2_last_prompt(con, session_id: str) -> float | None:
+    """opencode 2.x layout: session_message, type 'user' = typed text (data.text). Its own notices are
+    type 'synthetic'; assistant/system/idle/compaction rows are not input."""
+    rows = con.execute(
+        "SELECT time_created, data FROM session_message WHERE session_id = ? AND type = 'user' "
+        "ORDER BY time_created DESC LIMIT 2000", (session_id,)).fetchall()
+    for created, data in rows:
+        try:
+            body = json.loads(data)
+        except (TypeError, ValueError):
+            continue
+        text = body.get("text") if isinstance(body, dict) else None
+        if isinstance(text, str) and text.strip() and _typed_into_opencode(text):
+            try:
+                return float(created) / 1000
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def opencode_last_user_prompt(session_id: str) -> float | None:
+    """When a person last typed into opencode session `session_id` (epoch), from opencode's database
+    (read-only). 1.x and 2.x keep messages in different tables of the same file; session ids do not
+    overlap, so both are tried (each tolerates its table missing) and the newer result wins."""
+    if not re.fullmatch(r"ses_[0-9A-Za-z]{8,80}", session_id or ""):
+        return None
+    path = opencode_db()
+    if not path.is_file():
+        return None
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return None
+    found = []
+    try:
+        for read in (_opencode1_last_prompt, _opencode2_last_prompt):
+            try:
+                found.append(read(con, session_id))
+            except sqlite3.Error:
+                continue
+    finally:
+        con.close()
+    found = [t for t in found if t is not None]
+    return max(found) if found else None
 
 
 def _budget(ctx, tab: TabCfg) -> dict:
