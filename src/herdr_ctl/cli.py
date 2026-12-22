@@ -1415,10 +1415,44 @@ def cmd_changes(args) -> int:
 
 def cmd_restart(args) -> int:
     """Default: continue the same conversation (reloads settings, skills, MCP). --fresh: a new one with a
-    handoff file; --no-handoff: a new one without. --stop-holder: stop the run/job holding the agent's lock first."""
+    handoff file; --no-handoff: recovery (a new one without, keeping work history); --reset: new topic for
+    a whole tab (clears session history, then starts fresh). --stop-holder: stop the run/job holding the agent's lock first."""
     from .watch import busy_message, holder_run, restart, stop_holder
     ctx = load_ctx(args)
     actor = current_actor(ctx)
+    if args.reset:
+        if not args.tab or args.name:
+            raise Fail("--reset은 탭 전체 재시작(--tab <탭>)에서만 쓸 수 있습니다")
+        if args.fresh or args.no_handoff:
+            raise Fail("--reset은 --fresh/--no-handoff와 함께 쓸 수 없습니다")
+        if args.stop_holder:
+            raise Fail("--stop-holder는 agent 하나를 재시작할 때만 쓸 수 있습니다 (hctrl restart <agent> --stop-holder)")
+        guard(ctx, actor, "restart")  # a whole tab (orchestrator included): the user only
+        tab = ctx.cfg.tab(args.tab)
+        if tab is None:
+            raise Fail(f"탭 '{args.tab}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
+        if tab.closed:
+            raise Fail(f"'{tab.name}'은 종료된 탭입니다. 다시 시작: hctrl tab reopen {tab.name}")
+        from .tabops import TabOpError, clean_plan, plan_lines, reset_tab
+        from .watch import log_line
+        plan = clean_plan(ctx, tab)
+        print(f"'{tab.name}' 탭 다른 주제로 새로 시작 — 지우는 것 (이전 hctrl 세션 히스토리)")
+        if plan:
+            for line in plan_lines(plan, getattr(args, "verbose", False)):
+                print("  " + line)
+        else:
+            print("  (지울 히스토리 없음)")
+        print("  남는 것: 창·worktree, 탭 설정, prompt(역할 상세), LLM 대화 원본")
+        if not _confirm("이전 히스토리를 지우고 새 대화로 시작할까요?", args.yes):
+            return _cancelled()
+        try:
+            lines = reset_tab(ctx, tab.name, verbose=getattr(args, "verbose", False))
+        except TabOpError as e:
+            raise Fail(str(e)) from e
+        for line in lines:
+            print(line)
+            log_line(ctx.project, line)
+        return 1 if any("✘" in ln for ln in lines) else 0
     resume = not (args.fresh or args.no_handoff)
     if args.tab:
         if args.stop_holder:
@@ -1618,7 +1652,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", nargs="?")
     s.add_argument("--tab", help="탭 전체 (작업 agent 먼저, orchestrator 마지막)")
     s.add_argument("--fresh", action="store_true", help="새 대화로 시작 (인수인계 파일 전달)")
-    s.add_argument("--no-handoff", action="store_true", help="새 대화로 시작 (인수인계 없이)")
+    s.add_argument("--no-handoff", action="store_true", help="새 대화로 시작 — 복구 (인수인계 없이, 기존 작업 기록 유지)")
+    s.add_argument("--reset", action="store_true", help="다른 주제로 새로 시작 (--tab 전용: 이전 히스토리 초기화 후 새 대화)")
+    s.add_argument("--yes", "-y", action="store_true", help="--reset 확인 건너뛰기")
+    s.add_argument("-v", "--verbose", action="store_true", help="--reset 삭제 목록을 파일별로 모두 표시")
     s.add_argument("--stop-holder", action="store_true", help="작업(run/job)이 agent를 잡고 있으면 중단한 뒤 재시작")
     s = sub.add_parser("watch", help="설정 변경 감시 (_hc 탭에서 자동 실행)")
     s.add_argument("--interval", type=float, default=2.0)

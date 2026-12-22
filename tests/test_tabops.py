@@ -317,3 +317,141 @@ def test_tabops_default_keeps_per_file_lines(live):
     _many_runs(live, 3)
     lines = T.finish(live, "X", "end")
     assert sum(1 for ln in lines if ln.startswith("삭제: ") and "/runs/" in ln) == 3
+
+
+# ------------------------------------------------ reset (new topic) vs recovery
+def test_reset_tab_cleans_history_and_restarts_fresh(live, tmp_path):
+    """다른 주제로 새로 시작: clears work (incl. worktree work dir), handoff, runs, sessions,
+    pending questions (tool + text), ask budget, orch ledger, and llmwait; keeps windows,
+    worktree, config, role prompts; restarts fresh with orchestrator last and no tell notice."""
+    import json
+    from herdr_ctl import llmwait, orchestrator as orch_mod, roles as R, unattended as ua
+    from herdr_ctl.state import write_json
+    from herdr_ctl.up import load_sessions, update_sessions
+
+    p = live.project
+    (p.flow_dir / "work" / "X").mkdir(parents=True)
+    (p.flow_dir / "work" / "X" / "task.md").write_text("old task")
+    wt_dir = tmp_path / "wt-reset-x"
+    (wt_dir / ".herdr-flow" / "work" / "X").mkdir(parents=True)
+    (wt_dir / ".herdr-flow" / "work" / "X" / "wt.md").write_text("wt task")
+    live.state["worktrees"]["X"] = {"workspace_id": "gone", "cwd": str(wt_dir), "branch": "feat/x", "base": "main"}
+    live.state.save()
+    p.handoff_dir.mkdir(parents=True, exist_ok=True)
+    (p.handoff_dir / "x1.md").write_text("old handoff")
+    run_dir = p.runs_dir / "j0001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"id": "j0001", "steps": [{"agent": "x1"}]}))
+    R.write_role(p, live.cfg.member("x1"), "구현", "## 범위\n- 로그인")
+    q1 = ua.create(p, "permission", "x1", "X", tool_name="Bash", tool_input={"command": "ls"})
+    q2 = ua.create(p, "text", "x2", "X", question="어느 방식?")
+    write_json(orch_mod._budget_path(live, live.cfg.tab("X")), {"started": 1.0, "steps": 3, "repeats": {}})
+    write_json(orch_mod._ledger_path(p), {"j0001": {"orch": "x-orch", "created": 1.0, "spans": []},
+                                          "j0002": {"orch": "y-orch", "created": 1.0, "spans": []}})
+    llmwait.set_wait(p, "x1", "hctrl", 9999999999.0, 1, 10, "rate limit")
+    update_sessions(p, lambda rec: rec.update({"x1": {"agent": "claude", "id": "old-x1-session", "at": 1.0}}))
+
+    told_orch = []
+    orig_x_orch = live.h.on_prompt["x-orch"]
+
+    def track_orch(a, t):
+        told_orch.append(t)
+        return orig_x_orch(a, t)
+    live.h.on_prompt["x-orch"] = track_orch
+
+    plan_items = {r["item"] for r in T.clean_plan(live, live.cfg.tab("X"))}
+    assert {"work", "handoff", "runs", "sessions", "questions"} <= plan_items
+
+    lines = T.reset_tab(live, "X", verbose=False)
+    # history cleared
+    assert not (p.flow_dir / "work" / "X").exists()
+    assert not (wt_dir / ".herdr-flow" / "work" / "X").exists()
+    assert not (p.handoff_dir / "x1.md").exists()
+    assert not run_dir.exists()
+    assert "x1" not in load_sessions(p)
+    assert ua.load(p, q1["id"])["status"] == "expired"
+    assert ua.load(p, q2["id"])["status"] == "expired"
+    assert not orch_mod._budget_path(live, live.cfg.tab("X")).exists()
+    ledger = json.loads(orch_mod._ledger_path(p).read_text())
+    assert "j0001" not in ledger and "j0002" in ledger
+    assert "x1" not in llmwait.load(p)
+    # kept
+    assert (p.roles_dir / "x1.md").exists()
+    assert "closed" not in saved(live)["tabs"]["X"]
+    assert wt_dir.exists()
+    assert "x1" in live.h.agents and "x2" in live.h.agents and "x-orch" in live.h.agents
+    assert "--resume" not in live.h.agents["x1"].args
+    assert "--session" not in live.h.agents["x2"].args
+    assert "--resume" not in live.h.agents["x-orch"].args
+    # orchestrator was last and did not receive worker restart notices
+    restart_lines = [ln.split(":")[0] for ln in lines if "재시작 완료" in ln]
+    assert restart_lines == ["x1", "x2", "x-orch"]
+    assert not any("재시작" in t for t in told_orch)
+
+
+def test_reset_tab_preflight_refuses_locked_or_blocked_without_deleting(live):
+    from herdr_ctl.state import acquire, release
+    p = live.project
+    work = p.flow_dir / "work" / "X"
+    work.mkdir(parents=True)
+    (work / "task.md").write_text("keep me")
+    acquire(p, "x1", "j0009")
+    try:
+        with pytest.raises(T.TabOpError, match="hctrl stop j0009"):
+            T.reset_tab(live, "X")
+        assert (work / "task.md").exists()
+    finally:
+        release(p, "x1", "j0009")
+    live.h.agents["x1"].status = "blocked"
+    with pytest.raises(T.TabOpError, match="승인 대기"):
+        T.reset_tab(live, "X")
+    assert (work / "task.md").exists()
+
+
+def test_no_handoff_recovery_keeps_history_and_clears_old_session(live):
+    import json
+    from herdr_ctl.up import load_sessions, update_sessions
+    p = live.project
+    work = p.flow_dir / "work" / "X"
+    work.mkdir(parents=True)
+    (work / "task.md").write_text("keep")
+    p.handoff_dir.mkdir(parents=True, exist_ok=True)
+    (p.handoff_dir / "x1.md").write_text("keep handoff")
+    run_dir = p.runs_dir / "j0001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"id": "j0001", "steps": [{"agent": "x1"}]}))
+    update_sessions(p, lambda rec: rec.update({"x1": {"agent": "claude", "id": "broken-x1-session", "at": 1.0}}))
+
+    msg = restart(live, "x1", resume=False, handoff=False)
+    assert "재시작 완료" in msg
+    assert (work / "task.md").read_text() == "keep"
+    assert (p.handoff_dir / "x1.md").read_text() == "keep handoff"
+    assert run_dir.exists()
+    assert "x1" not in load_sessions(p)
+
+
+def test_cli_restart_reset_confirm_flags_and_guards(live, monkeypatch, capsys):
+    p = live.project
+    work = p.flow_dir / "work" / "X"
+    work.mkdir(parents=True)
+    (work / "task.md").write_text("old topic")
+    monkeypatch.setattr(cli, "load_ctx", lambda args, **kw: make_ctx(p, live.h))
+
+    # --tab required
+    assert cli.main(["restart", "x1", "--reset", "--yes"]) == 1
+    assert "--tab" in capsys.readouterr().err
+    # mutually exclusive with --fresh / --no-handoff
+    assert cli.main(["restart", "--tab", "X", "--reset", "--fresh", "--yes"]) == 1
+    assert "--fresh/--no-handoff" in capsys.readouterr().err
+    # non-tty requires --yes
+    assert cli.main(["restart", "--tab", "X", "--reset"]) == 1
+    assert "--yes" in capsys.readouterr().err and (work / "task.md").exists()
+    # tty declined
+    _cli_with_answers(live, monkeypatch, ["n"])
+    assert cli.main(["restart", "--tab", "X", "--reset"]) == 1
+    assert "취소했습니다" in capsys.readouterr().out and (work / "task.md").exists()
+    # confirmed with --yes
+    assert cli.main(["restart", "--tab", "X", "--reset", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "다른 주제로 새로 시작" in out and "지우는 것" in out and "남는 것" in out
+    assert not work.exists() and "closed" not in saved(live)["tabs"]["X"]

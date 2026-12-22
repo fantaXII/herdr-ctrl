@@ -920,3 +920,49 @@ def test_deeply_nested_json_is_400(client):
     r, payload = client.req("POST", "/api/projects", raw=b"[" * 100000 + b"]" * 100000,
                             headers={"Content-Type": "application/json"})
     assert r.status == 400 and "JSON" in payload.decode()
+
+
+def test_tab_restart_recover_and_reset_from_ui(client, tmp_path, herdr):
+    import json
+    import yaml as _y
+    from herdr_ctl import unattended as ua
+    from herdr_ctl.up import up
+    from conftest import make_ctx
+    p = make_project(tmp_path)
+    register("projA", p.root)
+    h = herdr("projA")
+    up(make_ctx(p, h), start_watch=False)
+    for a in h.agents.values():
+        a.status = "idle"
+    for name in list(h.agents):
+        h.on_prompt[name] = lambda a, t: (h.kill_agent(a.name) if t == "/exit" else None) or "idle"
+    herdr.running = {"projA"}
+
+    work = p.flow_dir / "work" / "X"
+    work.mkdir(parents=True)
+    (work / "task.md").write_text("current work")
+    run_dir = p.runs_dir / "j0001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text(json.dumps({"id": "j0001", "steps": [{"agent": "x1"}]}))
+    p.handoff_dir.mkdir(parents=True, exist_ok=True)
+    (p.handoff_dir / "x1.md").write_text("old handoff")
+    q = ua.create(p, "permission", "x1", "X", tool_name="Bash", tool_input={"command": "ls"})
+
+    # recover (no-handoff): starts fresh without asking for handoff, keeps history
+    st, res = client.json("POST", "/api/project/projA/tab/X/restart",
+                          {"name": "x1", "resume": False, "handoff": False})
+    assert st == 200 and "재시작 완료" in res["lines"][0] and "인수인계" not in res["lines"][0]
+    assert (work / "task.md").exists() and run_dir.exists()
+
+    # reset is tab-whole only
+    assert client.json("POST", "/api/project/projA/tab/X/restart", {"name": "x1", "reset": True})[0] == 400
+
+    # reset cleans session history, keeps tab open and restarts agents fresh
+    st, res = client.json("POST", "/api/project/projA/tab/X/restart", {"reset": True})
+    assert st == 200 and res["ok"]
+    assert not work.exists() and not run_dir.exists() and not (p.handoff_dir / "x1.md").exists()
+    assert ua.load(p, q["id"])["status"] == "expired"
+    assert not res["tabs"]["X"]["closed"] and "closed" not in _y.safe_load(p.config_path.read_text())["tabs"]["X"]
+
+    page = (Path(ui_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
+    assert "다른 주제로 새로 시작" in page and "대기 질문" in page and "초기화 후 재시작" in page

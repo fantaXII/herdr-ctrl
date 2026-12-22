@@ -317,6 +317,7 @@ def test_r_second_question_cancels(project, monkeypatch, capsys, bad):
     ("a", "c", ["restart", "--tab", "X"]),
     ("a", "f", ["restart", "--tab", "X", "--fresh"]),
     ("a", "n", ["restart", "--tab", "X", "--no-handoff"]),
+    ("a", "t", ["restart", "--tab", "X", "--reset"]),
     ("1", "c", ["restart", "w1"]),
     ("2", "f", ["restart", "Boss", "--fresh"]),  # agent names keep their case
     ("2", "n", ["restart", "Boss", "--no-handoff"]),
@@ -325,6 +326,12 @@ def test_r_keys_build_restart_args(project, monkeypatch, who, how, args):
     menu, ran = _menu(project, monkeypatch, [who, how])
     menu.handle("r")
     assert ran == [args]
+
+
+def test_r_single_agent_disables_reset_key(project, monkeypatch, capsys):
+    menu, ran = _menu(project, monkeypatch, ["1", "t"])
+    menu.handle("r")
+    assert ran == [] and CANCEL in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("bad", BAD + [KeyboardInterrupt, EOFError])
@@ -363,7 +370,7 @@ def test_ctrl_c_in_child_command_cancels_instead_of_ending_watch(project, monkey
 
 
 def test_help_mentions_new_keys():
-    for text in ("[a]", "[c] 같은 대화", "[Enter]", "[y/N]", "Ctrl-C"):
+    for text in ("[a]", "[c] 같은 대화", "[Enter]", "[y/N]", "Ctrl-C", "[t]", "복구"):
         assert text in W.HELP or text == "[Enter]"
     assert "[Enter] 탭 전체" not in W.HELP and "Enter·q·Esc" in W.HELP
 

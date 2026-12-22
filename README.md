@@ -588,11 +588,12 @@ opencode agent가 `blocked`여도 **열린 권한·질문이 확실히 없으면
 **직접 재시작 (skill·MCP를 바꿨을 때 등)**: `hctrl restart x1`은 기본으로 **같은 대화를 이어서** 다시 시작합니다(claude `--resume`, opencode `--session`). 설정·skill·MCP를 다시 불러오면서 지금까지의 대화가 그대로 남습니다. 이어 갈 대화를 찾지 못하면 인수인계 후 새로 시작합니다.
 
 ```bash
-hctrl restart x1             # 같은 대화로 이어서 (기본)
-hctrl restart x1 --fresh     # 인수인계 파일을 남기고 새 대화로
-hctrl restart x1 --no-handoff  # 인수인계 없이 새 대화로 (LLM 오류·context 한도로 대화가 망가졌을 때)
-hctrl restart --tab X        # 탭 X 전체 (작업 agent 먼저, orchestrator 마지막)
-hctrl restart x1 --stop-holder  # x1을 잡고 있는 작업(run/job)을 중단한 뒤 재시작
+hctrl restart x1               # 같은 대화로 이어서 (기본)
+hctrl restart x1 --fresh       # 인수인계 파일을 남기고 새 대화로
+hctrl restart x1 --no-handoff  # 복구: 인수인계 없이 새 대화로 (기존 작업 기록 유지, LLM 오류·context 한도로 대화가 망가졌을 때)
+hctrl restart --tab X          # 탭 X 전체 (작업 agent 먼저, orchestrator 마지막)
+hctrl restart --tab X --reset  # 다른 주제로 새로 시작: 탭 X의 이전 히스토리 초기화 후 새 대화 (창·worktree·설정·prompt·LLM 원본 유지)
+hctrl restart x1 --stop-holder # x1을 잡고 있는 작업(run/job)을 중단한 뒤 재시작
 ```
 
 - **`agent 'x1' is locked by j0046`**: 작업(run/job)은 단계가 끝날 때까지 agent를 잠그므로 그동안은 재시작이 실패합니다. `--stop-holder`를 주면 그 작업을 `hctrl stop`처럼 중단하고(flow라면 **flow 전체**), 잠금이 풀리길 최대 10초 기다린 뒤 재시작합니다. 잠근 쪽이 다른 재시작·역할 알림·창 이동이면 중단하지 않고 거절합니다. agent 하나를 재시작할 때만 쓸 수 있고(`--tab`과 함께 못 씀), orchestrator는 자기 탭 안의 작업만 중단할 수 있습니다. `_hc` 탭 `[r]`이 이 잠금 때문에 실패하면 `[s] 작업 중단 후 재시작`이 나옵니다.
@@ -660,7 +661,7 @@ hctrl tab rename X login   # 탭 ID 변경 (창과 agent는 그대로)
 ```
 
 - `[Tab]`, `←`/`→`, 숫자 키로 대상을 바꿉니다(`0` = 전체). `[?]`를 누르면 키 설명이 나옵니다.
-- `[r]`은 `재시작: [a] 탭 'X' 전체  [1] dev-team-orch  [2] coder4 …`처럼 목록이 나오면 `[a]` 탭 전체 또는 번호(agent 이름은 입력하지 않습니다)로 고릅니다. agent가 9개 이하면 키 하나, 10개 이상이면 번호를 치고 Enter입니다. 이어서 `[c]` 같은 대화로 이어서 / `[f]` 새 대화(인수인계) / `[n]` 새 대화(인수인계 없이, 대화가 망가졌을 때) 중에서 고릅니다.
+- `[r]`은 `재시작: [a] 탭 'X' 전체  [1] dev-team-orch  [2] coder4 …`처럼 목록이 나오면 `[a]` 탭 전체 또는 번호(agent 이름은 입력하지 않습니다)로 고릅니다. agent가 9개 이하면 키 하나, 10개 이상이면 번호를 치고 Enter입니다. 이어서 `[c]` 같은 대화로 이어서 / `[f]` 새 대화(인수인계) / `[n]` 새 대화 — 복구(인수인계 없이, 작업 기록 유지 · 대화가 망가졌을 때) / `[t]` 다른 주제로 새로 시작(탭 전체만: 이전 히스토리 초기화 후 새 대화) 중에서 고릅니다.
 - LLM 오류로 재시도를 기다리는 agent는 그 창 이름이 `hctrl:coder4 ⏳ LLM 재시도 42초 후 (3/10)`(Claude Code 자체 재시도는 `Claude 자체 재시도`)로 바뀌고, 이 헤더 아래에 `⏳ 탭/agent  LLM 재시도 42초 후 (3/10) · 오류 문구` 줄이 생깁니다. `hctrl status`의 해당 agent 줄에도 같은 문구가 붙습니다. 표시만 하며 재시도 간격·횟수는 그대로입니다. 연속 오류의 첫 대기에만 알림이 한 번 옵니다. Claude Code 자체 재시도 표시는 진행 신호 샘플링 주기(`HC_PROGRESS_S`, 기본 30초)로 갱신됩니다.
 - `[x]`는 1) 잠시 닫기 / 2) 탭 종료 중에서 고릅니다. 탭 설정 삭제는 실수로 누르지 않도록 대문자 `[D]`입니다.
 

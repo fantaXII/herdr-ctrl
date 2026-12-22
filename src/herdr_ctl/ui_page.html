@@ -3422,14 +3422,14 @@ function opDialog(title, body, buttons) {
   if (!$("tabOpDialog").open) $("tabOpDialog").showModal();
 }
 const fmtBytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B";
-const ITEM_LABELS = { work: "작업 폴더", handoff: "인수인계", runs: "실행 기록", briefs: "agent 안내문(brief)", sessions: "대화 기록" };
+const ITEM_LABELS = { work: "작업 폴더", handoff: "인수인계", runs: "실행 기록", briefs: "agent 안내문(brief)", sessions: "대화 기록", questions: "대기 질문" };
 function planTable(files) {
   if (!files || !files.length) return h("p", { class: "muted small" }, "지울 산출물이 없습니다.");
   const groups = {};
   for (const f of files) (groups[f.item] = groups[f.item] || []).push(f);
   return h("table", { class: "map small" }, Object.entries(groups).map(([k, fs]) => h("tr", {},
     h("td", {}, ITEM_LABELS[k] || k), h("td", {}, code(fs[0].path), fs.length > 1 ? " 외 " + (fs.length - 1) + "개" : ""),
-    h("td", { class: "muted" }, k === "sessions" ? "LLM 대화 원본은 남음" : fmtBytes(fs.reduce((a, f) => a + f.bytes, 0))))));
+    h("td", { class: "muted" }, k === "sessions" ? "LLM 대화 원본은 남음" : k === "questions" ? fs.length + "건" : fmtBytes(fs.reduce((a, f) => a + f.bytes, 0))))));
 }
 function worktreeBox(w) {
   if (!w) return null;
@@ -3496,22 +3496,53 @@ async function reopenNow(tname, resume) {
   try { toast(resume ? "이전 대화를 이어서 여는 중…" : "새 세션으로 시작하는 중…"); afterTabOp(tname, await tabOp(tname, "reopen", { resume })); }
   catch (e) { toast(e.message); }
 }
-function restartDialog(tname) {
+async function restartDialog(tname) {
   const lt = liveTab(tname), agents = ((lt && lt.members) || []).filter((m) => m.type !== "shell");
-  const o = { name: "", resume: true };
-  const body = h("div", {},
-    h("label", { class: "field" }, "대상", h("select", { "aria-label": "재시작 대상", onchange: (e) => { o.name = e.target.value; } },
-      h("option", { value: "" }, "탭 전체 (작업 agent 먼저, orchestrator 마지막)"), agents.map((m) => h("option", { value: m.name }, m.name)))),
-    h("label", { class: "opt" }, h("input", { type: "radio", name: "rs", checked: true, onchange: () => { o.resume = true; } }), h("b", {}, "같은 대화로 이어서"),
-      h("span", { class: "muted small" }, "설정·skill·MCP를 다시 불러오고 지금까지의 대화를 그대로 이어 갑니다. 이어 갈 대화가 없으면 인수인계 후 새로 시작합니다.")),
-    h("label", { class: "opt" }, h("input", { type: "radio", name: "rs", onchange: () => { o.resume = false; } }), h("b", {}, "새 대화로 시작 (인수인계)"),
-      h("span", { class: "muted small" }, "agent가 인수인계 파일을 쓴 뒤 새 대화로 시작합니다. 대화가 너무 길어졌을 때 씁니다.")));
-  opDialog("탭 '" + tname + "' 재시작", body, h("button", { class: "primary", onclick: async (e) => {
-    e.target.disabled = true; e.target.textContent = "재시작 중…";
-    try { const res = await tabOp(tname, "restart", { name: o.name || undefined, resume: o.resume }); $("tabOpDialog").close();
-      S.live = { running: res.running, tabs: res.tabs }; toast((res.lines || []).join(" · ")); render(); }
-    catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "재시작"; }
-  } }, "재시작"));
+  let plan = null;
+  try { plan = await tabOp(tname, "plan", {}); } catch (e) { plan = null; }
+  const o = { name: "", mode: "resume" };
+  const draw = () => {
+    const whole = !o.name;
+    const opt = (key, title, help, disabled) => h("label", { class: "opt", style: disabled ? "opacity:0.55" : "" },
+      h("input", { type: "radio", name: "rs", checked: o.mode === key, disabled: !!disabled,
+        onchange: () => { o.mode = key; draw(); } }),
+      h("b", {}, title),
+      h("span", { class: "muted small" }, help));
+    const body = h("div", {},
+      h("label", { class: "field" }, "대상", h("select", { "aria-label": "재시작 대상", onchange: (e) => {
+        o.name = e.target.value;
+        if (o.name && o.mode === "reset") o.mode = "resume";
+        draw();
+      } },
+        h("option", { value: "", selected: whole }, "탭 전체 (작업 agent 먼저, orchestrator 마지막)"),
+        agents.map((m) => h("option", { value: m.name, selected: o.name === m.name }, m.name)))),
+      opt("resume", "같은 대화로 이어서",
+        "설정·skill·MCP를 다시 불러오고 지금까지의 대화를 그대로 이어 갑니다. 이어 갈 대화가 없으면 인수인계 후 새로 시작합니다."),
+      opt("fresh", "새 대화로 시작 (인수인계)",
+        "agent가 인수인계 파일을 쓴 뒤 새 대화로 시작합니다. 대화가 너무 길어졌을 때 씁니다."),
+      opt("recover", "새 대화로 시작 — 복구 (인수인계 없이)",
+        "LLM 오류·context 한도로 대화가 망가졌을 때 씁니다. 인수인계 없이 새 대화로 시작하며 작업 폴더·실행 기록 등 기존 히스토리는 유지됩니다."),
+      opt("reset", "다른 주제로 새로 시작 (히스토리 초기화)",
+        whole ? "이전 세션의 작업 폴더·실행 기록·인수인계·대화 기록·대기 질문을 지우고 새 대화로 시작합니다."
+              : "(탭 전체 선택 시에만 사용 가능)", !whole),
+      o.mode === "reset" && whole ? [
+        h("p", { class: "small", style: "margin:10px 0 4px" }, h("b", {}, "지우는 것"), " (이전 hctrl 세션 히스토리)"),
+        planTable(plan && plan.files),
+        h("p", { class: "small", style: "margin:6px 0" }, h("b", {}, "남는 것"), ": 창·worktree, 탭 설정, prompt(역할 상세), LLM 대화 원본"),
+      ] : null);
+    const btn = h("button", { class: o.mode === "reset" ? "danger" : "primary", onclick: async (e) => {
+      e.target.disabled = true; e.target.textContent = o.mode === "reset" ? "초기화 중…" : "재시작 중…";
+      const payload = o.mode === "reset" ? { reset: true }
+        : o.mode === "recover" ? { name: o.name || undefined, resume: false, handoff: false }
+        : o.mode === "fresh" ? { name: o.name || undefined, resume: false, handoff: true }
+        : { name: o.name || undefined, resume: true, handoff: true };
+      try { const res = await tabOp(tname, "restart", payload); $("tabOpDialog").close();
+        S.live = { running: res.running, tabs: res.tabs }; toast((res.lines || []).join(" · ")); render(); }
+      catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = o.mode === "reset" ? "초기화 후 재시작" : "재시작"; }
+    } }, o.mode === "reset" ? "초기화 후 재시작" : "재시작");
+    opDialog("탭 '" + tname + "' 재시작", body, btn);
+  };
+  draw();
 }
 
 // ------------------------------------------------------------------- roles

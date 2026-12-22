@@ -22,9 +22,9 @@ from .herdr import HerdrError
 from .state import config_lock
 from .up import Ctx, down, git_branch, load_sessions, up, update_sessions
 
-SESSION_ITEMS = ("work", "handoff", "runs", "briefs", "sessions")  # what "end" removes
+SESSION_ITEMS = ("work", "handoff", "runs", "briefs", "sessions", "questions")  # what "end" / "reset" removes
 CLEAN_LABELS = {"work": "작업 폴더", "handoff": "인수인계", "runs": "실행 기록", "briefs": "agent 안내문(brief)",
-                "sessions": "대화 기록", "worktree": "worktree 폴더"}
+                "sessions": "대화 기록", "questions": "대기 질문", "worktree": "worktree 폴더"}
 MODES = ("close", "end", "delete")
 
 
@@ -162,7 +162,13 @@ def clean_plan(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS) -> list[dict]:
     agents = [m for m in tab.members if m.is_agent]
     paths: list[tuple[str, Path]] = []
     if "work" in items:
-        paths.append(("work", p.flow_dir / "work" / tab.name))
+        main_work = p.flow_dir / "work" / tab.name
+        paths.append(("work", main_work))
+        wt_cwd = (ctx.state["worktrees"].get(tab.name) or {}).get("cwd")
+        if wt_cwd:
+            wt_work = Path(wt_cwd) / ".herdr-flow" / "work" / tab.name
+            if wt_work.resolve() != main_work.resolve():
+                paths.append(("work", wt_work))
     if "handoff" in items:
         paths += [("handoff", p.handoff_dir / f"{m.name}.md") for m in agents]
     if "runs" in items:
@@ -178,6 +184,10 @@ def clean_plan(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS) -> list[dict]:
         for m in agents:
             if m.name in known:
                 out.append({"item": "sessions", "path": f"{m.name} → {known[m.name]['id']}", "bytes": 0})
+    if "questions" in items:
+        from . import unattended as ua
+        for q in ua.pending(ctx.project, tab.name):
+            out.append({"item": "questions", "path": f"{q['id']} ({q.get('agent') or tab.name})", "bytes": 0})
     return out
 
 
@@ -215,7 +225,7 @@ def plan_lines(plan: list[dict], verbose: bool = False) -> list[str]:
 
 def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> list[str]:
     """Remove the session files. verbose=False reports one line per kind ('삭제: 실행 기록 12개')."""
-    plan = [r for r in clean_plan(ctx, tab, items) if r["item"] != "sessions"]
+    plan = [r for r in clean_plan(ctx, tab, items) if r["item"] not in ("sessions", "questions")]
     done = []
     for row in plan:
         path = Path(row["path"])
@@ -229,6 +239,8 @@ def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> l
         else:
             done.append(f"삭제: {CLEAN_LABELS[item]} {len(rows)}개")
     if "sessions" in items:
+        from . import llmwait, orchestrator as orch_mod
+        from .state import file_lock, read_json, write_json
         names = {m.name for m in tab.members}
         gone = sorted(names & set(load_sessions(ctx.project)))
         update_sessions(ctx.project, lambda rec: [rec.pop(n, None) for n in names])
@@ -236,6 +248,40 @@ def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> l
             done.append(f"대화 기록 삭제: {len(gone)}개 (LLM 대화 원본은 남음)")
         else:
             done += [f"대화 기록 삭제: {n} (LLM 대화 원본은 남음)" for n in gone]
+        with orch_mod._budget_lock(ctx, tab):
+            orch_mod._budget_path(ctx, tab).unlink(missing_ok=True)
+        if tab.orchestrator:
+            lpath = orch_mod._ledger_path(ctx.project)
+            with file_lock(lpath.with_suffix(".lock")):
+                if lpath.exists():
+                    jobs = read_json(lpath) or {}
+                    kept = {k: v for k, v in jobs.items() if not (isinstance(v, dict) and v.get("orch") == tab.orchestrator.name)}
+                    if len(kept) != len(jobs):
+                        write_json(lpath, kept)
+        for m in tab.members:
+            if m.is_agent:
+                llmwait.clear(ctx.project, m.name)
+    if "questions" in items:
+        from . import unattended as ua
+        closed = []
+        for q in ua.all_questions(ctx.project):
+            if q.get("tab") != tab.name or q.get("status") not in ua.OPEN:
+                continue
+            done_q = {}
+
+            def fn(c, _done=done_q):
+                if c.get("status") not in ua.OPEN:
+                    return False
+                c.update(status="expired", closed_reason="세션 정리")
+                _done["x"] = True
+
+            ua.update(ctx.project, q["id"], fn)
+            if done_q:
+                closed.append(q["id"])
+        if len(closed) > 1 and not verbose:
+            done.append(f"대기 질문 정리: {len(closed)}개")
+        else:
+            done += [f"대기 질문 정리: {qid}" for qid in closed]
     return done
 
 
@@ -385,7 +431,7 @@ def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
     return reopen_report(ctx, name, resume).lines()
 
 
-def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True) -> list[str]:
+def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True, tell: bool = True) -> list[str]:
     """Restart every agent of a tab: work agents first, the orchestrator last."""
     from .state import LockBusy
     from .watch import busy_message, restart
@@ -397,9 +443,37 @@ def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True) 
             out.append(f"{m.name}: 창 없음 (건너뜀)")
             continue
         try:
-            out.append(restart(ctx, m.name, handoff=handoff, resume=resume))
+            out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell))
         except LockBusy as e:
             out.append(f"{m.name}: ✘ {busy_message(e)}")
         except (RuntimeError, KeyError, HerdrError) as e:
             out.append(f"{m.name}: ✘ {e}")
+    return out
+
+
+def reset_tab(ctx: Ctx, name: str, verbose: bool = True) -> list[str]:
+    """Start a tab on a new topic: clear its session history and restart every agent fresh.
+    Keeps windows, worktree, config, role prompts and LLM transcripts."""
+    from .herdr import agent_status
+    from .state import lock_holder
+    from .watch import _nothing_open, holder_run
+    tab = _tab(ctx, name)
+    if tab.closed:
+        raise TabOpError(f"'{tab.name}'은 종료된 탭입니다. 다시 시작: hctrl tab reopen {tab.name}")
+    order = [m for m in tab.agents] + ([tab.orchestrator] if tab.orchestrator else [])
+    for m in order:
+        if ctx.state.member(m.name) is None:
+            continue
+        holder = lock_holder(ctx.project, m.name)
+        if holder:
+            rid = holder_run(holder)
+            if rid:
+                raise TabOpError(f"'{m.name}'에 실행 중인 작업({rid})이 있어 초기화하지 않았습니다. "
+                                 f"먼저 'hctrl stop {rid}'로 중단한 뒤 다시 시도하세요")
+            raise TabOpError(f"'{m.name}'가 작업 중({holder.get('owner')})이라 초기화하지 않았습니다")
+        st = agent_status(ctx.h, m.name)
+        if st == "blocked" and not _nothing_open(ctx, m):
+            raise TabOpError(f"'{m.name}'가 승인 대기 중이라 초기화하지 않습니다. 화면에서 먼저 처리하세요")
+    out = clean(ctx, tab, verbose=verbose)
+    out += restart_tab(ctx, tab.name, resume=False, handoff=False, tell=False)
     return out

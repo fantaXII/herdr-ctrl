@@ -381,6 +381,8 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
                                "창에서 직접 종료한 뒤 다시 반영하세요")
         _wait_agent_gone(ctx, name, pane)
+        if not rid:
+            update_sessions(ctx.project, lambda rec: rec.pop(name, None))
         other = {"model": model} if model else {}
         why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
         if why and why.startswith("시작 실패"):  # one more try: herdr may still be settling the pane
@@ -392,6 +394,7 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
             if rid and ctx.h.pane_shell_idle(pane):
                 # the conversation could not be continued (e.g. past the context limit): a new one
                 _wait_agent_gone(ctx, name, pane)
+                update_sessions(ctx.project, lambda rec: rec.pop(name, None))
                 rid, resume_failed = None, True
                 why = start_agent(ctx, m, pane, handoff_path)
                 if why is None and not _started_alive(ctx, name, pane):
@@ -748,7 +751,8 @@ HELP = """\
                 (대상 탭 전환과 감시 이벤트 로그는 지우지 않음). 지운 내용은 .herdr-flow/var/hc.log 에 남습니다
   [r] 재시작: 먼저 [a] 탭 전체 또는 목록의 agent 번호(그 탭의 agent만. 10개 이상이면 번호+Enter), 이어서
       [c] 같은 대화로 이어서(설정·skill·MCP 다시 불러옴)  [f] 인수인계 파일을 남기고 새 대화
-      [n] 인수인계 없이 새 대화 (LLM 오류·context 한도로 agent가 응답하지 못할 때. 손으로 다시 띄운 agent도 이 창의 agent로 다룸)
+      [n] 새 대화 — 복구 (인수인계 없이, 작업 기록 유지 · LLM 오류·context 한도로 대화가 망가졌을 때. 손으로 다시 띄운 agent도 이 창의 agent로 다룸)
+      [t] 다른 주제로 새로 시작 (탭 전체만: 이전 히스토리 초기화 후 새 대화, 삭제 목록 확인 뒤 실행)
   [x] [1] 잠시 닫기  창만 닫음. 다시 열면 이전 대화 이어서
       [2] 탭 종료    이 탭의 hctrl 세션을 끝내고 산출물(작업 폴더·인수인계·실행 기록·대화 기록)을 지움.
                     탭 설정과 prompt(역할 상세)는 남고, 다시 열면 새 세션으로 시작
@@ -1155,13 +1159,16 @@ class Menu:
         target = self._pick_restart_target(t["name"], names, self.label(t))
         if target is None:
             return
-        how = self._choose("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
-                           "[n] 새 대화 (인수인계 없이 — 다른 주제로 새로 시작·LLM 오류·context 한도로 대화가 망가졌을 때)  [Enter] 취소 > ",
-                           "cfn")
+        whole_tab = target[0] == "--tab"
+        prompt = ("[c] 같은 대화로 이어서 (설정·skill·MCP 다시 불러옴)  [f] 새 대화 (인수인계)  "
+                  "[n] 새 대화 — 복구 (인수인계 없이, 작업 기록 유지 · LLM 오류·context 한도로 대화가 망가졌을 때)"
+                  + ("  [t] 다른 주제로 새로 시작 (이전 히스토리 초기화)" if whole_tab else "")
+                  + "  [Enter] 취소 > ")
+        how = self._choose(prompt, "cfnt" if whole_tab else "cfn")
         if how is None:
             return
-        flag = {"f": ["--fresh"], "n": ["--no-handoff"]}.get(how, [])
-        if self._hctrl("restart", *target, *flag) not in (0, 130):
+        flag = {"f": ["--fresh"], "n": ["--no-handoff"], "t": ["--reset"]}.get(how, [])
+        if self._hctrl("restart", *target, *flag) not in (0, 130) and how != "t":
             self._offer_stop_holder(names if target[0] == "--tab" else target, flag)
 
     def _offer_stop_holder(self, names: list[str], flag: list[str]) -> None:

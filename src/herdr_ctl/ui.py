@@ -1104,15 +1104,21 @@ class UIServer:
                 lines = T.reopen(ctx, t.name, resume=body.get("resume", True) is not False)
             elif action == "restart":
                 from .watch import restart
+                reset = bool(body.get("reset"))
                 resume = body.get("resume", True) is not False
+                handoff = body.get("handoff", True) is not False
                 name = body.get("name")
-                if name:
+                if reset:
+                    if name:
+                        raise ApiError(400, "초기화(다른 주제로 새로 시작)는 탭 전체에서만 쓸 수 있습니다")
+                    lines = T.reset_tab(ctx, t.name, verbose=False)
+                elif name:
                     m = ctx.cfg.member(str(name))
                     if m is None or m.tab != t.name or not m.is_agent:
                         raise ApiError(400, f"탭 '{t.name}'의 agent가 아닙니다: {name}")
-                    lines = [restart(ctx, m.name, resume=resume)]
+                    lines = [restart(ctx, m.name, resume=resume, handoff=handoff)]
                 else:
-                    lines = T.restart_tab(ctx, t.name, resume=resume)
+                    lines = T.restart_tab(ctx, t.name, resume=resume, handoff=handoff)
             else:
                 raise ApiError(404, "없는 동작입니다")
         except T.WorktreeNotMerged as e:
