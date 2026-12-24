@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -123,6 +124,19 @@ def current_service() -> Service | None:
     return svc if svc.alive() else None
 
 
+def _start_failure(output: str, code: int) -> str:
+    """What `opencode service start` printed, as one line for the user: the error itself, not its stack trace."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    lines = [s for s in (x.strip() for x in text.splitlines()) if s and not s.startswith("at ")]
+    busy = re.search(r"port (\d+)\b[^\n]*?already in use(?: by PID (\d+))?", text)
+    if busy and busy.group(2):
+        port, pid = busy.groups()
+        return (f"포트 {port}를 다른 프로세스(PID {pid})가 쓰고 있습니다. `ps -p {pid} -o pid,lstart,args`로 무엇인지 확인하고, "
+                "필요 없으면 종료한 뒤 `hctrl restart <agent>`를 실행하세요")
+    errors = [s for s in lines if re.match(r"(\w*Error|error)\b.*:", s)]
+    return (errors or lines[-1:] or [f"종료 코드 {code}"])[0]
+
+
 def ensure_service(binary: str | None = None, run=subprocess.run, sleep=time.sleep) -> Service:
     """The running service; started with `opencode service start` (2~4 s) when there is none. A service.json that
     is left behind with nothing answering is recovered the same way. Never stops the service."""
@@ -137,8 +151,8 @@ def ensure_service(binary: str | None = None, run=subprocess.run, sleep=time.sle
     except (OSError, subprocess.SubprocessError) as e:
         raise OcError(f"opencode 서비스를 시작하지 못했습니다: {e}") from e
     if r.returncode != 0:
-        why = (r.stderr or r.stdout or "").strip().splitlines()
-        raise OcError("opencode 서비스를 시작하지 못했습니다 (opencode service start): " + (why[-1] if why else f"종료 코드 {r.returncode}"))
+        raise OcError("opencode 서비스를 시작하지 못했습니다 (opencode service start): "
+                      + _start_failure(r.stderr or r.stdout or "", r.returncode))
     deadline = time.time() + SERVICE_READY_WAIT_S
     while True:
         svc = current_service()

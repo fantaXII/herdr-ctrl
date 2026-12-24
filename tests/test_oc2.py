@@ -1,6 +1,7 @@
 """opencode 2.x basic mode (oc2.py): a fake local service stands in for `opencode service`."""
 import json
 import re
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -439,3 +440,33 @@ def test_ui_tells_the_page_the_opencode_major_only_when_a_member_uses_it(monkeyp
     assert UIServer._opencode_major(only_claude) is None and UIServer._opencode_major("garbage") is None
     page = (Path(config_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
     assert 'S.ocMajor === 2' in page and "opencode_major" in page
+
+
+PORT_BUSY = """Error: Managed service port 49374 on 127.0.0.1 is already in use by PID 54297 (opencode serve --service).
+Stop that process or configure another port.
+    at <anonymous> (/$bunfs/root/src/index.js:1204:19)
+    at processTicksAndRejections (native:7:39)
+"""
+
+
+def _start_error(monkeypatch, stderr):
+    monkeypatch.setattr(oc2.shutil, "which", lambda n: "/usr/bin/opencode")
+    failed = lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout="", stderr=stderr)
+    with pytest.raises(oc2.OcError) as e:
+        oc2.ensure_service(run=failed)
+    return str(e.value)
+
+
+def test_a_busy_service_port_tells_the_port_the_pid_and_what_to_do(monkeypatch):
+    for stderr in (PORT_BUSY, "\x1b[31m" + PORT_BUSY.replace("port 49374", "port \x1b[1m49374\x1b[0m")):
+        msg = _start_error(monkeypatch, stderr)
+        assert "포트 49374" in msg and "PID 54297" in msg
+        assert "ps -p 54297 -o pid,lstart,args" in msg and "hctrl restart <agent>" in msg
+        assert "at <anonymous>" not in msg and "processTicks" not in msg
+
+
+def test_another_start_failure_shows_the_error_line_not_the_stack(monkeypatch):
+    msg = _start_error(monkeypatch, "12 | boom()\n     ^\nTypeError: bad config\n    at run (/x.js:1:2)\n    at /y.js:3:4\n")
+    assert msg.endswith("TypeError: bad config")
+    assert _start_error(monkeypatch, "something odd\n    at /y.js:3:4\n").endswith("something odd")
+    assert _start_error(monkeypatch, "").endswith("종료 코드 1")

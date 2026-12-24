@@ -446,7 +446,7 @@ hctrl은 PATH의 `opencode`(`opencode --version`)를 보고 1.x(1.19.4에서 확
 orchestrator에는 마지막에 `hctrl auto on *`(`herdr_ctl` 형태 포함) ask 규칙 하나(접두사)가 붙어, `hctrl auto on …`을 실행하면 확인창이 뜨고 사용자가 허용해야 켜집니다. orchestrator가 그 밖의 형태(`--project P` 앞붙임, `auto`와 `on` 사이에 옵션: `hctrl auto --tab X on …`)로 켜려는 것은 규칙이 아니라 CLI가 거부합니다("--project 없이"). agent·orchestrator의 창은 `--project` 없이도 프로젝트를 찾으므로(아래 worktree 탭 참고) 쓸 일이 없습니다. `hctrl send x "… auto on …"`처럼 지시문에 글자만 들어 있는 명령은 확인창이 뜨지 않습니다.
 
 **문제 해결 (2.x)**
-- `시작 실패: opencode 서비스를 시작하지 못했습니다 …`: `opencode service start`를 직접 실행해 보세요. 포트가 이미 다른 프로그램(또는 다른 환경의 opencode 서비스)에 쓰이고 있으면 같은 메시지가 납니다(`opencode service status`).
+- `시작 실패: opencode 서비스를 시작하지 못했습니다 …`: `opencode service start`를 직접 실행해 보세요. 포트를 다른 프로세스(다른 환경의 opencode 서비스 포함)가 쓰고 있으면 메시지에 포트와 PID가 나옵니다. `opencode service status`에는 보이지 않을 수 있으니 `ps -p <PID> -o pid,lstart,args`로 확인하고, 필요 없으면 종료한 뒤 `hctrl restart <agent>`를 실행하세요. hctrl은 남의 프로세스를 종료하지 않습니다.
 - agent 창이 `-m`/`--agent` 도움말만 보이고 시작되지 않음: `args`에 `-m`/`--agent`가 들어 있거나 PATH의 `opencode`가 다른 버전입니다(`opencode --version`).
 - 설정을 바꿨는데 이어 가는 대화에 반영되지 않았다는 경고(`이어 가는 대화의 … 바꾸지 못했습니다`): 서비스가 거절한 것입니다. `hctrl restart <agent> --fresh`로 새 대화로 시작하면 설정이 처음부터 적용됩니다.
 - 무인 모드에서 승인이 처리되지 않음: [bridge 문제 해결](#opencode-2x에서의-차이).

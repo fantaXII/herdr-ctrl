@@ -1,13 +1,101 @@
 """The test run itself must not touch the user's opencode: no real `opencode service start`, no request to the real
 service (a run once left 22 sessions titled 'hctrl o1' / 'hctrl x-orch' in it), no real XDG directories."""
 import os
+import shutil
+import subprocess
+import threading
 import urllib.request
 from pathlib import Path
 
 import pytest
 
 from herdr_ctl import oc2
-from conftest import REAL_OPENCODE_SERVICE, make_ctx, make_project
+import conftest
+from conftest import REAL_OPENCODE_SERVICE, RealOpencodeBlocked, make_ctx, make_project
+
+
+@pytest.fixture
+def stand_in(tmp_path, monkeypatch):
+    """A script that leaves a mark when run, made to count as the real opencode: if the guard failed, only this runs."""
+    mark = tmp_path / "ran"
+    exe = tmp_path / "realbin" / "opencode"
+    exe.parent.mkdir()
+    exe.write_text(f"#!/bin/sh\necho \"$@\" >> {mark}\n")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{exe.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(conftest, "FAKE_ROOTS", [])
+    monkeypatch.setattr(conftest, "BLOCKED_OPENCODE", [])
+    return exe, mark
+
+
+@pytest.mark.parametrize("args", [["models"], ["debug", "agents"], ["agent", "list"], ["service", "start"], ["--version"]])
+def test_no_opencode_command_is_run(stand_in, args):
+    exe, mark = stand_in
+    for name in ("opencode", str(exe)):
+        with pytest.raises(RealOpencodeBlocked):
+            subprocess.run([name, *args], capture_output=True)
+        with pytest.raises(RealOpencodeBlocked):
+            subprocess.Popen([name, *args])
+    assert not mark.exists() and len(conftest.BLOCKED_OPENCODE) == 4
+
+
+def test_a_link_to_opencode_is_refused_too(stand_in, tmp_path):
+    exe, mark = stand_in
+    (tmp_path / "oc").symlink_to(exe)
+    with pytest.raises(RealOpencodeBlocked):
+        subprocess.run([str(tmp_path / "oc"), "models"])
+    assert not mark.exists()
+
+
+def test_a_tests_own_fake_still_runs(tmp_path):
+    exe = tmp_path / "opencode"
+    exe.write_text("#!/bin/sh\necho 1.19.4\n")
+    exe.chmod(0o755)
+    assert subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip() == "1.19.4"
+
+
+@pytest.mark.skipif(shutil.which("opencode") is None, reason="no opencode on this machine")
+def test_child_processes_find_the_stand_in(tmp_path):
+    r = subprocess.run(["bash", "-c", "opencode models"], capture_output=True, text=True)
+    assert r.returncode == 127 and "never run the real opencode" in r.stderr
+
+
+def test_ui_server_without_models_does_not_run_opencode(stand_in, tmp_path, monkeypatch):
+    from herdr_ctl.ui import UIServer
+    _, mark = stand_in
+    threads = []
+
+    class Recorded(threading.Thread):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            threads.append(self)
+    monkeypatch.setattr(threading, "Thread", Recorded)
+    s = UIServer("launcher", cwd=tmp_path, herdr=lambda session=None: None, which=conftest.always_found).start()
+    try:
+        for t in threads[:-1]:  # the loaders; the last one is the HTTP server
+            t.join(20)
+    finally:
+        s.stop()
+    ran = [argv[1:] for argv in conftest.BLOCKED_OPENCODE]
+    assert ["models"] in ran and ["agent", "list"] in ran  # both were tried, both refused
+    assert not mark.exists()
+
+
+def test_the_guard_outlives_the_test_that_started_a_thread(stand_in, monkeypatch):
+    exe, mark = stand_in
+    monkeypatch.undo()  # what a test's teardown does; a loader thread may run after it
+    monkeypatch.setattr(conftest, "FAKE_ROOTS", [])
+    got = []
+
+    def late():
+        try:
+            subprocess.run([str(exe), "models"])
+        except RealOpencodeBlocked as e:
+            got.append(e)
+    t = threading.Thread(target=late)
+    t.start()
+    t.join(10)
+    assert got and not mark.exists()
 
 
 def test_xdg_directories_are_per_test(tmp_path):

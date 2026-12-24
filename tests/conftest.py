@@ -1,5 +1,9 @@
+import atexit
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -78,6 +82,55 @@ def _same_service(url: str, real: str) -> bool:
         and (a.port or 80) == (b.port or 80)
 
 
+# ---------------------------------------------------------------- the real opencode binary is never run
+# `opencode models` alone makes 2.x start its background service, detached: it outlived a test run, kept the fixed port
+# and no real opencode agent could start afterwards. The guard is on Popen itself and is installed once, never undone:
+# threads that are still running after their test (UIServer's list loaders) are covered too.
+class RealOpencodeBlocked(FileNotFoundError):
+    """For the code under test it looks like a machine without opencode."""
+
+
+FAKE_ROOTS = [os.path.realpath(tempfile.gettempdir())]  # an `opencode` under here is a test's own fake
+BLOCKED_OPENCODE: list[list] = []  # argv of every refused start
+
+
+def _is_real_opencode(exe: str, env, cwd) -> bool:
+    if os.sep not in exe:
+        exe = shutil.which(exe, path=(os.environ if env is None else env).get("PATH")) or ""
+    elif cwd is not None:
+        exe = os.path.join(os.fsdecode(cwd), exe)
+    if not exe:
+        return False  # not found: fails by itself
+    real = os.path.realpath(exe)
+    if not any(os.path.basename(p).startswith("opencode") for p in (exe, real)):
+        return False
+    return real.startswith(os.path.join(_SHIM_DIR, "")) or not any(real.startswith(os.path.join(r, "")) for r in FAKE_ROOTS)
+
+
+def _guarded_popen_init(self, args, *a, **k):
+    exe = k.get("executable") or (a[1] if len(a) > 1 else None) \
+        or (args if isinstance(args, (str, bytes, os.PathLike)) else args[0])
+    if _is_real_opencode(os.fsdecode(exe), k.get("env"), k.get("cwd")):
+        argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+        BLOCKED_OPENCODE.append(argv)
+        self._child_created = False  # for Popen.__del__
+        raise RealOpencodeBlocked(f"테스트에서는 실제 opencode를 실행하지 않습니다: {argv}")
+    _real_popen_init(self, args, *a, **k)
+
+
+# Child processes of a test (the hctrl CLI, bash) are out of the guard's reach: they find this stand-in first on PATH.
+# Only where an opencode is installed, so that a machine without one stays as it was.
+_SHIM_DIR = os.path.realpath(tempfile.mkdtemp(prefix="hc-no-opencode-"))
+atexit.register(shutil.rmtree, _SHIM_DIR, ignore_errors=True)
+for _name in ("opencode", "opencode2"):
+    if shutil.which(_name):
+        _shim = Path(_SHIM_DIR, _name)
+        _shim.write_text("#!/bin/sh\necho 'tests never run the real opencode' >&2\nexit 127\n")
+        _shim.chmod(0o755)
+_real_popen_init = subprocess.Popen.__init__
+subprocess.Popen.__init__ = _guarded_popen_init
+
+
 @pytest.fixture(autouse=True)
 def isolate(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HC_CONFIG_HOME", str(tmp_path / "cfghome"))
@@ -93,9 +146,11 @@ def isolate(tmp_path, monkeypatch, request):
         monkeypatch.setenv(var, str(tmp_path / sub))  # never read the real opencode db/service.json/cache
     # The live tests start a real herdr (its sockets live under XDG_CONFIG_HOME, which must stay short: sun_path holds ~107
     # bytes) and stop it from a module-scoped fixture after the test's environment is undone, so they keep the real
-    # config home (their own session names, no opencode involved). Every other test gets an empty one.
+    # config home (their own session names). Every other test gets an empty one, and the opencode stand-in on PATH
+    # (the opt-in live opencode test needs the real PATH).
     if request.node.get_closest_marker("live") is None and "test_live" not in request.node.nodeid:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+        monkeypatch.setenv("PATH", _SHIM_DIR + os.pathsep + os.environ.get("PATH", ""))
     _block_the_real_opencode_service(monkeypatch)
     # actor = own env only: pytest itself may run inside a herdr pane
     monkeypatch.setattr(orchestrator_mod, "_ancestor_envs", lambda max_depth=30: iter(()))
