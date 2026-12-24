@@ -44,7 +44,8 @@ class Client:
         self.cookie = None
 
     def req(self, method, path, body=None, headers=None, raw=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+        # only to catch a hung server: a tab restart alone takes ~10 s (START_CHECK_S per agent, one after another)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=60)
         h = {"Host": self.host}
         if self.cookie:
             h["Cookie"] = self.cookie
