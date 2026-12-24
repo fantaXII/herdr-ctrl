@@ -374,7 +374,7 @@ const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const TAB_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$/;
 
 // -------------------------------------------------------------------- state
-const S = { roles: {}, tabOrigin: {}, pending: [], mode: "launcher", cwd: "", models: null, project: null, data: null, saved: null, version: null,
+const S = { created: new Set(), roles: {}, tabOrigin: {}, pending: [], mode: "launcher", cwd: "", models: null, project: null, data: null, saved: null, version: null,
             running: false, tab: null, issues: [], checkTimer: null, checkSeq: 0,
             view: "tab", adv: new Set(), issuesOpen: false,
             draftJson: null, draftAt: null, ackWarn: "[]",
@@ -515,6 +515,26 @@ function route() {
 }
 
 // ----------------------------------------------------------------- launcher
+const base = (p) => p.replace(/\/+$/, "").split("/").pop();
+// the current folder's project. The path is compared too: an unregistered folder with its own config.yaml gets its
+// session name as cwd_project, which may be the name of a project registered somewhere else
+const isCwdProject = (st, name, root) => st.cwd_project === name && (st.cwd + "/").startsWith(root.replace(/\/+$/, "") + "/");
+// opening another folder's session is asked first, except the project hctrl was started with by name
+async function confirmOpen(name) {
+  let st, r;
+  try {
+    st = await api("GET", "/api/state");
+    r = (await api("GET", "/api/projects")).find((x) => x.name === name);
+  } catch (e) { toast(e.message); return false; }
+  const root = r ? r.root : S.root;
+  if (isCwdProject(st, name, root) || (st.start === name && st.cwd_project !== name)) return true;
+  return confirm((r && r.running ? "현재 폴더가 아닌 " + name + "의 실행 중인 세션에 접속합니다." : "현재 폴더가 아닌 " + name + "의 세션을 엽니다.")
+    + "\n\n현재 폴더: " + st.cwd + "\n대상 폴더: " + root + "\n\n계속할까요?");
+}
+async function addProject(path, name) {
+  const res = await api("POST", "/api/projects", { path, name });
+  location.hash = "#/project/" + encodeURIComponent(res.name);
+}
 async function showLauncher() {
   if (unsaved() && !confirm("저장하지 않은 변경이 있습니다. 버릴까요?")) { location.hash = "#/project/" + encodeURIComponent(S.project); return; }
   S.project = null; S.data = null; S.saved = null; S.draftJson = null; S.draftAt = null;
@@ -523,10 +543,12 @@ async function showLauncher() {
   $("issues").classList.add("hidden");
   const app = $("app");
   app.replaceChildren(h("p", { class: "muted" }, "불러오는 중…"));
-  let rows;
-  try { rows = await api("GET", "/api/projects"); } catch (e) { app.replaceChildren(h("p", { class: "notice" }, e.message)); return; }
+  let rows, st;
+  // the state is asked on every render: a project added from here makes the current folder registered
+  try { [rows, st] = await Promise.all([api("GET", "/api/projects"), api("GET", "/api/state")]); } catch (e) { app.replaceChildren(h("p", { class: "notice" }, e.message)); return; }
+  const unregistered = S.mode === "launcher" && !st.cwd_project;
   const list = h("section", {}, h("h2", {}, "프로젝트"),
-    desc("hctrl로 관리하는 프로젝트입니다. ", h("b", {}, "[열기]"), "는 hctrl을 실행한 터미널에서 그 프로젝트의 herdr 세션을 열고, ",
+    desc("hctrl로 관리하는 프로젝트입니다. ", h("b", {}, "[<프로젝트 이름> 열기]"), "는 hctrl을 실행한 터미널에서 그 프로젝트의 herdr 세션을 열고, ",
       h("b", {}, "[설정]"), "은 탭·agent·flow 구성을 고칩니다. 다음부터는 프로젝트 폴더에서 ", code("hctrl"), "만 실행하면 바로 열립니다."));
   if (S.mode === "session") list.append(h("div", { class: "notice" },
     "herdr 세션 안에서 연 설정 화면입니다. 다른 프로젝트의 세션은 일반 터미널에서 hctrl로 여세요."));
@@ -539,7 +561,8 @@ async function showLauncher() {
         : r.running ? h("span", { class: "badge ok" }, "● 세션 실행 중") : h("span", { class: "badge" }, "○ 세션 없음");
       const actions = h("td", { class: "row" });
       if (r.has_config && S.mode === "launcher")
-        actions.append(h("button", { class: "primary", onclick: () => openSession(r.name) }, "열기"));
+        actions.append(h("button", { class: isCwdProject(st, r.name, r.root) ? "primary" : false,
+          onclick: async () => { if (await confirmOpen(r.name)) openSession(r.name); } }, r.name + " 열기"));
       actions.append(h("button", { onclick: () => { location.hash = "#/project/" + encodeURIComponent(r.name); } },
         r.has_config ? "설정" : "설정 만들기"));
       tb.append(h("tr", {}, h("td", {}, h("b", {}, r.name)), h("td", { class: "muted small" }, r.root), h("td", {}, status), actions));
@@ -547,7 +570,6 @@ async function showLauncher() {
     list.append(h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "이름"), h("th", {}, "경로"), h("th", {}, "상태"), h("th", {}, ""))), tb));
   }
   const path = h("input", { value: S.cwd, style: "flex:1;min-width:260px", "aria-label": "폴더 경로" });
-  const base = (p) => p.replace(/\/+$/, "").split("/").pop();
   const name = h("input", { placeholder: base(S.cwd), style: "width:180px", "aria-label": "프로젝트 이름" });
   path.addEventListener("input", () => { name.placeholder = base(path.value); });
   const add = h("section", {}, h("h2", {}, "+ 프로젝트 추가"),
@@ -555,14 +577,19 @@ async function showLauncher() {
       code(".herdr-flow/config.yaml"), "에 저장됩니다."),
     h("div", { class: "row" }, h("label", { class: "field", style: "flex:1" }, "폴더 경로", path),
       h("label", { class: "field" }, "이름 (비우면 폴더 이름)", name),
-      h("button", { class: "primary", style: "align-self:end", onclick: async () => {
-        try {
-          const res = await api("POST", "/api/projects", { path: path.value, name: name.value || undefined });
-          location.hash = "#/project/" + encodeURIComponent(res.name);
-        } catch (e) { toast(e.message); }
+      h("button", { class: unregistered ? false : "primary", style: "align-self:end", onclick: async () => {
+        try { await addProject(path.value, name.value || undefined); }
+        catch (e) { toast(e.message); }
       } }, "추가하고 설정")),
     h("p", { class: "muted small" }, "기본값은 hctrl을 실행한 폴더입니다."));
-  app.replaceChildren(list, add);
+  const notice = unregistered && h("section", {},
+    h("h2", {}, "현재 폴더 " + base(S.cwd) + "는 아직 등록되지 않았습니다"),
+    desc(code(S.cwd)),
+    h("button", { class: "primary", onclick: async () => {
+      try { await addProject(S.cwd); }
+      catch (e) { toast(e.message); if (e.status === 409 || e.status === 400) name.focus(); }
+    } }, "이 폴더를 추가하고 설정"));
+  app.replaceChildren(...[notice, list, add].filter(Boolean));
 }
 
 async function openSession(name) {
@@ -796,7 +823,7 @@ async function save() {
   try {
     const sent = clone(S.data);
     const res = await api("PUT", "/api/project/" + encodeURIComponent(S.project) + "/config", { data: forSave(sent), version: S.version, renames: tabRenames(), copies: S.copies || {}, role_texts: S.roleTexts || {}, member_renames: memberRenames() });
-    S.version = res.version; S.saved = sent; S.exists = true; S.issues = res.issues; S.tabOrigin = {}; S.memberOrigin = {};
+    S.version = res.version; S.saved = sent; if (!S.exists) S.created.add(S.project); S.exists = true; S.issues = res.issues; S.tabOrigin = {}; S.memberOrigin = {};
     followPaths(res.paths, sent, S.data);
     S.ackWarn = warningKey(res.issues);
     S.draftJson = null; S.draftAt = null;  // the server removed the draft
@@ -855,6 +882,8 @@ function finishLabel() {
 async function finish() {
   const errs = S.issues.filter((i) => i.level === "error");
   if (errs.length) { toast("오류 " + errs.length + "개를 먼저 고치세요: " + errs[0].message); S.issuesOpen = true; goIssue(errs[0].path); return; }
+  // asked before saving, so that cancelling leaves the file alone; a config first made on this screen is not asked
+  if (S.mode === "launcher" && S.exists && !S.created.has(S.project) && !(await confirmOpen(S.project))) return;
   if (dirty() || !S.exists) { if (!(await save())) return; }
   if (S.mode === "launcher") openSession(S.project);
   else if (S.running) refreshChanges(true);
