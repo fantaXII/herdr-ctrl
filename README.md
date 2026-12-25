@@ -776,6 +776,33 @@ hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop�
 - 끝나면 `.herdr-flow/runs/<run-id>/summary.md`에 종료 사유와 회차별 판정이 남습니다. 진행 상황은 `hctrl status`에 `2/3회차 · 지난 판정: x2 FAIL · 지금: x1 진행 중`처럼 보입니다.
 - loop 전체가 orchestrator의 지시 1회로 셉니다.
 
+### orchestrator 검토
+
+loop의 **마지막** 단계를 그 탭의 orchestrator 판정으로 두면, orchestrator가 바뀐 내용을 직접 읽고 통과시킵니다. 지금은 `config.yaml`에 직접 적습니다.
+
+```yaml
+flows:
+  dev-loop:
+    tab: dev
+    rounds: 5
+    steps:
+      - { agent: coder, prompt: "구현" }
+      - { agent: tester, fail_to: coder, prompt: "테스트" }
+      - { agent: dev-orch, fail_to: coder, prompt: "완료 기준과 범위 밖 변경을 검토" }   # 마지막, 하나만
+```
+
+```bash
+hctrl diff r0007                       # loop 시작 뒤의 변경 목록 (안 본 것 먼저)
+hctrl diff r0007 src/a.py --page 2     # 한 파일의 본문. --since-last: 지난 검토 뒤의 차이
+hctrl verdict r0007 pass
+hctrl verdict r0007 fail '빈 입력에서 죽습니다' --to tester   # --to: 되돌아갈 작업 agent (기본 fail_to)
+```
+
+- 검토를 기다리는 동안 orchestrator의 `hctrl wait`는 안내를 내고 **exit 4**로 끝납니다. orchestrator가 쉬면 hctrl이 안내를 보내고, 3번 다시 보내도 답이 없으면 run은 `blocked`가 되어 사용자에게 넘어옵니다(`hctrl verdict` 뒤 `hctrl resume`). 사용자는 언제든 `verdict`로 직접 판정할 수 있습니다.
+- orchestrator는 **안 읽은 변경이 있으면 pass할 수 없습니다**. 바이너리(NUL이 든 파일. 소스·설정·문서 확장자, `Dockerfile`·`Makefile` 같은 이름, `#!` 스크립트는 NUL이 있어도 읽어야 함), 모드·이름만 바뀐 파일, lock 파일과 도구 상태 폴더(`.omc/`, `.omo/`: 그 안의 파일은 읽지 않고 지나갈 수 있음) 같은 제외 대상(`unattended_policy.review_ignore`로 추가)은 목록에 나온 것으로 봅니다. gitignore된 파일은 보이지 않고, git 저장소가 아니면 열람 검사를 하지 않습니다.
+- orchestrator는 이런 loop를 `--detach`로 시작합니다. 검토는 저장소 하나만 지원합니다.
+- 이 config는 이전 버전의 hctrl이 거부합니다.
+
 ### 작업 적기: `hctrl task`
 
 ```bash

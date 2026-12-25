@@ -269,6 +269,8 @@ ORCH_LOOP_RULES = """## loop (통과할 때까지 자동 반복)
 - "loop"라는 말 없이 "될 때까지", "통과할 때까지"처럼 말하면 loop를 **제안**하고, 사용자가 좋다고 해야 시작합니다. 같은 문제로 두 번째 수정을 시키게 될 때도 한 번만 제안합니다. 거절하면 그 작업에서는 다시 묻지 않습니다.
 - loop가 도는 동안 이 탭에 `hctrl send`/`run`을 하지 않습니다. `hctrl wait`가 '질문 대기'면 `hctrl pending`으로 보고 `hctrl answer`로 답합니다 (누가 답하는지는 아래 '무인 모드' 규칙을 따릅니다).
 - 회차 초과로 끝나면 사용자에게 보고하고, 의견을 받으면 `hctrl loop {tab} --continue "<의견>" --detach`.
+- `hctrl wait`가 '검토 대기'(exit 4)면 안내대로 `hctrl diff <run-id>`로 변경을 다 읽고 `hctrl verdict <run-id> pass` 또는 `fail '고칠 점'`으로 답한 뒤 다시 `hctrl wait`. 결과 파일의 주장만 믿고 판정하지 않습니다. 결과 파일은 Read 도구로 읽고, `hctrl` 명령은 한 번에 하나씩 경로를 그대로 적습니다 (변수·`;`·`&&`로 묶으면 승인 창이 뜹니다).
+- `hctrl wait`가 백그라운드 실행으로 넘어가면 다시 부르지 말고, 끝났다는 알림이 오면 알려 준 출력 파일을 읽습니다.
 - 무인 중에는 사용자가 승인한 작업만 시작됩니다. 거절되면 다시 시도하지 말고 사용자를 기다립니다.
 - 작업 폴더가 겹친다는 거절이 나오면 사용자에게 확인한 뒤에만 `--same-folder`를 붙입니다.
 """
@@ -342,6 +344,8 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "- `hctrl send <agent> \"<지시>\" --detach` → job-id 출력. 이어서 `hctrl wait <job-id>`",
         "  지시에 결과 파일 경로를 직접 넣을 필요는 없습니다. hctrl이 결과 파일 경로를 붙여 줍니다.",
         "- `hctrl status` 상태 확인, `hctrl stop <id>` 중단",
+        "- `hctrl diff <run-id> [파일]` loop의 변경 보기, `hctrl verdict <run-id> pass|fail` 검토에 답하기",
+        "- `hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다(승인 창). `hctrl diff`는 이미 쪽으로 나뉩니다",
         (f"- `hctrl task {tab.name} --goal … --done …` 작업 저장 (덧붙이기 `--add`, 보기 `hctrl task {tab.name}`). "
          "값은 작은따옴표로 감쌉니다(큰따옴표는 `$`가 펼쳐짐). 여러 줄 값에서 줄을 `#`로 시작하지 않습니다(승인 창)"),
         "- `hctrl role <agent> \"<새 역할 한 줄>\" --reason \"<이유>\"` 역할 조정 "

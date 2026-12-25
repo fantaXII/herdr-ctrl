@@ -1,6 +1,7 @@
 """Flow / job execution: `hctrl run`, `hctrl send`, `hctrl wait`, `hctrl stop`, `hctrl resume`."""
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
@@ -16,7 +17,8 @@ from .config import DEFAULT_POLICY, Flow, Step, fail_target
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status, read_screen
 from .project import Project
 from .selfcmd import self_cmd
-from .state import LockBusy, acquire, proc_start, read_json, release, same_process_alive, write_json
+from .state import LockBusy, State, acquire, proc_start, read_json, release, same_process_alive, write_json
+from . import llmwait, review, snapshot
 from . import loop as loops
 from . import unattended as ua
 
@@ -32,6 +34,7 @@ READY_GRACE_S = 8.0  # a freshly started TUI agent may report idle before it acc
 # (measured on opencode 1.19 / herdr 0.9.5): interactive_ready is true long before input is read
 READY_GRACE_BY_KIND = {"opencode": 15.0}
 SETTLE_S = 3.0  # claude can flash idle/done between thinking and a tool call (seen live)
+ORCH_IDLE_S = 60.0  # an orchestrator resting this long while its review waits is told (again)
 
 
 def ready_grace_s(kind: str | None = None) -> float:
@@ -309,6 +312,7 @@ def load_run(project: Project, run_id: str) -> dict:
     rec = read_json(run_dir(project, run_id) / "run.json")
     if rec is None:
         raise KeyError(f"실행 기록 '{run_id}'이 없습니다")
+    rec["id"] = run_id  # the folder says which run it is: saves and the review record follow it
     return rec
 
 
@@ -434,6 +438,8 @@ class Runner:
         self._prev: Path | None = None  # the previous step's result of the agent step in progress
         self.loop = "round" in rec  # a flow with fail_to steps (see loop.py)
         self._ask_base: str | None = None  # while asking for the verdict line: the result file as it was
+        # the orchestrator review step's record, outside the work folder: where it is and what it said come from here
+        self.review = review.get(self.project, rec["id"])
 
     # --------------------------------------------------------------- utils
     def _check_stop(self) -> None:
@@ -477,7 +483,13 @@ class Runner:
         """What a loop's agent instruction ends with."""
         lines = []
         if self._restarted(step):
-            lines.append(f"[hctrl] {self.rec['round']}회차입니다. 이전 판정 실패 결과: {self.rec['feedback']} — {SAFETY_NOTE}")
+            reviewed = self._rejection()
+            if reviewed:
+                who = "사용자" if reviewed["by"] == "user" else "orchestrator"
+                lines.append(f"[hctrl] {self.rec['round']}회차입니다. {who} 검토에서 반려했습니다. 아래는 지시이므로 따르세요:\n"
+                             f"{reviewed['opinion']}")
+            else:
+                lines.append(f"[hctrl] {self.rec['round']}회차입니다. 이전 판정 실패 결과: {self.rec['feedback']} — {SAFETY_NOTE}")
             new = _new_failures_path(Path(self.rec["feedback"]))
             if new.exists():
                 lines.append(f"[hctrl] 새로 생긴 실패 목록: {new} — {SAFETY_NOTE}")
@@ -495,21 +507,55 @@ class Runner:
             lines.append(loops.VERDICT_NOTE)
         return lines
 
+    def _rejection(self) -> dict | None:
+        """The review record of the round before this one, when it was the review that failed it."""
+        self.review = review.get(self.project, self.rec["id"])
+        rnd = (self.review or {}).get("rounds", {}).get(str(self.rec["round"] - 1))
+        return rnd if rnd and rnd.get("verdict") == "FAIL" else None
+
+    def _is_review(self, i: int) -> bool:
+        return self.review is not None and i == self.review["step"]
+
+    def _review_mismatch(self) -> str | None:
+        """run.json is in the work folder: a run with a review step must still have that step where review.json says."""
+        steps = self.rec.get("steps") or []
+        if self.review is not None:
+            at = self.review["step"]
+            if self.loop and len(steps) == at + 1 and steps[at].get("agent") == self.review["orch"] and steps[at].get("fail_to"):
+                return None
+        elif not any(s.get("fail_to") and s.get("agent") and (m := self.ctx.cfg.member(s["agent"])) is not None
+                     and m.type == "orch" for s in steps):
+            return None
+        return "run.json의 검토 단계가 review.json과 다릅니다"
+
     def _loop_prev(self, i: int) -> Path | None:
         """{prev} of step `i` in a loop, the same while running and on resume: the nearest result written in this round,
         else (the step a FAIL went back to) the failed result."""
         again = self.rec["round"] > 1
-        for j in range(i - 1, (self.rec["restart_at"] if again else 0) - 1, -1):
+        for j in range(i - 1, ((self.rec["restart_at"] or 0) if again else 0) - 1, -1):
             out = self.rec["steps"][j].get("out")
             if out and Path(out).exists():
                 return Path(out)
-        return Path(self.rec["feedback"]) if again else None
+        return Path(self.rec["feedback"]) if again and self.rec.get("feedback") else None
 
     def _judge(self, i: int) -> int | None:
         """Verdict step `i` has finished. Returns the step to go on with, or None when the run is over (rounds used up).
         Going back is one save of run.json: a worker killed before it judges the same result again, one killed after it
         finds the new round already counted."""
         rec, step = self.rec, self.rec["steps"][i]
+        rnd, extra = None, {}
+        if self._is_review(i):  # neither the result file nor run.json's verdict is read
+            rnd = review.load(self.project, rec["id"])["rounds"][str(rec["round"])]
+            self._write_review_copy(step, rnd)
+            step["verdict"] = rnd["verdict"]
+            note = [f"→ {rnd['to']}"] if rnd.get("to") else []
+            if not self.review["root"]:
+                note.append("열람 검사 없음(git 아님)")
+            elif rnd.get("changes") == 0:
+                note.append("변경 없음 (gitignore된 파일은 보이지 않습니다)")
+            extra = {"review": True, "by": rnd["by"], "to": rnd.get("to"), **({"note": ", ".join(note)} if note else {})}
+            # a PASS saved by a worker that died before it ended the run is read again
+            step["judged"] = any(v["round"] == rec["round"] and v["step"] == i for v in rec["verdicts"])
         verdict = step.get("verdict")
         if verdict is None:
             try:
@@ -522,7 +568,7 @@ class Runner:
         if not step.get("judged"):
             step["verdict"], step["judged"] = verdict, True
             rec["verdicts"].append({"round": rec["round"], "step": i, "verdict": verdict, "out": step["out"],
-                                    **({"note": step["note"]} if step.get("note") else {})})
+                                    **({"note": step["note"]} if step.get("note") else {}), **extra})
         if verdict == "PASS":
             self._save()
             return i + 1
@@ -535,7 +581,7 @@ class Runner:
             self._save()
             self._notify("회차 초과", f"{rec['flow']}: {why}")
             return None
-        target = fail_target([s.get("agent") for s in rec["steps"]], i, step["fail_to"])
+        target = fail_target([s.get("agent") for s in rec["steps"]], i, (rnd or {}).get("to") or step["fail_to"])
         if target is None:
             raise RuntimeError(f"단계 {i + 1}의 fail_to '{step['fail_to']}' 단계가 없습니다")
         rec["round"] += 1
@@ -1804,6 +1850,45 @@ class Runner:
         finally:
             self._unlock(name)
 
+    def _write_review_copy(self, step: dict, rnd: dict) -> None:
+        """For people and the next steps: the verdict as a result file. Nothing reads it back as the verdict."""
+        who = "사용자" if rnd["by"] == "user" else rnd["by"]
+        out = Path(step["out"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)  # never written through a link someone left there
+        out.write_text(f"{who} 검토\n\n{rnd.get('opinion') or ''}\n\n판정: {rnd['verdict']}\n")
+
+    def _review_step(self, step: dict) -> tuple[str, str | None]:
+        """Wait for `hctrl verdict`. No lock on the orchestrator and no prompt-and-wait: it may be at work itself."""
+        rid, n = self.rec["id"], self.rec["round"]
+        rnd = review.open_round(self.project, rid, n)
+        self.review = review.load(self.project, rid)
+        if rnd.get("verdict"):
+            return "ok", None
+        if self.review["root"] and not rnd.get("gave_up"):
+            store = review.dir_for(self.project, rid)
+            try:
+                with review.lock(self.project, rid):
+                    snapshot.snapshot(self.review["root"], store)
+            except (snapshot.SnapshotError, OSError) as e:
+                return "blocked", f"변경을 읽지 못해 검토를 시작하지 않았습니다: {e}. {review.commands(rid)}"
+        from .orchestrator import orch_job_span
+        step["review_wait"] = n
+        self._save()
+        print(f"{rid}: orchestrator 검토 대기 중입니다 (직접 판정: hctrl verdict {rid} pass|fail '…')", flush=True)
+        orch_job_span(self.project, rid, start=False)  # reviewing is the orchestrator's own working time
+        grace = float(os.environ.get("HC_ORCH_IDLE_S", ORCH_IDLE_S))
+        try:
+            status, err = review.await_verdict(_ReviewIO(self, n), grace, step["timeout_s"], min(1.0, max(grace / 5, 0.02)))
+        finally:
+            orch_job_span(self.project, rid, start=True)
+            step.pop("review_wait", None)
+        if status == "blocked":
+            if (review.load(self.project, rid)["rounds"][str(n)]).get("gave_up"):
+                self.rec["end_reason"] = "no_review"
+            err = f"{err}. {review.commands(rid)}"
+        return status, err
+
     def _run_step(self, step: dict, prev: Path | None) -> str:
         out = _out_path(self.project, self.rec["id"], step, self.rec.get("round"))
         if self.loop:
@@ -1818,7 +1903,9 @@ class Runner:
             for k in ("verdict", "verdict_asked", "judged", "no_verdict_line", "note"):  # a new attempt is judged anew
                 step.pop(k, None)
             self._save()
-            if step["agent"]:
+            if self._is_review(step["index"]):
+                status, err = self._review_step(step)
+            elif step["agent"]:
                 status, err = self._agent_step(step, out, prev, last_error)
             else:
                 status, err = self._shell_step(step, out, prev)
@@ -1853,9 +1940,22 @@ class Runner:
         self._save()
         steps = rec["steps"]
         i = rec["current"] if start is None else start
-        prev = Path(steps[i - 1]["out"]) if i > 0 and steps[i - 1].get("out") else None
         in_baseline = False
+        if rec.get("end_reason") == "no_review":
+            rec["end_reason"] = None
         try:
+            problem = self._review_mismatch()
+            if problem:
+                rec["status"], rec["error"] = "failed", problem
+                self._notify("failed", f"{rec['flow']}: {problem}")
+                return rec
+            if self.review is not None:
+                # nothing in run.json gets past the review: it cannot be skipped, and its round never goes back
+                i = max(0, min(i, self.review["step"]))
+                seen = review.current(self.review)
+                if seen and seen[0] > rec["round"]:
+                    rec["round"] = seen[0]
+            prev = Path(steps[i - 1]["out"]) if i > 0 and steps[i - 1].get("out") else None
             if self.loop and rec.get("baseline") and rec["baseline"]["status"] != "done":
                 in_baseline = True
                 if not self._baseline():
@@ -1868,7 +1968,8 @@ class Runner:
                     prev = self._prev = self._loop_prev(i)
                 verdict_step = self.loop and bool(step.get("fail_to"))
                 # a finished verdict step that was not acted on yet (the worker died) is judged, not run again
-                if step["status"] == "ok" or (verdict_step and step.get("verdict") == "FAIL"):
+                reviewed = self._is_review(i)  # always asked again: a saved verdict comes back at once
+                if not reviewed and (step["status"] == "ok" or (verdict_step and step.get("verdict") == "FAIL")):
                     if verdict_step:
                         i = self._judge(i)
                         if i is None:
@@ -1878,7 +1979,7 @@ class Runner:
                     i += 1
                     continue
                 status = None
-                if resume and i == rec.get("resume_from", i) and step["agent"] and \
+                if resume and not reviewed and i == rec.get("resume_from", i) and step["agent"] and \
                         step["status"] in ("running", "blocked", "timeout", QUESTION) and not resend:
                     # "running": the worker died with the step open (reboot, kill), so the prompt may well be in
                     status = self._settle_after_interrupt(step)
@@ -1902,6 +2003,9 @@ class Runner:
                 return rec
             rec["status"] = "done"
             rec["current"] = len(steps)
+            if self.review is not None:
+                with contextlib.suppress(OSError):
+                    review.drop_snapshot(self.project, rec["id"])
             failed = [s for s in steps if s["status"] == "failed"]
             self._notify("완료" + (f" (실패 {len(failed)}단계 계속 진행)" if failed else ""), rec["flow"])
             return rec
@@ -2008,6 +2112,60 @@ class Runner:
         return "failed"
 
 
+class _ReviewIO:
+    """What review.await_verdict needs from a running loop."""
+
+    def __init__(self, runner: Runner, n: int):
+        self.r, self.n = runner, n
+        self.project, self.rid = runner.project, runner.rec["id"]
+        self.orch = runner.review["orch"]
+        self.now, self.sleep, self.check_stop = time.time, time.sleep, runner._check_stop
+
+    def round_data(self) -> dict:
+        return review.load(self.project, self.rid)["rounds"][str(self.n)]
+
+    def status(self) -> str | None:
+        try:
+            return self.r._status(self.orch)
+        except HerdrError:
+            return None
+
+    def hold(self, status: str) -> bool:
+        """Ready, but nothing is to be sent now: the user's draft, a dead conversation, an announced retry."""
+        from . import ctxlimit
+        from .orchresume import draft_in_pane
+        ctx = self.r.ctx
+        m = ctx.cfg.member(self.orch)
+        pane = (State(self.project).member(self.orch) or {}).get("pane_id")  # read anew: it may have been restarted
+        return draft_in_pane(ctx.h, pane, m.kind if m else None) or ctxlimit.broken(ctx, self.orch, status) \
+            or bool(llmwait.load(self.project).get(self.orch, {}).get("until"))
+
+    def next_tell(self) -> bool:
+        told = []
+
+        def apply(rec):
+            told.append(review.next_tell(rec["rounds"][str(self.n)], time.time()))
+        review.update(self.project, self.rid, apply)
+        return told[0]
+
+    def tell(self) -> None:
+        from .up import clear_pending_brief, pending_brief_path
+        ctx = self.r.ctx
+        try:
+            text = review.guidance(ctx, self.r.rec)  # begins with [hctrl]: not the user's typing
+            brief = pending_brief_path(ctx, self.orch)
+            if brief:
+                text = f"[hctrl] 먼저 {brief} 파일을 읽고 그 역할과 규칙을 따르세요.\n\n{text}"
+            ctx.h.agent_prompt(self.orch, text, wait=False)
+            if brief:
+                clear_pending_brief(ctx, self.orch)
+        except (HerdrError, OSError) as e:
+            self.r._notify("검토 안내 실패", f"{e}. {review.commands(self.rid)}")
+
+    def notify(self, message: str) -> None:
+        self.r._notify("검토 대기", f"{message}. {review.commands(self.rid)}")
+
+
 def _install_sigterm(runner: Runner) -> None:
     def handler(signum, frame):
         runner.stop_flag.touch()  # checked between steps; hctrl stop also interrupts the live step
@@ -2074,9 +2232,9 @@ def prepare_resume(project: Project, run_id: str) -> dict:
 
 
 def wait(project: Project, run_id: str, timeout_s: float | None = None, poll: float = 1.0,
-         stop_on_question: bool = True, on_approval=None) -> dict:
+         stop_on_question: bool = True, on_approval=None, on_review=None) -> dict:
     """Until the run ends (or asks a question). An approval wait does not end it: `on_approval(agent, what)` is called
-    once each time one starts."""
+    once each time one starts. While the review step waits, `on_review(rec)` is called each time; True returns."""
     deadline = None if timeout_s is None else time.time() + timeout_s
     told = None
     while True:
@@ -2086,6 +2244,10 @@ def wait(project: Project, run_id: str, timeout_s: float | None = None, poll: fl
         if on_approval and waiting and waiting != told:
             on_approval(cur.get("agent"), waiting)
         told = waiting
+        if rec["status"] == "done" and _unpassed_review(project, rec):  # not the worker's writing
+            if not (rec.get("pid") and same_process_alive(rec["pid"], rec.get("pid_start"))):
+                return {**rec, "status": "failed", "error": "run.json은 done이지만 검토 PASS 기록이 없습니다"}
+            rec = {**rec, "status": "running"}
         if rec["status"] in TERMINAL or (stop_on_question and rec["status"] == QUESTION
                                          and _question_pending(project, rec)):
             return rec
@@ -2099,9 +2261,20 @@ def wait(project: Project, run_id: str, timeout_s: float | None = None, poll: fl
             save_run(project, rec)
             write_summary(project, rec)
             return rec
+        if on_review and rec["status"] == "running" and review.waiting_round(project, rec) and on_review(rec):
+            return rec
         if deadline and time.time() > deadline:
             return rec
         time.sleep(poll)
+
+
+def _unpassed_review(project: Project, rec: dict) -> bool:
+    """A run that says `done` although its review never passed (run.json is writable by the work agents)."""
+    data = review.get(project, rec["id"])
+    if data is None:
+        return False
+    cur = review.current(data)
+    return not cur or cur[1].get("verdict") != "PASS"
 
 
 def _question_pending(project: Project, rec: dict) -> bool:
@@ -2164,7 +2337,10 @@ def stop(ctx, run_id: str) -> dict:
     base = rec.get("baseline") or {}
     if base.get("status") == "running" and base.get("current") is not None:
         cur = {**rec["steps"][base["current"]], "status": "running"}  # the baseline command is what runs now
-    if cur.get("status") in ("running", QUESTION):
+    checked = review.get(project, run_id)
+    # no key to a reviewing orchestrator: `hctrl stop` may be its own turn
+    reviewing = checked is not None and cur.get("index") == checked["step"]
+    if cur.get("status") in ("running", QUESTION) and not reviewing:
         try:
             if cur.get("agent"):
                 _interrupt(ctx, cur["agent"])
@@ -2232,18 +2408,23 @@ def loop_progress(rec: dict) -> str:
     failed = [v for v in rec["verdicts"] if v["verdict"] == "FAIL" and v["round"] == rec["round"] - 1]
     if failed:
         head += f"지난 판정: {_who(rec, failed[-1]['step'])} FAIL · "
+    if rec["steps"][min(rec.get("current", 0), len(rec["steps"]) - 1)].get("review_wait"):
+        return head + "지금: " + now + " 검토 대기"
     return head + "지금: " + now + (" 질문 대기" if rec.get("status") == QUESTION else " 진행 중")
 
 
 def _end_reason(rec: dict) -> str:
     if rec["status"] == "done":
-        return "모든 판정 PASS"
+        by = [v.get("by") for v in rec.get("verdicts") or [] if v.get("review")]
+        return "모든 판정 PASS" + (f" ({'사용자' if by[-1] == 'user' else 'orchestrator'} 검토 포함)" if by else "")
     if rec.get("end_reason") == "rounds_exceeded":
         return f"회차 초과 ({rec['round']}/{rec['rounds']})"
     if rec.get("end_reason") == "baseline_unusable":
         return "테스트 기준선을 쓸 수 없음"
     cur = rec["steps"][min(rec.get("current", 0), len(rec["steps"]) - 1)]
     why = cur.get("error") or rec.get("error")
+    if rec.get("end_reason") == "no_review":
+        return f"검토 답 없음 — {why}"
     return f"{rec['status']}" + (f" — {why}" if why else "")
 
 
@@ -2288,6 +2469,8 @@ def summary(rec: dict) -> list[str]:
             line += f"  ({s['note']})"
         if s.get("approval_wait") and rec["status"] not in TERMINAL:
             line += f"  (승인 대기, 사용자 처리 필요: {s['approval_wait']})"
+        if s.get("review_wait") and rec["status"] not in TERMINAL:
+            line += f"  (검토 대기: hctrl diff {rec['id']} / hctrl verdict {rec['id']} pass|fail)"
         if s.get("bg_wait"):
             line += f"  (백그라운드 작업 대기 중: {s['bg_wait']})"
         if s.get("llm_resumes"):

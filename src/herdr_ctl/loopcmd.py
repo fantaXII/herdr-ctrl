@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import approval
+from . import approval, review, snapshot
 from .config import Config, Flow, TabCfg, fail_target
 from .orchestrator import Actor, check_scope, enforce, record_orch_job
 from .runner import (
@@ -58,6 +61,17 @@ def active(rec: dict) -> bool:
 
 def targets_of(rec: dict) -> list[str]:
     return sorted({s.get("agent") or s.get("shell") for s in rec.get("steps") or []} - {None})
+
+
+def work_targets(cfg: Config, targets: list[str]) -> list[str]:
+    """What a loop run gives work to. Its review step is the orchestrator itself, which nobody "sends to": scope and
+    budget checks of loop runs look at the rest. send / run keep refusing an orchestrator's own name."""
+    return [t for t in targets if (m := cfg.member(t)) is None or m.type != "orch"]
+
+
+def review_step(cfg: Config, flow: Flow) -> int | None:
+    return next((i for i, s in enumerate(flow.steps)
+                 if s.fail_to and s.agent and (m := cfg.member(s.agent)) is not None and m.type == "orch"), None)
 
 
 def tabs_of_targets(cfg: Config, targets: list[str]) -> set[str]:
@@ -222,6 +236,24 @@ def has_done_criteria(text: str) -> bool:
     return False
 
 
+def done_section(text: str) -> str:
+    """The `완료 기준` heading and what is under it (the whole text when there is none)."""
+    out, level, fenced = [], 0, False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            heading = re.match(r"^\s{0,3}(#+)(\s|$)", line)
+            found = DONE_HEADING_RE.match(line)
+            if found:
+                level = len(found.group(1))
+            elif heading and level and len(heading.group(1)) <= level:
+                level = 0
+        if level:
+            out.append(line)
+    return "\n".join(out).strip() or text.strip()
+
+
 def task_path(ctx: Ctx, tab: TabCfg, targets: list[str]) -> Path:
     """.herdr-flow/work/<tab>/task.md under the folder the loop's first agent works in (its worktree in a worktree tab)."""
     wt = ctx.state["worktrees"].get(tab.name) or {}
@@ -244,11 +276,75 @@ def read_task(ctx: Ctx, tab: TabCfg, targets: list[str]) -> tuple[Path, str]:
     return path, text
 
 
+# ------------------------------------------------------------ the review's starting point
+def _one_repo(ctx: Ctx, tab: TabCfg, flow: Flow) -> str | None:
+    """The git working tree of the loop's first work agent (None: not git). The review sees one repository, so every
+    agent and shell of the tab must work in it."""
+    first = next(m for s in flow.steps if (m := ctx.cfg.member(s.target)) is not None and m.type == "agent")
+    root = snapshot.toplevel(member_cwd(ctx, tab, first))
+    for m in tab.agents + tab.shells:
+        folder = member_cwd(ctx, tab, m)
+        if snapshot.toplevel(folder) != root:
+            raise Refused("orchestrator 검토는 저장소 하나만 지원합니다. "
+                          f"{m.name}의 작업 폴더가 다른 git 저장소입니다: {folder}")
+    return root
+
+
+@contextmanager
+def _review_base(ctx: Ctx, tab: TabCfg, flow: Flow):
+    """For a loop with a review step: (temp store, git root, tree now), taken before anything is spent. The store is
+    gone afterwards unless the start moved it to the run's own. Yields None for other loops."""
+    if review_step(ctx.cfg, flow) is None:
+        yield None
+        return
+    store = None
+    try:
+        try:
+            review.root_dir(ctx.project).mkdir(parents=True, exist_ok=True)
+            store = Path(tempfile.mkdtemp(prefix=".tmp-", dir=review.root_dir(ctx.project)))
+            root = _one_repo(ctx, tab, flow)
+            tree = snapshot.snapshot(root, store) if root else None
+        except (snapshot.SnapshotError, OSError) as e:
+            raise Refused(f"변경 기준을 만들 수 없어 시작하지 않았습니다: {e}") from e
+        yield store, root, tree
+    finally:
+        if store is not None:
+            shutil.rmtree(store, ignore_errors=True)
+
+
+def _create_review(ctx: Ctx, tab: TabCfg, flow: Flow, rid: str, path: Path, task: str, base: tuple) -> None:
+    store, root, tree = base
+    d = review.dir_for(ctx.project, rid)
+    shutil.rmtree(d, ignore_errors=True)  # left over from a run whose folder was deleted: the id is used again
+    store.rename(d)
+    step = review_step(ctx.cfg, flow)
+    review.create(ctx.project, rid, tab=tab.name, orch=flow.steps[step].agent, step=step, root=root, base_tree=tree,
+                  prompt=flow.steps[step].prompt, task_path=str(path), task_sha=approval.task_sha(task), task_text=task,
+                  ignore=snapshot.DEFAULT_IGNORE + tab.policy.get("review_ignore", []))
+
+
+def gave_up(project, rid: str) -> str | None:
+    """Why the run's review went to the user and still waits for them."""
+    cur = review.current(review.get(project, rid))
+    return cur[1].get("gave_up") if cur and not cur[1].get("verdict") else None
+
+
+def _refuse_after_gave_up(ctx: Ctx, tab: str) -> None:
+    """A new loop's starting point is the folder as it is now: the changes nobody read would drop out of the review."""
+    runs = loop_runs(ctx, tab)
+    why = gave_up(ctx.project, runs[-1]["id"]) if runs else None
+    if why:
+        rid = runs[-1]["id"]
+        raise Refused(f"탭 '{tab}'의 마지막 loop {rid}의 검토가 사용자에게 넘어가 있어 새 loop를 시작하지 않습니다 ({why}). "
+                      "새 loop는 변경 기준이 지금 상태가 되어 안 본 변경이 검토에서 빠집니다. 사용자가 "
+                      f"hctrl verdict {rid} pass|fail 또는 hctrl resume {rid}을 하거나, 직접 hctrl loop {tab}을 실행해야 합니다")
+
+
 # ------------------------------------------------------------ start
 def start(ctx: Ctx, actor: Actor, flow: Flow, same_folder: bool = False,
           confirm: Callable[[str], bool] | None = None) -> dict:
     """The one way a loop flow is started. Every check comes before `enforce`, so a refused start uses no budget."""
-    targets = sorted({s.target for s in flow.steps})
+    targets = work_targets(ctx.cfg, sorted({s.target for s in flow.steps}))
     check_scope(ctx, actor, targets)
     tab = flow_tab(ctx.cfg, flow.name)
     closed_refusal(tab, f"flow '{flow.name}'")
@@ -258,17 +354,31 @@ def start(ctx: Ctx, actor: Actor, flow: Flow, same_folder: bool = False,
     with start_lock(ctx.project):
         refuse_busy_tab(ctx, tab.name)
         _recheck_folder(ctx, tab, same_folder, accepted)
+        if actor.kind == "orch":
+            _refuse_after_gave_up(ctx, tab.name)  # before approval and enforce: nothing is spent
         approved = actor.kind == "orch" and approval.unattended_now(ctx, tab)
         if approved and (why := approval.refusal(approval.load(ctx.project, tab.name), str(path), task, tab.name)):
             raise Refused(why)  # before enforce: a refusal uses no budget
-        enforce(ctx, actor, targets, None)
-        rec = create_run(ctx.project, flow, actor=str(actor), tab=tab.name, baseline=True)
-        (run_dir(ctx.project, rec["id"]) / "task.md").write_text(task)
-        rec["task"] = {"path": str(path), "copy": "task.md"}
-        claim(ctx.project, rec)
-        record_orch_job(ctx, actor, rec)
-        if approved:
-            approval.consume(ctx.project, tab.name, rec["id"])  # last: a start that failed keeps the approval
+        with _review_base(ctx, tab, flow) as base:
+            enforce(ctx, actor, targets, None)
+            rec = create_run(ctx.project, flow, actor=str(actor), tab=tab.name, baseline=True)
+            try:
+                (run_dir(ctx.project, rec["id"]) / "task.md").write_text(task)
+                rec["task"] = {"path": str(path), "copy": "task.md"}
+                if base:
+                    _create_review(ctx, tab, flow, rec["id"], path, task, base)
+                claim(ctx.project, rec)
+                record_orch_job(ctx, actor, rec)
+                if approved:
+                    approval.consume(ctx.project, tab.name, rec["id"])  # last: a start that failed keeps the approval
+            except BaseException:
+                if base:  # no record of a run that cannot be reviewed
+                    shutil.rmtree(run_dir(ctx.project, rec["id"]), ignore_errors=True)
+                    shutil.rmtree(review.dir_for(ctx.project, rec["id"]), ignore_errors=True)
+                raise
+            if base:
+                with suppress(OSError):
+                    review.prune(ctx.project)
     return rec
 
 
@@ -338,7 +448,7 @@ def continue_loop(ctx: Ctx, actor: Actor, tab: TabCfg, opinion: str, same_folder
         _recheck_folder(ctx, tab, same_folder, accepted)
         if actor.kind == "orch" and approval.unattended_now(ctx, tab):
             raise Refused("무인 중에는 --continue를 할 수 없습니다. 사용자를 기다리세요")
-        enforce(ctx, actor, targets_of(rec), None)
+        enforce(ctx, actor, work_targets(ctx.cfg, targets_of(rec)), None)
         _add_rounds(ctx, actor, rec, opinion, path, task)
         record_orch_job(ctx, actor, rec)
     return load_run(ctx.project, rec["id"])
@@ -348,11 +458,15 @@ def _add_rounds(ctx: Ctx, actor: Actor, rec: dict, opinion: str, task_file: Path
     """One save of run.json: killed before it the run is unchanged, after it `hctrl resume` goes on."""
     d = run_dir(ctx.project, rec["id"])
     judge = next(v["step"] for v in reversed(rec["verdicts"]) if v["verdict"] == "FAIL")
-    target = fail_target([s.get("agent") for s in rec["steps"]], judge, rec["steps"][judge]["fail_to"])
+    last_fail = next(v for v in reversed(rec["verdicts"]) if v["verdict"] == "FAIL")
+    target = fail_target([s.get("agent") for s in rec["steps"]], judge, last_fail.get("to") or rec["steps"][judge]["fail_to"])
     if target is None:
         raise Refused(f"{rec['id']}에서 되돌아갈 단계를 찾을 수 없습니다")
     rnd = rec["round"] + 1
     (d / f"opinion-round-{rnd}.md").write_text(opinion + "\n")
+    if review.get(ctx.project, rec["id"]) is not None:  # the review's criteria are the task it goes on with
+        review.update(ctx.project, rec["id"], lambda r: r.update(task_path=str(task_file), task_text=task,
+                                                                 task_sha=approval.task_sha(task)))
     last = d / (rec.get("task") or {}).get("copy", "task.md")
     if not last.exists() or last.read_text(errors="replace") != task:
         copy = f"task-round-{rnd}.md"

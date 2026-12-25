@@ -1,7 +1,7 @@
 """Helpers for the opt-in live tests (real herdr + claude)."""
 import time
 
-TRUST_MARK = "Quick safety check"
+TRUST_MARKS = ("Quick safety check", "Trust this folder?")  # claude changes the wording
 
 
 def wait_ready(h, names, timeout=120.0, stable_s=8.0):
@@ -22,7 +22,7 @@ def wait_ready(h, names, timeout=120.0, stable_s=8.0):
                     pending.discard(n)
                 continue
             since.pop(n, None)
-            if st == "blocked" and n not in accepted and TRUST_MARK in h.agent_read(n, lines=20):
+            if st == "blocked" and n not in accepted and any(m in h.agent_read(n, lines=20) for m in TRUST_MARKS):
                 h.agent_send_keys(n, "down", "enter")
                 accepted.add(n)
         time.sleep(1)

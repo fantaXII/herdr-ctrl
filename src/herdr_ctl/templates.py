@@ -36,6 +36,7 @@ VERSION = 1
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 ORCH = "@orch"
 TAB_MARK = "@tab"
+ORCH_STEP = "@orch"  # a step of the tab's orchestrator: its name follows the tab id
 DROP_TAB_KEYS = ("cwd", "title", "worktree")
 
 
@@ -180,6 +181,12 @@ def _move_work(content: dict, old: str, new: str) -> dict:
     return {**content, "flows": flows, "roles": {k: fix(v) for k, v in content["roles"].items()}}
 
 
+def _rename_step_agent(flow: dict, old: str, new: str) -> None:
+    for st in flow.get("steps") or []:
+        if isinstance(st, dict) and st.get("agent") == old:
+            st["agent"] = new
+
+
 def build(project: Project, tab_id: str, name: str | None = None) -> dict:
     """Template content from the project's SAVED config.yaml and role files. `name`: the template it is saved as,
     whose work folder replaces the tab's."""
@@ -200,6 +207,8 @@ def build(project: Project, tab_id: str, name: str | None = None) -> dict:
         f = copy.deepcopy(data["flows"][fname])
         if f.get("tab"):
             f["tab"] = TAB_MARK
+        if isinstance(tab.get("orchestrator"), dict):
+            _rename_step_agent(f, f"{tab_id.lower()}-orch", ORCH_STEP)
         flows[fname] = f
     content = {"tab": tab, "flows": flows, "roles": _role_texts(project, data, tab_id)}
     return _move_work(content, tab_id, name) if name else content
@@ -477,6 +486,8 @@ def parse_import(text: str) -> dict:
         steps = f.get("steps") or []
         if not isinstance(steps, list) or not all(isinstance(st, dict) for st in steps):
             raise TemplateError(f"템플릿 형식이 잘못되었습니다 (flow '{fname}'의 steps)")
+        if any(st.get("agent") == ORCH_STEP for st in steps) and not isinstance(tab.get("orchestrator"), dict):
+            raise TemplateError("템플릿에 @orch 단계가 있는데 tab.orchestrator가 없습니다")
     roles = doc.get("roles") or {}
     if not isinstance(roles, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in roles.items()):
         raise TemplateError("템플릿 형식이 잘못되었습니다 (roles)")
@@ -593,6 +604,7 @@ def instantiate(t: dict, tab_id: str) -> tuple[dict, dict, dict[str, str]]:
                 for key in ("prompt", "run"):
                     if key in st:
                         st[key] = fix(st[key])
+        _rename_step_agent(f, ORCH_STEP, f"{tab_id.lower()}-orch")
         flows[fname] = f
     texts = {}
     for k, v in (t.get("roles") or {}).items():

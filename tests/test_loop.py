@@ -149,7 +149,7 @@ def test_rounds_default_and_value():
     ({"steps": [A1, A2(fail_to="x2")]}, "flows.f.steps[1].fail_to", "앞에"),
     ({"steps": [A1, A2(fail_to="x1", on_fail="continue")]}, "flows.f.steps[1].fail_to", "on_fail"),
     ({"steps": [A1, A2(fail_to=["x1"])]}, "flows.f.steps[1].fail_to", "문자열"),
-    ({"steps": [A1, A2(fail_to="x1"), {"agent": "x-orch", "prompt": "p"}]}, "flows.f.steps[2].agent", "orchestrator"),
+    ({"steps": [A1, A2(fail_to="x1"), {"agent": "x-orch", "prompt": "p"}]}, "flows.f.steps[2]", "판정 단계여야"),
     ({"rounds": 0, "steps": [A1, A2(fail_to="x1")]}, "flows.f.rounds", "1 이상"),
     ({"rounds": 11, "steps": [A1, A2(fail_to="x1")]}, "flows.f.rounds", "10 이하"),
     ({"rounds": True, "steps": [A1, A2(fail_to="x1")]}, "flows.f.rounds", "정수"),

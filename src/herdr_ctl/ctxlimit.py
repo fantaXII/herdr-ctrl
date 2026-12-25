@@ -443,7 +443,7 @@ def question_lines(project, tab: str, limit: int = QUESTIONS_MAX) -> list[str]:
 
 
 def orch_prompt(human: list[str] | None, files: list[str], jobs: list[str], questions: list[str], git_lines: list[str],
-                brief: str | None = None) -> str:
+                brief: str | None = None, reviews: list[str] | tuple = ()) -> str:
     """The first instruction of the orchestrator's new conversation: notice, the user's last requests (quoted, capped), and
     only paths and one-line summaries of the working state. No file content: it must not overflow the new conversation."""
     parts = []
@@ -456,6 +456,9 @@ def orch_prompt(human: list[str] | None, files: list[str], jobs: list[str], ques
     parts += [f"- {j}" for j in jobs]
     parts.append("[hctrl] 답을 기다리는 질문 (`hctrl pending`):" if questions else "[hctrl] 답을 기다리는 질문이 없습니다.")
     parts += [f"- {q}" for q in questions]
+    if reviews:  # also loops the user started: no job of this orchestrator's lists them
+        parts.append("[hctrl] 당신의 검토를 기다리는 loop (변경을 다 읽고 답합니다):")
+        parts += [f"- {r}" for r in reviews]
     parts.append("[hctrl] 작업 폴더의 변경 (git status --short):" if git_lines else "[hctrl] 작업 폴더에 git 변경이 없거나 git 상태를 읽지 못했습니다.")
     parts += git_lines
     return "\n".join(parts)

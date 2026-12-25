@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from . import approval
+from . import approval, review
 from .config import TAB_RE, CONTROL_TAB, check_file, orch_name
 from .herdr import READY_STATES, HerdrError, agent_status
 from .project import FLOW_DIR
@@ -125,6 +125,24 @@ def _move_approval(p, old: str, new: str) -> None:
             src.unlink(missing_ok=True)
 
 
+def _move_reviews(p, old: str, new: str) -> None:
+    """The review records name the tab, its orchestrator and the task.md in its work folder."""
+    base = review.root_dir(p)
+    o_old, o_new = orch_name(old), orch_name(new)
+    for d in sorted(base.iterdir()) if base.is_dir() else []:
+        rec = review.get(p, d.name)
+        if not rec or rec.get("tab") != old:
+            continue
+
+        def apply(r):
+            r.update(tab=new, orch=o_new,
+                     task_path=str(r.get("task_path") or "").replace(f"/{FLOW_DIR}/work/{old}/", f"/{FLOW_DIR}/work/{new}/"))
+            for rnd in r["rounds"].values():
+                if rnd.get("by") == o_old:
+                    rnd["by"] = o_new
+        review.update(p, d.name, apply)
+
+
 def _migrate(ctx: Ctx, old: str, new: str) -> None:
     """state.json keys and the per-tab / per-orchestrator files."""
     p, st = ctx.project, ctx.state
@@ -148,7 +166,9 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
     from .runner import list_runs, save_run
     for r in list_runs(p):
         if "round" in r and r.get("tab") == old:
-            save_run(p, {**r, "tab": new})
+            steps = [{**s, "agent": o_new} if s.get("agent") == o_old else s for s in r.get("steps") or []]
+            save_run(p, {**r, "tab": new, "steps": steps})
+    _move_reviews(p, old, new)
     # files
     (p.flow_dir / f"orchestrator-{old}.md").unlink(missing_ok=True)  # re-rendered under the new id
     _move(p.secure_dir / f"ask-{old}.json", p.secure_dir / f"ask-{new}.json")

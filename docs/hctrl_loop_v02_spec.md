@@ -91,7 +91,9 @@ PAGE_LINES, PAGE_BYTES = 300, 12_000
 HCTRL_EXCLUDE = [f":(exclude,top,glob)**/.herdr-flow/{p}" for p in
                  ("work/**", "runs/**", "handoff/**", "var/**", "state.json")]
 DEFAULT_IGNORE = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "uv.lock", "poetry.lock",
-                  "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock"]
+                  "Cargo.lock", "go.sum", "composer.lock", "Gemfile.lock",
+                  # 도구가 스스로 쓰는 상태 폴더: 맨 위와 하위, 폴더 이름이 정확히 같을 때만
+                  ".omc/*", "*/.omc/*", ".omo/*", "*/.omo/*"]
 
 
 class SnapshotError(RuntimeError):
@@ -258,6 +260,14 @@ def unseen(changes_: list[dict], seen: dict, patterns) -> list[dict]:
     return [c for c in changes_ if needs_reading(c, patterns) is None and not is_seen(seen, c["key"])]
 ```
 
+구현(`snapshot.py`)에서 위 코드와 다르게 한 것:
+
+- **바이너리는 git이 아니라 hctrl이 판정합니다.** old/new blob 중 하나에 NUL이 있으면(전체를 조각으로 읽음) 바이너리입니다. `.gitattributes`·`.git/info/attributes`의 `-diff`/`binary`가 열람 검사를 비켜 가지 못하게 본문은 `git diff --text`로 내고, numstat이 `-`인 파일의 줄 수는 패치에서 셉니다.
+- `toplevel`은 git 저장소가 **아닐 때만** `None`입니다. git 시간 초과·실행 실패·다른 오류는 `SnapshotError`로 올려 시작을 거부합니다(오류를 'git 아님'으로 보면 검토 없이 PASS가 됩니다). git 실행 파일이 없고 상위에 `.git`도 없으면 `None`입니다.
+- `core.splitIndex=false`(임시 index가 저장소 안에 `sharedindex`를 쓰지 않게), diff에 `--ignore-submodules=none --submodule=short`(사용자 설정과 무관하게 nested 저장소의 commit 변경이 보이게).
+- 쪽은 제어 문자를 `\x1b` 꼴로 바꾼 **출력 글**로 나눕니다(바꾼 뒤에도 12,000바이트를 넘지 않게). 줄은 `\n`에서만 끊고, 잘린 긴 줄이 `[hctrl]`로 시작하면 앞에 공백을 둡니다. 변경 key는 원본 blob 기준 그대로입니다. 파일 이름은 줄바꿈까지 `\n` 꼴로 보이며 그 표기로도 지정할 수 있습니다.
+- `hctrl diff`의 옵션이 아닌 인자는 모두 `--` 뒤로 옮겨 읽어 `-`로 시작하는 이름을 받습니다(`--page` 같은 이름의 파일은 `--` 뒤에 적습니다).
+
 `copystat`은 복사한 index의 시각을 원본대로 두어, index보다 새 파일을 다시 읽는 git의 검사가 유지되게 합니다. 호출자는 `review.json`의 잠금 안에서 부릅니다.
 
 ### 2.2 비교와 '본 것'
@@ -265,8 +275,8 @@ def unseen(changes_: list[dict], seen: dict, patterns) -> list[dict]:
 - 항상 `base_tree`와 지금 tree를 비교합니다. 다음 회차, `--continue`, loop 중 commit에도 기준은 처음 그대로입니다.
 - 변경 key = (상태, old/new mode, old/new blob, 경로)의 해시. 삭제·rename·mode·바이너리·다시 바뀐 파일이 한 규칙이고, 안 바뀐 파일은 앞 회차에 본 것으로 남습니다.
 - 같은 key의 **모든 쪽**을 출력해야 본 것입니다. **orchestrator가 부를 때만** 기록합니다.
-- 목록에 나온 것으로 본 것: 바이너리, mode만 변경, 내용이 같은 rename.
-- 제외 패턴 파일은 목록에 `제외`로 보이고 PASS를 막지 않습니다. 기본은 위 `DEFAULT_IGNORE` + 탭의 `unattended_policy.review_ignore`(glob 목록, `/`가 없으면 파일 이름과 비교)이고 시작 때 `review.json.ignore`에 고정합니다. `*.min.js`/`css`와 임의의 `*.lock`은 직접 쓴 파일일 수 있어 넣지 않습니다.
+- 목록에 나온 것으로 본 것: 바이너리, mode만 변경, 내용이 같은 rename. 바이너리 판정(§2.1)의 **예외:** 소스·설정·문서 파일은 NUL이 있어도 바이너리로 보지 않습니다. 확장자(`SOURCE_EXTS`), 확장자 없는 이름(`Dockerfile`, `Makefile`, `.env` 등, `SOURCE_NAMES`), `#!`로 시작하는 내용 중 하나가 old/new 경로나 blob 어느 쪽에든 해당하면 읽어야 합니다. 목록은 `snapshot.py` 한 곳에 있습니다.
+- 제외 패턴 파일은 목록에 `제외`로 보이고 PASS를 막지 않습니다. 기본은 위 `DEFAULT_IGNORE` + 탭의 `unattended_policy.review_ignore`(glob 목록, `/`가 없으면 파일 이름과 비교)이고 시작 때 `review.json.ignore`에 고정합니다. `*.min.js`/`css`와 임의의 `*.lock`은 직접 쓴 파일일 수 있어 넣지 않습니다. 도구 상태 폴더 `.omc/`·`.omo/`는 도구 호출마다 바뀌어 읽어도 다시 안 본 것이 되므로 기본 제외입니다(`my.omc/` 같은 이름은 아님). rename은 옛 경로와 새 경로가 모두 제외여야 `제외`입니다.
 - 변경 0건이면 PASS 허용, 목록·안내·summary에 `변경 없음 (gitignore된 파일은 보이지 않습니다)`.
 
 ### 2.3 명령
@@ -303,6 +313,7 @@ r0007 변경 4건 (안 본 것 2건) — 기준: loop 시작 시점
 
 - 쪽 크기 300줄 또는 12,000바이트 중 먼저(0단계 실측: claude·opencode는 이 크기가 잘리지 않음. agy는 미확인).
 - 오류: `'{파일}'은 {run}의 변경 목록에 없습니다`, `쪽 {N}이 없습니다 (전체 {T}쪽)`.
+- `since`는 비교한 판정 회차에 기록합니다. `reads`는 지금 회차 기록이 열려 있을 때만 올립니다. 그때 바이너리였던 파일은 본 것이 아니고, 그때 base와 같았던 파일은 안 본 것이 없었으므로 셉니다.
 - `--since-last`: `rounds`에서 orch의 마지막 판정 `tree`와 지금 tree의 그 파일 차이를 냅니다. **그때의 변경(base→그 tree)을 이미 다 봤던 파일만**, 차이의 모든 쪽을 읽으면 지금 key의 **모든 쪽**을 본 것으로 표시합니다(지금 본문의 쪽수 T로 `mark_seen(seen, 지금 key, n, T)`를 n=1..T. 이 표시는 `reads`에 더하지 않습니다). 아니면 첫 줄에 `이전에 다 보지 않은 파일이라 '본 것'으로 치지 않습니다`. 이전 판정이 없으면 `지난 orchestrator 판정이 없습니다`.
 
 ## 3. 검토 대기: 새 run 상태를 만들지 않는다
@@ -311,6 +322,7 @@ r0007 변경 4건 (안 본 것 2건) — 기준: loop 시작 시점
 
 ### 3.1 Runner
 
+- 구현에서 더한 것: `review.json`에 단계 `prompt`와 `task_path`를 둡니다(`run.json`은 믿지 않음). 안내의 결과 파일 경로도 hctrl이 계산합니다. 회차는 `review.json`의 마지막 회차보다 뒤로 가지 않고, `current`는 검토 단계를 넘지 못합니다. PASS 기록 없이 `run.json`이 `done`이면 `wait`는 끝난 것으로 보지 않습니다. 재지시의 60초는 마지막 안내(`told_at`) 뒤부터도 다시 셉니다(백그라운드 `wait`가 먼저 안내한 경우). `mark_told(project, rid)`의 이름은 `mark_run_told`, `runner.wait`에는 `on_review`만 더했습니다. `fail` 판정 때 스냅샷이 실패해도 판정은 저장합니다.
 - `_run_step`: 이 step이 `review.json.step`이면 `_review_step(step)`으로 갑니다. `_agent_step`을 타지 않고 **orchestrator 잠금을 잡지 않습니다**. 시작할 때 `orch_job_span(..., start=False)`, `finally`에서 `start=True`(검토 시간은 orchestrator의 작업 시간. `runner.py:1841`).
 - `_review_step`: `review.open_round`(그 회차 기록이 없으면 `strikes=0`, `reads=0`, `told_at=None`으로 만들고, **이미 열린 회차는 그대로 둠**. 초기화는 사용자의 `resume`만 함, §3.4) → 스냅샷(실패하면 blocked) → `await_verdict` → `ok`면 `_judge`로.
 - `_execute`(`runner.py:1848~`): 검토 단계는 `step["status"] == "ok"`를 믿는 지름길(1871)과 `_settle_after_interrupt` 경로(1881)를 타지 않고 항상 `_run_step` → `_review_step`(판정이 저장돼 있으면 바로 반환).
@@ -481,7 +493,7 @@ loop flow(`fail_to`가 있는 flow)의 orchestrator 단계는 아래를 모두 �
 | `max_retries`·`on_fail` 없음 | `orchestrator 검토 단계에는 {키}를 쓸 수 없습니다` |
 | `fail_to`가 앞의 **작업** agent | 지금의 `fail_target` 검사 + orchestrator 이름 거부 |
 
-`flows.*.tab`이 없으면 다른 단계 멤버의 탭으로 정하고, 정할 수 없으면 오류입니다. 구버전 hctrl은 이 모양의 config를 거부합니다(release note).
+`flows.*.tab`이 없으면 다른 단계 멤버의 탭으로 정하고, 정할 수 없으면 오류입니다(`orchestrator 검토 단계가 있는 flow의 탭을 정할 수 없습니다. tab:을 적으세요`). `fail_to`가 orchestrator면 `fail_to는 작업 agent여야 합니다`. 구버전 hctrl은 이 모양의 config를 거부합니다(release note).
 
 ### 4.2 작업 대상
 
@@ -1040,10 +1052,21 @@ opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
 
 `pytest`, `ruff check`, 실제 herdr에서 dev-team loop를 사람/무인 각 1회: 검토 FAIL → 다음 회차 → PASS, 무인은 승인 → 시작 → 자동 검토까지.
 
+### 2c 실제 claude 확인 (claude 2.1.358, orchestrator sonnet·readonly, 작업 agent haiku·edit)
+
+- 사람 모드: orchestrator가 `task` → `loop --detach` → `wait`(224초, 백그라운드로 넘어간 뒤 exit 4) → `diff` → `verdict`까지 갔습니다. 1회차 FAIL(사용자 `verdict`) → 2회차 → PASS → `done`.
+- 재지시: `wait` 없이 쉬는 orchestrator에게 안내가 들어갔고(간격 60초·15초), 그 안내로 `verdict pass`까지 갔습니다.
+- `stop` → `resume`: 작업 단계와 검토 대기 중 각각 한 번, 실제 worker로 이어졌습니다. 검토 대기 중 `stop`은 orchestrator 창에 키를 보내지 않았습니다.
+- 무인 approve: 승인 없이 시작 거부 → `task --approve` → 시작, orchestrator의 `verdict pass`로 `done` → 두 번째 시작 거부.
+- 고친 것: orchestrator가 `diff`·`cat`을 변수·`;`로 묶어 승인 창이 떠서, 검토 안내와 규칙에 "한 번에 하나씩, 결과 파일은 Read" 를 넣었습니다. 고친 뒤의 run에서는 창이 뜨지 않았습니다.
+
 ## 11. 알려진 한계
 
 - 열람 검사는 출력했는지만 압니다. 제대로 읽었는지, 판단이 맞는지는 모릅니다.
 - orch가 포기 전에 `stop`하고 새 loop를 시작하면 앞 run의 안 본 변경이 검토에서 빠집니다. 사용자가 중단·재시작을 시킨 정상 경우와 구분할 수 없어 막지 않습니다.
+- 새 파일은 `.git/info/exclude`나 전역 gitignore로도 숨길 수 있습니다(`.gitignore` 변경은 목록에 보이지만 이 둘은 보이지 않음).
+- NUL 바이트가 든 파일 중 §2.2의 소스·설정·문서 목록에 없는 것(이미지·데이터, 목록 밖 확장자의 코드)은 본문을 읽지 않아도 통과합니다(목록에는 `(바이너리)`로 보임).
+- `.omc/`·`.omo/` 폴더 안의 파일은 **읽지 않고 지나갈 수 있습니다**(목록에는 `[제외]`). 작업 agent가 거기에 둔 파일도 같습니다. 그 밖의 도구 상태 파일이 gitignore에 없으면 변경으로 보이고, 도구 호출마다 바뀌면 orchestrator가 pass할 수 없습니다. 그런 폴더는 gitignore에 넣고 loop를 새로 시작하거나 `review_ignore`에 넣고 새로 시작합니다(한 번 스냅샷에 잡힌 파일은 나중에 gitignore해도 남음).
 - gitignore된 파일은 스냅샷에 잡히지 않아 `변경 없음`으로 보입니다(문서 폴더가 ignore된 경우 등). `.herdr-flow/work/` 아래 파일(debug의 `repro.md` 포함)도 `hctrl diff`에 나오지 않습니다.
 - 같은 폴더를 쓰는 다른 탭·사용자의 변경이 섞입니다(worktree 권장).
 - submodule과 저장소 안의 git 저장소는 commit id 변화만 보입니다(안의 미커밋 변경은 안 보임). commit이 하나도 없는 안쪽 저장소가 있으면 스냅샷이 실패해 시작이 거부됩니다.

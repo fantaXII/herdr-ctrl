@@ -26,7 +26,7 @@ ORCH_KEYS = {"kind", "model", "fallback_model", "effort", "primary_agent", "goal
 SHELL_KEYS = {"cwd"}
 WORKTREE_KEYS = {"branch", "base"}
 LIMIT_KEYS = {"max_steps_per_ask", "max_minutes_per_ask", "max_retries_per_agent"}
-POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny", "answer_work_timeout", "flood_guard",
+POLICY_KEYS = {"answer_timeout", "max_answers_per_ask", "deny", "answer_work_timeout", "flood_guard", "review_ignore",
                "llm_retry_max", "llm_retry_interval", "llm_error_patterns", "stall_notice", "llm_context_restart"}
 FLOW_KEYS = {"steps", "tab", "rounds"}
 STEP_KEYS = {"agent", "shell", "prompt", "run", "on_fail", "max_retries", "timeout", "fail_to"}
@@ -647,6 +647,12 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     policy["stall_notice"] = t
                 except ValueError as e:
                     c.err(f"{tpath}.unattended_policy.stall_notice", str(e))
+            if "review_ignore" in pol:  # files the orchestrator's review need not read (hctrl diff)
+                d = pol["review_ignore"]
+                if not isinstance(d, list) or not all(isinstance(x, str) and x.strip() for x in d):
+                    c.err(f"{tpath}.unattended_policy.review_ignore", "비어 있지 않은 문자열 목록이어야 합니다")
+                else:
+                    policy["review_ignore"] = list(d)
             if "deny" in pol:
                 d = pol["deny"]
                 if not isinstance(d, list) or not all(isinstance(x, str) and x.strip() for x in d):
@@ -731,8 +737,12 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                     c.err(f"{spath}.agent", f"'{agent}' 없음 (agent: {', '.join(sorted(agent_names)) or '-'})")
                 if not prompt:
                     c.err(f"{spath}.prompt", "agent 단계에는 prompt가 필요합니다")
-                if loop and agent in orch_names:
-                    c.err(f"{spath}.agent", "loop flow(fail_to가 있는 flow)에는 orchestrator 단계를 둘 수 없습니다")
+                if loop and agent in orch_names:  # the review step
+                    if sdata.get("fail_to") is None:
+                        c.err(spath, "loop의 orchestrator 단계는 판정 단계여야 합니다 (fail_to 필요)")
+                    for k in ("max_retries", "on_fail"):
+                        if k in sdata:
+                            c.err(f"{spath}.{k}", f"orchestrator 검토 단계에는 {k}를 쓸 수 없습니다")
             if shell:
                 if shell not in shell_names:
                     c.err(f"{spath}.shell", f"'{shell}' 없음 (shell: {', '.join(sorted(shell_names)) or '-'})")
@@ -757,18 +767,45 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
                 timeout_s = None
             fail_to = c.text(sdata, "fail_to", spath)
             if fail_to is not None:
-                if fail_target(agent_of_step, i, fail_to) is None:
+                if fail_to in orch_names:
+                    c.err(f"{spath}.fail_to", "fail_to는 작업 agent여야 합니다")
+                elif fail_target(agent_of_step, i, fail_to) is None:
                     c.err(f"{spath}.fail_to", f"이 단계보다 앞에 agent '{fail_to}'의 단계가 없습니다")
                 if on_fail == "continue":
                     c.err(f"{spath}.fail_to", "on_fail: continue와 함께 쓸 수 없습니다")
             if i == 0 and "{prev}" in (prompt or run or ""):
                 c.warn(spath, "첫 단계에는 {prev}가 없습니다 (빈 값으로 치환됨)")
             steps.append(Step(i, agent, shell, prompt, run, on_fail, mr, timeout_s, fail_to))
+        if loop:
+            _check_review_step(c, fpath, steps, len(fdata["steps"]), ftab, tabs)
         flows[str(fname)] = Flow(str(fname), steps, ftab.name if ftab else None, rounds)
 
     has_error = any(i.level == "error" for i in c.issues)
     cfg = None if has_error else Config(session=session, tabs=tabs, flows=flows, raw=data)
     return cfg, c.issues
+
+
+def _check_review_step(c, fpath: str, steps: list, count: int, ftab, tabs: list) -> None:
+    """A loop's orchestrator step is its review: the only one, the last one, by the orchestrator of the flow's tab."""
+    orchs = {t.orchestrator.name: t for t in tabs if t.orchestrator}
+    mine = [s for s in steps if s.agent in orchs]
+    if not mine:
+        return
+    if len(mine) > 1:
+        c.err(fpath, "orchestrator 검토 단계는 하나만 둘 수 있습니다")
+    step = mine[-1]
+    spath = f"{fpath}.steps[{step.index}]"
+    if step.index != count - 1:
+        c.err(spath, "orchestrator 검토 단계는 마지막이어야 합니다")
+    if ftab is None:
+        others = {s.agent or s.shell for s in steps if s.agent not in orchs}
+        found = [t for t in tabs if others & {m.name for m in t.members if m.type != "orch"}]
+        if len(found) != 1:
+            c.err(fpath, "orchestrator 검토 단계가 있는 flow의 탭을 정할 수 없습니다. tab:을 적으세요")
+            return
+        ftab = found[0]
+    if orchs[step.agent] is not ftab:
+        c.err(f"{spath}.agent", f"'{step.agent}'는 flow의 탭 '{ftab.name}'의 orchestrator가 아닙니다")
 
 
 def str_keys(data: Any) -> Any:

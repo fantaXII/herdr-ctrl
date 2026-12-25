@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import ctxlimit, llmwait
+from . import ctxlimit, llmwait, review
 from .state import LockBusy, digest
 
 LOOKBACK_S = 600.0  # as orchresume: a conversation that broke longer before the watcher started is the user's to look at
@@ -131,9 +131,13 @@ class CtxGuard:
         try:
             wait_ready_grace(ctx, o.name)
             pb = pending_brief_path(ctx, o.name)
+            waiting = review.pending_reviews(self.project, tab.name)
             prompt = ctxlimit.orch_prompt(texts, ctxlimit.work_files(self.project, tab.name), ctxlimit.job_lines(self.project, o.name),
-                                          ctxlimit.question_lines(self.project, tab.name), ctxlimit.git_status_lines(self.project.root), brief=pb)
+                                          ctxlimit.question_lines(self.project, tab.name), ctxlimit.git_status_lines(self.project.root), brief=pb,
+                                          reviews=[line for _, line in waiting])
             self.h.agent_prompt(o.name, prompt, wait=False)
+            for rid, _ in waiting:
+                review.mark_run_told(self.project, rid)
             if pb:
                 clear_pending_brief(ctx, o.name)
         except Exception as e:  # noqa: BLE001 - the conversation is new but nobody told it what to do
