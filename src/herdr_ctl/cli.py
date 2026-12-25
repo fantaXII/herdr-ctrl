@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto"}
+               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task"}
 
 
 class Fail(Exception):
@@ -971,11 +971,107 @@ def cmd_run(args) -> int:
     check_scope(ctx, actor, targets)
     with loopcmd.start_lock(ctx.project):
         loopcmd.refuse_during_loop(ctx, targets)
+        if actor.kind == "orch":
+            _require_task_approval(ctx, actor, flow, targets)
         enforce(ctx, actor, targets, None)
         rec = create_run(ctx.project, flow, actor=str(actor))
         loopcmd.claim(ctx.project, rec)
         record_orch_job(ctx, actor, rec)
     return _finish(ctx, rec, args.detach)
+
+
+def _require_task_approval(ctx, actor, flow, targets: list[str]) -> None:
+    """A flow without a loop that reads the tab's task.md: unattended it needs the same approval, which stays unused."""
+    from . import approval, loopcmd
+    tab = ctx.cfg.tab(actor.tab)
+    needle = f".herdr-flow/work/{tab.name}/task.md"
+    if not any(needle in (s.prompt or "") for s in flow.steps) or not approval.unattended_now(ctx, tab):
+        return
+    path = loopcmd.task_path(ctx, tab, targets)
+    why = approval.refusal(approval.load(ctx.project, tab.name), str(path), approval.read_text(path) or "", tab.name)
+    if why:
+        raise loopcmd.Refused(why)
+
+
+def _printable(text: str) -> str:
+    """For a terminal: control characters shown, not obeyed (what is approved must be what is seen)."""
+    return "".join(c if c in "\n\t" or c.isprintable() else repr(c)[1:-1] for c in text.replace("\r\n", "\n"))
+
+
+def cmd_task(args) -> int:
+    """hctrl task <탭> [--goal … --done … | --add … | --stdin | --approve] [--flow F]"""
+    from . import approval, loopcmd, taskcmd
+    ctx = load_ctx(args)
+    actor = current_actor(ctx)
+    if args.approve and (actor.kind != "user" or not tty()):
+        raise ScopeError("승인은 사용자가 터미널에서 해야 합니다 (또는 설정 화면의 [작업 승인])")
+    if actor.kind in ("agent", "foreign"):
+        raise ScopeError("작업 agent는 'hctrl task'를 사용할 수 없습니다")
+    tab = ctx.cfg.tab(args.tab)
+    if tab is None:
+        raise Fail(f"탭 '{args.tab}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
+    if actor.kind == "orch" and actor.tab != tab.name:
+        raise ScopeError(f"다른 탭의 task.md는 다룰 수 없습니다: {tab.name}")
+    given = {key: getattr(args, key) for key, _ in taskcmd.SECTIONS if getattr(args, key) is not None}
+    writing = bool(given) or args.add or args.stdin
+    if args.approve and writing:
+        raise Fail("--approve는 다른 옵션과 함께 쓸 수 없습니다 (--flow만)")
+    if args.stdin and (given or args.add):
+        raise Fail("--stdin은 값 옵션, --add와 함께 쓸 수 없습니다")
+    path = taskcmd.resolve_path(ctx, tab, args.flow)
+    if writing:
+        _write_task(ctx, actor, tab, path, given, args)
+    text = approval.read_text(path)
+    if text is None:
+        if args.approve:
+            raise Fail(f"승인할 task.md가 없습니다: {path}")
+        print(f"task.md가 없습니다: {path}")
+        return 0
+    state = approval.STATE_LABELS[approval.state(ctx.project, tab.name, str(path), text)]
+    print(f"{'저장했습니다' if writing else 'task.md'}: {path}\n작업 승인: {state}\n\n{_printable(text)}")
+    if args.approve:
+        if not loopcmd.has_done_criteria(text):
+            raise Fail("`완료 기준` 제목과 그 내용이 없어 승인하지 않습니다")
+        if _ask("이 내용을 승인할까요? [y/N] > ") not in ("y", "yes"):
+            print("승인하지 않았습니다")
+            return 1
+        with loopcmd.start_lock(ctx.project):
+            approval.approve(ctx.project, tab.name, str(path), text)  # the text that was shown, not read again
+        print("승인했습니다. orchestrator가 무인 중에 이 내용으로 한 번 시작할 수 있습니다.")
+    return 0
+
+
+def _write_task(ctx, actor, tab, path, given: dict, args) -> None:
+    from . import loopcmd, taskcmd
+    orch = tab.orchestrator
+    if args.stdin and actor.kind == "orch" and orch.kind not in taskcmd.STDIN_ORCH_KINDS:
+        raise ScopeError(f"{orch.kind} orchestrator는 --stdin을 쓸 수 없습니다. --goal / --done으로 저장하세요")
+    if args.add:
+        if "goal" in given:
+            raise Fail("--goal은 --add와 함께 쓸 수 없습니다")
+        if not given:
+            raise Fail("덧붙일 내용이 없습니다 (--scope, --done, --ref, --decision, --rejected, --note)")
+    elif not args.stdin:
+        if not given.get("goal") or not given.get("done"):
+            raise Fail("--goal과 --done이 필요합니다 (덧붙이려면 --add)")
+        if len(given["goal"]) > 1:
+            raise Fail("--goal은 한 번만 씁니다")
+    values = {key: [taskcmd.clean(v, f"--{key}") for v in vs] for key, vs in given.items()}
+    stdin = sys.stdin.read() if args.stdin else ""  # before the lock: every start waits for it
+    with loopcmd.start_lock(ctx.project):
+        loopcmd.refuse_loop_in_tab(ctx, tab.name)
+        if args.stdin:
+            text = stdin
+            if not loopcmd.has_done_criteria(text):
+                raise Fail("`완료 기준` 제목과 그 내용이 없습니다")
+        elif args.add:
+            old = taskcmd.read_raw(path)
+            if old is None:
+                raise Fail(f"덧붙일 task.md가 없습니다: {path}")
+            text = taskcmd.append(old, {title: values[key] for key, title in taskcmd.SECTIONS if key in values})
+        else:
+            text = taskcmd.render(values.pop("goal")[0], **values)
+        taskcmd.save(path, text)
 
 
 def cmd_send(args) -> int:
@@ -1125,7 +1221,20 @@ def cmd_auto(args) -> int:
     ua.auto_on(ctx, tab, str(actor), words[1], for_text=args.for_, answers=args.answers, steps=args.steps,
                flood_guard=not args.no_flood_guard, actor_kind=actor.kind)
     print("\n".join(["무인 모드를 켰습니다."] + ua.status_lines(ctx, tab)))
+    if actor.kind == "user":
+        print(_approval_line(ctx, tab))
     return 0
+
+
+def _approval_line(ctx, tab) -> str:
+    """Told at `auto on`; nothing is approved by it."""
+    from . import approval, taskcmd
+    try:
+        path = taskcmd.resolve_path(ctx, tab)
+        state = approval.STATE_LABELS[approval.state(ctx.project, tab.name, str(path), approval.read_text(path))]
+    except (ValueError, RuntimeError, OSError):
+        state = f"확인: hctrl task {tab.name} --flow <이름>"
+    return f"작업 승인(task.md): {state}"
 
 
 def cmd_agy_hook(args) -> int:
@@ -1613,6 +1722,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run", dest="test_cmd", help="add: 판정 쉘의 테스트 명령")
     s.add_argument("--rounds", type=int, help="add: 최대 회차 (기본 3)")
     s.add_argument("--name", help="add: flow 이름 (기본 <탭>-loop)")
+    s = sub.add_parser("task", help="탭의 task.md 쓰기·보기·승인: task <탭> --goal '…' --done '…'")
+    s.add_argument("tab")
+    for name, text in (("goal", "목표 (한 번)"), ("scope", "범위"), ("done", "완료 기준"), ("ref", "참고 문서 경로"),
+                       ("decision", "결정"), ("rejected", "버린 안"), ("note", "메모")):
+        s.add_argument(f"--{name}", action="append", help=text)
+    s.add_argument("--add", action="store_true", help="기존 task.md의 절에 덧붙이기")
+    s.add_argument("--stdin", action="store_true", help="markdown 전체를 표준 입력으로 받아 저장")
+    s.add_argument("--approve", action="store_true", help="무인 시작 승인 (사용자가 터미널에서)")
+    s.add_argument("--flow", help="flow마다 task.md 경로가 다를 때")
     s = sub.add_parser("send", help="agent 하나에 지시")
     s.add_argument("agent")
     s.add_argument("text")
@@ -1694,7 +1812,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
             "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
-            "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto}
+            "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task}
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)

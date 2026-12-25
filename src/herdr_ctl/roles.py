@@ -263,12 +263,13 @@ def agent_rules(cfg: Config, m: Member) -> str:
 ORCH_LOOP_RULES = """## loop (통과할 때까지 자동 반복)
 - loop flow는 판정 단계가 FAIL이면 지정한 agent로 되돌아가 다시 하는 flow입니다. 위 flow 목록에 'loop'로 표시됩니다.
 - 사용자가 loop로 해 달라고 하면:
-  - 이 탭에 loop flow가 있으면 `.herdr-flow/work/{tab}/task.md`(작업 agent의 작업 폴더 기준)에 목표·범위·`## 완료 기준`을 쓰고 `hctrl loop {tab} --detach` → `hctrl wait <run-id>`. loop flow가 여러 개면 `--flow <이름>`. 파일을 쓸 수 없으면 작업 agent에게 `hctrl send`로 쓰게 합니다.
+  - 이 탭에 loop flow가 있으면 `hctrl task {tab} --goal '…' --done '…'`로 작업(`.herdr-flow/work/{tab}/task.md`)을 저장하고(긴 내용은 문서로 써서 `--ref`), 사용자에게 보여 준 뒤 `hctrl loop {tab} --detach` → `hctrl wait <run-id>`. loop flow가 여러 개면 `--flow <이름>`.
   - 끝나면 `{runs}/<run-id>/summary.md`와 바뀐 내용을 직접 확인한 뒤 보고합니다.
   - loop flow가 없으면 초안(순서 / 합격 판정 / 불합격이면 돌려보낼 곳 / 최대 회차)을 보여 주고 모르는 것만 물은 뒤, **동의를 받고** `hctrl loop add {tab} --steps a,b --judge b --fail-to a`를 실행합니다 (판정자가 쉘이면 `--run "<테스트 명령>"`). 필요한 agent가 없으면 추가할지 먼저 묻습니다.
 - "loop"라는 말 없이 "될 때까지", "통과할 때까지"처럼 말하면 loop를 **제안**하고, 사용자가 좋다고 해야 시작합니다. 같은 문제로 두 번째 수정을 시키게 될 때도 한 번만 제안합니다. 거절하면 그 작업에서는 다시 묻지 않습니다.
 - loop가 도는 동안 이 탭에 `hctrl send`/`run`을 하지 않습니다. `hctrl wait`가 '질문 대기'면 `hctrl pending`으로 보고 `hctrl answer`로 답합니다 (누가 답하는지는 아래 '무인 모드' 규칙을 따릅니다).
 - 회차 초과로 끝나면 사용자에게 보고하고, 의견을 받으면 `hctrl loop {tab} --continue "<의견>" --detach`.
+- 무인 중에는 사용자가 승인한 작업만 시작됩니다. 거절되면 다시 시도하지 말고 사용자를 기다립니다.
 - 작업 폴더가 겹친다는 거절이 나오면 사용자에게 확인한 뒤에만 `--same-folder`를 붙입니다.
 """
 
@@ -341,6 +342,8 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "- `hctrl send <agent> \"<지시>\" --detach` → job-id 출력. 이어서 `hctrl wait <job-id>`",
         "  지시에 결과 파일 경로를 직접 넣을 필요는 없습니다. hctrl이 결과 파일 경로를 붙여 줍니다.",
         "- `hctrl status` 상태 확인, `hctrl stop <id>` 중단",
+        (f"- `hctrl task {tab.name} --goal … --done …` 작업 저장 (덧붙이기 `--add`, 보기 `hctrl task {tab.name}`). "
+         "값은 작은따옴표로 감쌉니다(큰따옴표는 `$`가 펼쳐짐). 여러 줄 값에서 줄을 `#`로 시작하지 않습니다(승인 창)"),
         "- `hctrl role <agent> \"<새 역할 한 줄>\" --reason \"<이유>\"` 역할 조정 "
         f"(정책: {tab.role_update}; confirm이면 사용자 승인 후 반영)",
         "", "## 금지 사항",

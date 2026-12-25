@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from . import approval
 from .config import Config, Flow, TabCfg, fail_target
 from .orchestrator import Actor, check_scope, enforce, record_orch_job
 from .runner import (
@@ -91,6 +92,13 @@ def refuse_busy_tab(ctx: Ctx, tab: str, own: str | None = None) -> None:
     """A loop needs its tab to itself: no other run of any kind."""
     for r in list_runs(ctx.project):
         if r["id"] != own and active(r) and tab in run_tabs(ctx.cfg, r):
+            raise Refused(_busy_text(r, tab))
+
+
+def refuse_loop_in_tab(ctx: Ctx, tab: str) -> None:
+    """task.md must not change under a running loop of the tab."""
+    for r in list_runs(ctx.project):
+        if "round" in r and active(r) and tab in run_tabs(ctx.cfg, r):
             raise Refused(_busy_text(r, tab))
 
 
@@ -250,12 +258,17 @@ def start(ctx: Ctx, actor: Actor, flow: Flow, same_folder: bool = False,
     with start_lock(ctx.project):
         refuse_busy_tab(ctx, tab.name)
         _recheck_folder(ctx, tab, same_folder, accepted)
+        approved = actor.kind == "orch" and approval.unattended_now(ctx, tab)
+        if approved and (why := approval.refusal(approval.load(ctx.project, tab.name), str(path), task, tab.name)):
+            raise Refused(why)  # before enforce: a refusal uses no budget
         enforce(ctx, actor, targets, None)
         rec = create_run(ctx.project, flow, actor=str(actor), tab=tab.name, baseline=True)
         (run_dir(ctx.project, rec["id"]) / "task.md").write_text(task)
         rec["task"] = {"path": str(path), "copy": "task.md"}
         claim(ctx.project, rec)
         record_orch_job(ctx, actor, rec)
+        if approved:
+            approval.consume(ctx.project, tab.name, rec["id"])  # last: a start that failed keeps the approval
     return rec
 
 
@@ -323,6 +336,8 @@ def continue_loop(ctx: Ctx, actor: Actor, tab: TabCfg, opinion: str, same_folder
         _check_members(ctx, tab, rec)
         refuse_busy_tab(ctx, tab.name)
         _recheck_folder(ctx, tab, same_folder, accepted)
+        if actor.kind == "orch" and approval.unattended_now(ctx, tab):
+            raise Refused("무인 중에는 --continue를 할 수 없습니다. 사용자를 기다리세요")
         enforce(ctx, actor, targets_of(rec), None)
         _add_rounds(ctx, actor, rec, opinion, path, task)
         record_orch_job(ctx, actor, rec)

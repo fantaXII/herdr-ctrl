@@ -606,6 +606,8 @@ class UIServer:
                 return self.apply_changes(project, body)
             if rest == ["tabs"] and method == "GET":
                 return self.tab_status(project)
+            if len(rest) == 3 and rest[0] == "tab" and rest[2] == "task" and method == "GET":
+                return self.tab_task(project, rest[1], (body or {}).get("flow"))
             if len(rest) == 3 and rest[0] == "tab" and method == "POST":
                 return self.tab_action(project, rest[1], rest[2], body or {})
             if len(rest) == 2 and rest[0] == "role":
@@ -1076,6 +1078,41 @@ class UIServer:
             raise ApiError(409, "저장된 설정에 오류가 있습니다 (먼저 고쳐서 저장하세요)")
         return Ctx(project, cfg, self.herdr(cfg.session), State(project))
 
+    def _task_of(self, ctx, t, flow) -> tuple[Path, str | None]:
+        from . import approval, taskcmd
+        try:
+            path = taskcmd.resolve_path(ctx, t, str(flow) if flow else None)
+        except (ValueError, RuntimeError) as e:
+            raise ApiError(409, str(e)) from e
+        return path, approval.read_text(path)
+
+    def tab_task(self, project: Project, tab: str, flow=None) -> dict:
+        """The tab's task.md as the page shows it before [작업 승인]."""
+        from . import approval
+        ctx = self._tab_ctx(project)
+        t = ctx.cfg.tab(tab)
+        if t is None:
+            raise ApiError(404, f"탭 '{tab}'이 저장된 설정에 없습니다")
+        path, text = self._task_of(ctx, t, flow)
+        state = approval.STATE_LABELS[approval.state(project, t.name, str(path), text)]
+        return {"path": str(path), "text": text, "sha256": None if text is None else approval.task_sha(text),
+                "state": state}
+
+    def approve_task(self, ctx, t, body: dict) -> dict:
+        """Approval by the user of the text the page showed (its sha256)."""
+        from . import approval, loopcmd
+        try:
+            with loopcmd.start_lock(ctx.project):
+                path, text = self._task_of(ctx, t, body.get("flow"))
+                if text is None or approval.task_sha(text) != body.get("sha256"):
+                    raise ApiError(409, "화면을 연 뒤 task.md가 바뀌었습니다")
+                if not loopcmd.has_done_criteria(text):
+                    raise ApiError(409, "`완료 기준` 제목과 그 내용이 없어 승인하지 않습니다")
+                approval.approve(ctx.project, t.name, str(path), text)
+        except LockBusy as e:
+            raise ApiError(409, str(e)) from e
+        return {"ok": True, "lines": ["작업을 승인했습니다"]}
+
     def tab_action(self, project: Project, tab: str, action: str, body: dict) -> dict:
         from . import tabops as T
         ctx = self._tab_ctx(project)
@@ -1084,6 +1121,8 @@ class UIServer:
             raise ApiError(404, f"탭 '{tab}'이 저장된 설정에 없습니다")
         if action in ("auto-on", "auto-off"):
             return self.tab_auto(project, ctx, t, action, body)
+        if action == "task-approve":
+            return self.approve_task(ctx, t, body)
         worktree = body.get("worktree") or "keep"
         if worktree not in ("keep", "remove", "force"):
             raise ApiError(400, "worktree는 keep/remove/force 중 하나")

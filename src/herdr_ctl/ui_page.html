@@ -2705,7 +2705,7 @@ function renderTabView(tname, t) {
     desc("저장하면 herdr에 이렇게 배치됩니다."), renderPreview(tname, t),
     h("p", { class: "legend", style: "margin-top:4px" }, h("span", { class: "dot orch" }), " orchestrator  ",
       h("span", { class: "dot agent" }), " agent  ", h("span", { class: "dot shell" }), " 쉘"));
-  return h("div", {}, title, liveCard(tname, t), autoCard(tname, t), issueList("tabs." + tname), quickSetup(tname, t), h("div", { class: "cols" }, left, h("div", {}, right)),
+  return h("div", {}, title, liveCard(tname, t), autoCard(tname, t), taskCard(tname, t), issueList("tabs." + tname), quickSetup(tname, t), h("div", { class: "cols" }, left, h("div", {}, right)),
     tabSteps(tname));
 }
 
@@ -3445,6 +3445,33 @@ function autoCard(tname, t) {
       h("button", { class: "primary", disabled: !!(a && a.bypass), onclick: () => autoDialog(tname) }, on ? "다시 켜기…" : "켜기…"),
       on ? h("button", { class: "danger", onclick: () => autoOff(tname) }, "끄기") : null));
 }
+// ----------------------------------------------------- the tab's task.md and the user's approval (= `hctrl task --approve`)
+async function taskDialog(tname, flow) {
+  let t;
+  try { t = await api("GET", "/api/project/" + encodeURIComponent(S.project) + "/tab/" + encodeURIComponent(tname) + "/task" + (flow ? "?flow=" + encodeURIComponent(flow) : "")); }
+  catch (e) { t = { error: e.message }; }
+  const flows = Object.entries(S.saved.flows || {}).filter(([, f]) => f && (f.steps || []).some((s) => s.fail_to))
+    .map(([n]) => n).filter((n) => tabFlowNames(S.saved, tname).includes(n));
+  const pick = flows.length > 1 ? h("p", { class: "row small" }, "flow", h("select", { "aria-label": "flow", onchange: (e) => taskDialog(tname, e.target.value) },
+    [["", "(자동)"]].concat(flows.map((n) => [n, n])).map(([v, l]) => h("option", { value: v, selected: v === (flow || "") }, l)))) : null;
+  const go = t.text == null ? null : h("button", { class: "primary", onclick: async (e) => {
+    e.target.disabled = true;
+    try { await tabOp(tname, "task-approve", { sha256: t.sha256, flow: flow || null }); $("tabOpDialog").close(); toast("작업을 승인했습니다"); }
+    catch (err) { toast(err.message); e.target.disabled = false; }
+  } }, "작업 승인");
+  opDialog("탭 '" + tname + "' 작업 (task.md)", h("div", {}, pick,
+    t.error ? h("p", { class: "warnbox small" }, t.error)
+      : [h("p", { class: "small muted" }, t.path, " · 승인: " + t.state),
+        t.text == null ? h("p", { class: "small" }, "task.md가 없습니다. hctrl task " + tname + " --goal '…' --done '…'로 만듭니다.")
+          : h("pre", { class: "small", style: "white-space:pre-wrap;max-height:50vh;overflow:auto" }, t.text)],
+    h("p", { class: "small muted" }, "승인은 위에 보이는 내용에만 적용됩니다. 무인 중 orchestrator가 이 내용으로 한 번 시작할 수 있습니다.")), go);
+}
+function taskCard(tname, t) {
+  if (!S.exists || !hasOrch(t) || t.closed === true || !(S.saved && S.saved.tabs && S.saved.tabs[tname])) return null;
+  return h("div", { class: "card k base livecard" }, h("h3", {}, "작업 (task.md)"),
+    h("p", { class: "row", style: "margin-bottom:0" }, h("button", { onclick: () => taskDialog(tname) }, "작업 보기·승인")));
+}
+
 function opDialog(title, body, buttons) {
   $("tabOpBody").replaceChildren(h("div", {}, h("h3", { style: "margin-top:0" }, title), body,
     h("p", { class: "row", style: "justify-content:flex-end;margin-bottom:0" }, h("button", { onclick: () => $("tabOpDialog").close() }, "취소"), buttons)));

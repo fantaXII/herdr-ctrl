@@ -224,6 +224,7 @@ projects:
 hctrl projA      # 어디서든 이름으로 열기
 hctrl --list     # 등록된 프로젝트와 세션 상태
 hctrl loop X     # 탭 X의 loop 실행 (4.2)
+hctrl task X     # 탭 X의 task.md 보기 (4.2, 승인은 6장)
 ```
 
 - 등록되지 않은 폴더(또는 설정이 없는 프로젝트)에서 실행하면 **브라우저 설정 화면(런처)**이 뜹니다. 거기서 프로젝트를 추가하고 설정한 뒤 [세션 열기]나 [<프로젝트 이름> 열기]를 누르면, `hctrl`을 실행한 **같은 터미널**에서 그 프로젝트 세션이 열립니다. 자세한 내용은 [1.1 설정 화면](#11-설정-화면-hctrl-ui)을 보세요. 섞여 있는 default 세션으로 대신 열지 않습니다.
@@ -766,7 +767,7 @@ hctrl loop add X --steps x1 --judge xbuild --fail-to x1 --run "python -m pytest 
 hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop를 의견과 함께 더 돌리기
 ```
 
-- 시작하기 전에 `.herdr-flow/work/<탭>/task.md`에 `## 완료 기준`이 있어야 합니다(worktree 탭이면 그 worktree 아래). 판정자는 이것을 기준으로 봅니다.
+- 시작하기 전에 `.herdr-flow/work/<탭>/task.md`에 `## 완료 기준`이 있어야 합니다(worktree 탭이면 그 worktree 아래). 판정자는 이것을 기준으로 봅니다. 직접 써도 되고 아래 `hctrl task`로 써도 됩니다.
 - `loop add`는 터미널에서 빠진 것을 번호로 묻고 초안을 보여 줍니다. 터미널이 아니면 `--steps`, `--judge`, `--fail-to`(쉘 판정이면 `--run`도)를 모두 줘야 합니다. `config.yaml`을 새로 쓰므로 직접 적어 둔 주석은 사라집니다. 만든 지시문은 고쳐 써도 됩니다.
 - **판정**: agent는 결과 파일 마지막 줄에 `판정: PASS` 또는 `판정: FAIL`을 씁니다(안내는 hctrl이 지시에 붙입니다). 줄이 없으면 한 번 더 묻고, 그래도 없으면 FAIL입니다. 쉘은 exit code로 판정합니다.
 - **기준선**: 쉘 판정이면 시작할 때 명령을 한 번 실행해 둡니다. 원래 실패하던 테스트가 있으면, 명령에 `{junit}`을 넣은 경우에만 "새로 생긴 실패"를 가려 판정합니다. 수집 오류가 있거나 실패 목록을 읽을 수 없으면 시작하지 않고 알려 줍니다.
@@ -774,6 +775,19 @@ hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop�
 - **동시 실행**: 한 탭에서는 loop가 도는 동안 그 탭의 `send`/`run`을 거부합니다. 다른 탭은 동시에 돌 수 있지만 작업 폴더가 겹치면 확인을 묻습니다(`--same-folder`). 겹치지 않게 하려면 `worktree`를 쓰세요.
 - 끝나면 `.herdr-flow/runs/<run-id>/summary.md`에 종료 사유와 회차별 판정이 남습니다. 진행 상황은 `hctrl status`에 `2/3회차 · 지난 판정: x2 FAIL · 지금: x1 진행 중`처럼 보입니다.
 - loop 전체가 orchestrator의 지시 1회로 셉니다.
+
+### 작업 적기: `hctrl task`
+
+```bash
+hctrl task X --goal 'status에 회차 표시' --done 'pytest 통과' --scope 'status 출력만'
+hctrl task X --add --done 'ruff 통과' --note '문구는 그대로'   # 기존 절에 덧붙이기
+hctrl task X                                              # 내용, 경로, 승인 상태
+hctrl task X --stdin < task.md                            # markdown 그대로 저장 (`완료 기준` 필요)
+```
+
+- `--goal`(한 번)과 `--done`이 필수이고 `--scope`, `--done`, `--ref <경로>`, `--decision`, `--rejected`, `--note`는 여러 번 쓸 수 있습니다. 값은 모두 목록 항목(`- `)이 되고 줄바꿈은 공백이 됩니다. 값은 작은따옴표로 감싸세요(큰따옴표 안의 `$`는 셸이 펼칩니다).
+- `--add` 없이 쓰면 파일을 **덮어씁니다.** `--add`는 직접 고친 내용을 그대로 두고 절 끝에만 더합니다. 파일은 16,000바이트까지이고, 긴 내용은 문서로 써서 `--ref`로 연결합니다.
+- 사용자와 그 탭의 orchestrator만 쓸 수 있고(`--stdin`은 사용자와 claude·opencode orchestrator), 그 탭의 loop가 도는 동안에는 바꿀 수 없습니다. 탭의 loop flow마다 경로가 다르면 `--flow <이름>`을 붙입니다.
 
 ## 5. 멈췄을 때
 
@@ -835,12 +849,28 @@ hctrl auto off                               # 끄고 무인 구간 요약을 �
 - 구간이 끝나면(시간, 횟수, 폭주, `auto off`) 모드는 off가 되고, 대기 중이던 권한·선택 질문은 사용자에게 넘어갑니다. 텍스트 질문은 계속 대기하며 `hctrl answer` + `hctrl resume`으로 이어갑니다. 끝날 때 진행 중이던 작업 agent의 단계는 끊지 않습니다.
 - **누가 켤 수 있나**: 사용자(터미널, UI)는 언제든 켜고 끕니다. orchestrator는 자기 탭에서 켜고 끌 수 있고, 작업 agent는 쓸 수 없습니다. 단, orchestrator의 권한이 **bypass**이면 누구도 켤 수 없고, **auto**이면 orchestrator 창에서는 켤 수 없습니다(UI나 터미널에서 켜세요).
 - **orchestrator 창에서**: `/hctrl:auto`를 입력합니다. 모드(answer/approve)와 끝나는 기준(1시간 추천/3시간/6시간/직접 입력)을 한 번에 묻고, 인자를 주면 묻지 않습니다(예: `/hctrl:auto approve 6h`, `/hctrl:auto answer 답변 50회 지시 40회`). `hctrl auto on`을 실행하면 **화면에 확인창**이 뜨고, 사용자가 허용해야 켜집니다(`permissions.ask` 규칙, 모든 권한 모드에서 동작). 이 명령은 모델이 스스로 호출할 수 없습니다. orchestrator에게 "무인 모드로 해줘"라고 하면 직접 켜지 않고 `/hctrl:auto`를 안내합니다. "꺼줘"는 `hctrl auto off`를 실행하고 요약을 보고합니다.
+- **무인에서 일을 시작하려면 작업 승인이 필요합니다.** 아래 [작업 승인](#작업-승인-무인에서-loop를-시작할-때)을 보세요.
 - **UI**: 탭 화면의 "무인 모드" 카드에서 현재 상태(모드, 남은 시간·횟수, 폭주 감지, 대기 질문, 진행 신호)를 보고 [켜기…]/[끄기]를 누릅니다. 켜기 폼은 모드와 끝나는 기준(시간 또는 횟수)을 고릅니다. 설정 화면의 "시작 기본 모드"를 저장하면 런타임 모드에 바로 반영됩니다(`hctrl auto`로 정한 구간이나 `auto off` 뒤에는 덮어쓰지 않습니다).
 - **켜져 있는지 보는 곳**:
   - **herdr 탭 제목**: orchestrator가 있는 탭(`-build` 등 다른 탭 제외) 제목 뒤에 ` [무인 approve]` 또는 ` [무인 answer]`가 붙고, 꺼지면 사라집니다. 남은 시간은 넣지 않습니다(제목이 자주 바뀌지 않게). `hctrl auto on/off`와 UI는 즉시 바꾸고, 시간·횟수·폭주로 자동 종료될 때는 `_hc`의 watch가 30초 안에 맞춥니다. 이 꼬리표는 설정의 탭 제목(`title`)에 들어가지 않으며, herdr에서 제목을 직접 바꿔도 중복되지 않습니다. herdr를 쓸 수 없거나 탭이 닫혀 있으면 조용히 넘어갑니다.
   - **`hctrl status`**: 탭 줄에 `[dev-team3] 무인 approve · 남은 42분`(횟수 기준이면 `남은 답변 12 · 지시 8`)이 붙습니다. off이면 아무것도 붙지 않습니다.
   - **herdr 알림**: 켤 때 `hctrl: dev-team3 무인 모드 켜짐 (approve, 1시간)`, 꺼질 때 `hctrl: dev-team3 무인 모드 꺼짐 (사유)` + "요약: hctrl auto off"가 옵니다(자동 종료 포함).
 - 끌 때 나오는 **구간 요약**: orchestrator가 답한 질문(허용/거절 목록), 사용자에게 넘긴 요청과 사유, 시간 초과로 넘어간 질문, 아직 대기 중인 질문, LLM 오류 자동 재개, 멈춤 의심 알림, 진행 중인 run.
+
+### 작업 승인 (무인에서 loop를 시작할 때)
+
+자리를 비운 동안 orchestrator가 **스스로 정한 일**을 시작하지 못하게, 무인 중의 `hctrl loop`(과 `.herdr-flow/work/<탭>/task.md`를 읽는 flow의 `hctrl run`)는 사용자가 그 `task.md`를 승인해야 시작합니다. 사용자가 직접 시작할 때는 필요 없습니다.
+
+```bash
+hctrl task X --approve      # 내용을 보여 주고 y/N (사용자가 터미널에서만)
+```
+
+- UI: 탭 화면의 "작업 (task.md)" 카드 → [작업 보기·승인] → [작업 승인].
+- 승인은 **보여 준 그 내용**에만 적용됩니다. 내용이나 경로가 바뀌면 다시 승인해야 합니다.
+- loop 하나를 시작하면 승인을 씁니다(다시 시작하려면 다시 승인). loop가 아닌 flow는 승인을 확인만 합니다. `resume`은 승인 없이 됩니다. 무인 중 orchestrator의 `--continue`는 거부됩니다.
+- "무인"에는 지금 켜진 무인 모드(시작 기본 모드 포함)뿐 아니라, **무인 구간이 끝난 뒤 사용자가 아직 orchestrator에게 말하지 않은 상태**도 들어갑니다(orchestrator 창에 직접 입력하거나 `hctrl ask`).
+- `hctrl auto on`은 승인 상태(`승인됨`/`없음`/`이미 씀`/`바뀜`)를 알려 줄 뿐 승인하지 않습니다.
+- 이전 버전에서 무인 중 orchestrator가 loop를 시작하게 쓰던 경우, 이제는 승인이 필요합니다.
 
 ### 사용 예
 

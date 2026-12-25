@@ -12,11 +12,12 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
+from . import approval
 from .config import TAB_RE, CONTROL_TAB, check_file, orch_name
 from .herdr import READY_STATES, HerdrError, agent_status
 from .project import FLOW_DIR
 from .roles import _record, role_file
-from .state import State, config_lock, lock_holder, same_process_alive
+from .state import State, config_lock, lock_holder, same_process_alive, write_json
 from .templates import fix_flow_paths, tab_flows, work_path_fix
 from .up import Ctx, member_cwd
 
@@ -110,6 +111,20 @@ def _move(src: Path, dst: Path) -> None:
     src.rename(dst)
 
 
+def _move_approval(p, old: str, new: str) -> None:
+    """approvals/<tab>.json follows the tab, and its path follows the work folder. One left by a deleted tab of the new
+    name is dropped."""
+    src, dst = approval.path_for(p, old), approval.path_for(p, new)
+    rec = approval.load(p, old)
+    if src != dst:
+        dst.unlink(missing_ok=True)
+    if rec:
+        path = str(rec.get("path") or "").replace(f"/{FLOW_DIR}/work/{old}/", f"/{FLOW_DIR}/work/{new}/")
+        write_json(dst, {**rec, "path": path})
+        if src != dst:
+            src.unlink(missing_ok=True)
+
+
 def _migrate(ctx: Ctx, old: str, new: str) -> None:
     """state.json keys and the per-tab / per-orchestrator files."""
     p, st = ctx.project, ctx.state
@@ -140,6 +155,7 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
     (p.secure_dir / f"ask-{old}.lock").unlink(missing_ok=True)
     _move(p.secure_dir / f"unattended-{old}.json", p.secure_dir / f"unattended-{new}.json")  # runtime mode follows the tab
     (p.secure_dir / f"unattended-{old}.lock").unlink(missing_ok=True)
+    _move_approval(p, old, new)
     if o_old != o_new:
         tab = ctx.cfg.tab(old)
         if tab.orchestrator and not tab.orchestrator.role_file:

@@ -153,7 +153,8 @@ def _budget_lock(ctx, tab: TabCfg):
 
 def start_ask(ctx, tab: TabCfg) -> None:
     with _budget_lock(ctx, tab):
-        write_json(_budget_path(ctx, tab), {"started": time.time(), "steps": 0, "repeats": {}})
+        now = time.time()  # "asked": kept apart from "started", which a budget without a file also fills in
+        write_json(_budget_path(ctx, tab), {"started": now, "steps": 0, "repeats": {}, "asked": now})
 
 
 TAIL_BYTES = 4 << 20  # transcript tail scanned for the last user message
@@ -346,7 +347,7 @@ def _budget(ctx, tab: TabCfg) -> dict:
     if tab.orchestrator is not None:
         typed = last_user_prompt(ctx, tab.orchestrator.name)
         if typed is not None and typed > float(budget.get("started") or 0):
-            budget = {"started": typed, "steps": 0, "repeats": {}}
+            budget = {"started": typed, "steps": 0, "repeats": {}, **{k: v for k, v in budget.items() if k == "asked"}}
     return budget
 
 
