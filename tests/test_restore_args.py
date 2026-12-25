@@ -144,6 +144,89 @@ def test_restored_agent_that_quits_is_started_anew(live, monkeypatch):
     assert "--resume" not in args and args[args.index("--permission-mode") + 1] == "auto"
 
 
+def test_toctou_between_argv_and_shell_idle_does_not_drop_member(live, monkeypatch):
+    """The CLI starts in the gap between pane_agent_argv() (None) and pane_shell_idle() (False):
+    re-checking catches it instead of silently dropping the member."""
+    transcript("y1")
+    live.h.server_restore("y1")
+    calls = {"n": 0}
+
+    def argv(pane, kind):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else ["--resume", "fake-y1-session"]
+    monkeypatch.setattr(live.h, "pane_agent_argv", argv)
+    lines = reapply_launch_args(live, ["y1"])
+    assert calls["n"] == 2
+    assert lines == ["y1: hctrl 설정 다시 적용 (대화 유지)"]
+
+
+def test_shell_startup_subcommand_after_pending_does_not_drop_member(live, monkeypatch):
+    """After pane spawn / shell idle, .bashrc runs a subcommand (non-idle, non-claude) before
+    herdr launches the CLI: the member stays in the wait loop instead of being dropped."""
+    transcript("y1")
+    live.h.server_restore("y1")
+    step = {"n": 0}
+    real_argv = live.h.pane_agent_argv
+    real_idle = live.h.pane_shell_idle
+    real_fg = live.h.pane_foreground_names
+
+    def argv(pane, kind):
+        step["n"] += 1
+        # 1: pending (shell idle), 2-3: .bashrc subcommand (initial + re-check), 4+: claude running
+        return None if step["n"] <= 3 else real_argv(pane, kind)
+
+    def idle(pane):
+        return True if step["n"] == 1 else (False if step["n"] <= 3 else real_idle(pane))
+
+    def fg(pane):
+        return ["git"] if step["n"] <= 3 else real_fg(pane)
+
+    monkeypatch.setattr(live.h, "pane_agent_argv", argv)
+    monkeypatch.setattr(live.h, "pane_shell_idle", idle)
+    monkeypatch.setattr(live.h, "pane_foreground_names", fg)
+    monkeypatch.setattr(up_mod.time, "sleep", lambda s: None)
+    lines = reapply_launch_args(live, ["y1"])
+    assert lines == ["y1: hctrl 설정 다시 적용 (대화 유지)"]
+
+
+def test_shell_startup_subcommand_on_first_look_does_not_drop_member(live, monkeypatch):
+    """Even if a .bashrc subcommand is already running on the very first check, a short grace keeps
+    the member long enough for the CLI to appear."""
+    transcript("y1")
+    live.h.server_restore("y1")
+    step = {"n": 0}
+    real_argv = live.h.pane_agent_argv
+    real_idle = live.h.pane_shell_idle
+    real_fg = live.h.pane_foreground_names
+
+    def argv(pane, kind):
+        step["n"] += 1
+        # 1-2: first look (.bashrc subcommand, initial + re-check), 3+: claude running
+        return None if step["n"] <= 2 else real_argv(pane, kind)
+
+    monkeypatch.setattr(live.h, "pane_agent_argv", argv)
+    monkeypatch.setattr(live.h, "pane_shell_idle", lambda p: False if step["n"] <= 2 else real_idle(p))
+    monkeypatch.setattr(live.h, "pane_foreground_names", lambda p: ["mise"] if step["n"] <= 2 else real_fg(p))
+    monkeypatch.setattr(up_mod.time, "sleep", lambda s: None)
+    lines = reapply_launch_args(live, ["y1"])
+    assert lines == ["y1: hctrl 설정 다시 적용 (대화 유지)"]
+
+
+def test_restored_agent_that_quit_before_first_check_is_started_anew(live, monkeypatch):
+    """herdr's restored claude already printed 'No conversation found' and exited before
+    reapply_launch_args() checked the pane: start anew immediately instead of waiting RESTORE_SETTLE_S."""
+    import time
+    monkeypatch.setattr(up_mod, "RESTORE_SETTLE_S", 30.0)
+    live.h.server_restore("y1")
+    live.h.kill_agent("y1")
+    t0 = time.time()
+    lines = reapply_launch_args(live, ["y1"])
+    assert time.time() - t0 < 1.0
+    assert lines == ["y1: hctrl 설정 다시 적용 (이어 갈 대화가 없어 새로 시작)"]
+    args = list(starts(live.h, "y1")[-1][4])
+    assert "--resume" not in args and args[args.index("--permission-mode") + 1] == "auto"
+
+
 # ------------------------------------------------ opencode 1.x: its settings come from the shell's OPENCODE_CONFIG
 def opencode(monkeypatch, major):
     monkeypatch.setattr(ocadapter, "detect",

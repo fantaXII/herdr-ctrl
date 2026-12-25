@@ -1013,6 +1013,7 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
 HCTRL_LAUNCH_FLAGS = {"claude": ("--append-system-prompt-file", "--permission-mode", "--settings"),
                       "agy": ("--mode", "--dangerously-skip-permissions", "--settings")}  # agy: every hctrl start has one of them
 RESTORE_SETTLE_S = 30.0  # how long a listed agent may take to get its CLI running in its pane
+RESTORE_BUSY_GRACE_S = 2.0  # grace when something besides the agent CLI runs on first look (e.g. .bashrc at shell startup)
 RESTORE_IDLE_S = 3.0     # how long it must stay idle before it is stopped (it is still loading)
 RESTORE_READY_S = 60.0
 
@@ -1068,6 +1069,24 @@ def _cli_pending(ctx: Ctx, pane_id: str) -> bool:
         return True
 
 
+def _agent_unreadable(ctx: Ctx, m: Member, pane_id: str) -> bool:
+    """True when `m`'s agent CLI itself is already in the pane's foreground, so a None verdict means
+    its argv/environment cannot be read (waiting longer will not make it readable)."""
+    try:
+        return m.kind in (ctx.h.pane_foreground_names(pane_id) or ())
+    except HerdrError:
+        return False
+
+
+def _agent_gone(ctx: Ctx, name: str) -> bool:
+    """True when herdr no longer lists `name` at all (e.g. a restored CLI already quit with an error)."""
+    from .herdr import agent_status
+    try:
+        return agent_status(ctx.h, name) is None
+    except HerdrError:
+        return False
+
+
 def _wait_settled(ctx: Ctx, name: str) -> str | None:
     """Wait until `name` has stayed idle/done for RESTORE_IDLE_S (bounded by RESTORE_READY_S).
     Returns "ready", "gone" (the CLI quit: claude does when herdr resumes a conversation that has no
@@ -1105,15 +1124,45 @@ def reapply_launch_args(ctx: Ctx, names: list[str], report: UpReport | None = No
                 m.kind in HCTRL_LAUNCH_FLAGS or (m.kind == "opencode" and _opencode_uses_shell_config(ctx))):
             todo.append((m, rec["pane_id"]))
     found = []
+    seen_pending: set[str] = set()
+    busy_since: dict[str, float] = {}
     deadline = time.time() + RESTORE_SETTLE_S
     while todo:
         waiting = []
+        now = time.time()
         for m, pane in todo:
             verdict = launched_without_hctrl(ctx, m, pane)
-            if verdict:
-                found.append(m)
-            elif verdict is None and _cli_pending(ctx, pane):
-                waiting.append((m, pane))  # listed, but herdr has not got its CLI running yet
+            if verdict is not None:
+                if verdict:
+                    found.append(m)
+                continue
+            pending = _cli_pending(ctx, pane)
+            if not pending:
+                # Re-check once: the CLI may have started between the argv/env lookup and the shell-idle check.
+                verdict = launched_without_hctrl(ctx, m, pane)
+                if verdict is not None:
+                    if verdict:
+                        found.append(m)
+                    continue
+                pending = _cli_pending(ctx, pane)
+            if pending:
+                if _agent_gone(ctx, m.name):
+                    found.append(m)  # herdr's restored CLI already quit (e.g. empty conversation): start anew
+                else:
+                    seen_pending.add(m.name)
+                    busy_since.pop(m.name, None)
+                    waiting.append((m, pane))  # listed, but herdr has not got its CLI running yet
+            elif _agent_unreadable(ctx, m, pane):
+                pass  # the agent CLI itself runs, but its argv/env cannot be read: waiting will not help
+            elif m.name in seen_pending:
+                # Shell startup (.bashrc subcommands) or brief transition before the CLI appears: keep waiting.
+                waiting.append((m, pane))
+            else:
+                # Something else is running on the first look (e.g. .bashrc at shell startup): wait briefly before
+                # treating it as an agent running under another process name.
+                first = busy_since.setdefault(m.name, now)
+                if now - first < RESTORE_BUSY_GRACE_S:
+                    waiting.append((m, pane))
         todo = waiting
         if not todo or time.time() >= deadline:
             break
