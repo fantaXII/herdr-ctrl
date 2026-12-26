@@ -304,3 +304,15 @@ def test_status_lines(ctx):
     up(ctx, start_watch=False)
     out = "\n".join(status(ctx))
     assert "[X]" in out and "x-orch" in out and "orchestrator" in out and "xbuild" in out
+
+
+def test_status_drops_the_start_up_wait_once_answered(ctx):
+    """The trust question was answered in the window: status no longer asks for it (an orchestrator passed it on)."""
+    ctx.h.start_status["x1"] = "blocked"
+    up(ctx, start_watch=False)
+    line = lambda: next(ln for ln in status(ctx) if " x1 " in ln or ln.strip().startswith("x1"))
+    assert "시작 중 확인 대기" in line()
+    ctx.h.agents["x1"].status = "idle"
+    assert "확인 필요" not in line()
+    ctx.state["attention"]["x1"] = "다른 이유"
+    assert "확인 필요: 다른 이유" in line()

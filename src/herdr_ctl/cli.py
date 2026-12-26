@@ -757,6 +757,10 @@ def cmd_loop(args) -> int:
     words = list(args.words)
     if words[:1] == ["add"]:
         return cmd_loop_add(args, words[1:])
+    if words[:1] == ["review"]:
+        return cmd_loop_review(args, words[1:])
+    if args.review is not None:
+        raise Fail("--review/--no-review는 hctrl loop add에서만 씁니다")
     given = [f for f, v in zip(("--steps", "--judge", "--fail-to", "--run", "--rounds", "--name"),
                                (args.steps, args.judge, args.fail_to, args.test_cmd, args.rounds, args.name)) if v is not None]
     if given:
@@ -797,6 +801,60 @@ def cmd_loop(args) -> int:
     return _finish(ctx, rec, args.detach)
 
 
+REVIEW_OFF = "orchestrator 검토는 사용자만 끌 수 있습니다"
+
+
+def cmd_loop_review(args, words: list[str]) -> int:
+    """hctrl loop review <탭> [--flow F] on|off: the tab's orchestrator reviews as the loop's last step, or not."""
+    from . import loopcmd, loopgen
+    from .tabops import _edit_config
+    given = [f for f, v in (("--steps", args.steps), ("--judge", args.judge), ("--fail-to", args.fail_to),
+                            ("--run", args.test_cmd), ("--rounds", args.rounds), ("--name", args.name),
+                            ("--continue", args.cont), ("--review", args.review)) if v is not None]
+    given += [f for f, v in (("--detach", args.detach), ("--same-folder", args.same_folder)) if v]
+    if given:
+        raise Fail(f"{', '.join(given)}는 hctrl loop review에서 쓰지 않습니다")
+    usage = "hctrl loop review <탭> [--flow 이름] on|off"
+    if not words or words[-1] not in ("on", "off") or len(words) != (1 if args.tab else 2):
+        raise Fail(f"사용법: {usage}")
+    on, name = words[-1] == "on", args.tab or words[0]
+    ctx = load_ctx(args)
+    actor = current_actor(ctx)
+    check_scope(ctx, actor, [])  # work agents may not
+    tab = ctx.cfg.tab(name)
+    if tab is None:
+        raise Fail(f"탭 '{name}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
+    if actor.kind == "orch":
+        if (actor.tab or "").lower() != tab.name.lower():
+            raise ScopeError(f"orchestrator는 자기 탭('{actor.tab}')의 loop만 바꿀 수 있습니다")
+        if not on:
+            raise ScopeError(REVIEW_OFF)
+    loopcmd.closed_refusal(tab, "이 loop")
+    flows = loopcmd.loop_flows(ctx.cfg, tab)
+    if args.flow:
+        if args.flow not in flows:
+            raise Fail(f"탭 '{tab.name}'에 loop flow '{args.flow}'이 없습니다 (loop flow: {', '.join(flows) or '-'})")
+        flow_name = args.flow
+    elif len(flows) == 1:
+        flow_name = flows[0]
+    elif not flows:
+        raise Fail(f"탭 '{tab.name}'에 loop flow가 없습니다. 먼저 만드세요: {_add_usage(tab.name)}")
+    else:
+        raise Fail(f"loop flow가 여러 개입니다. --flow로 고르세요: {', '.join(flows)}")
+
+    if loopgen.set_orch_review(ctx.cfg.raw, flow_name, on) == ctx.cfg.raw["flows"][flow_name]:
+        print(f"flow '{flow_name}'의 orchestrator 검토는 이미 {'켜져' if on else '꺼져'} 있습니다")
+        return 0
+
+    def change(data):  # against the file as it is now
+        data["flows"][flow_name] = loopgen.set_orch_review(data, flow_name, on)
+    _edit_config(ctx, change)
+    state = "켰습니다" if on else "껐습니다"
+    print(f"✔ flow '{flow_name}'의 orchestrator 검토를 {state} (config.yaml을 새로 쓰므로 직접 적어 둔 주석은 사라집니다)")
+    _tell_orchestrator(ctx, actor, tab.name)
+    return 0
+
+
 def _ask_text(prompt: str) -> str:
     return input(prompt).strip()  # not lowercased: a command
 
@@ -834,6 +892,10 @@ def cmd_loop_add(args, words: list[str]) -> int:
         raise Fail(f"탭 '{name}'이 설정에 없습니다 (탭: {', '.join(t.name for t in ctx.cfg.tabs)})")
     if actor.kind == "orch" and (actor.tab or "").lower() != tab.name.lower():
         raise ScopeError(f"orchestrator는 자기 탭('{actor.tab}')에만 loop를 추가할 수 있습니다")
+    if args.review is False and actor.kind == "orch":
+        raise ScopeError(REVIEW_OFF)
+    if args.review and tab.orchestrator is None:
+        raise Fail(f"탭 '{tab.name}'에는 orchestrator가 없습니다")
     from . import loopcmd
     loopcmd.closed_refusal(tab, "이 loop")
     _add_loop(ctx, actor, tab, args)  # no instruction budget: nothing is sent to anyone
@@ -893,7 +955,14 @@ def _add_loop(ctx, actor, tab, args, running: bool = False) -> str:
     roles = {m.name: effective_role(ctx.project, m)[0] for m in tab.agents}
     answers = {"steps": steps, "judge": judge, "fail_to": back, "run": run, "rounds": args.rounds, "name": args.name,
                "roles": roles}
-    name, flow = loopgen.build_flow(ctx.cfg.raw, _tab_key(ctx.cfg.raw, tab.name), **answers)
+    review = tab.orchestrator is not None and args.review is not False  # on unless turned off
+
+    def build(data):
+        made, new = loopgen.build_flow(data, _tab_key(data, tab.name), **answers)
+        if review:
+            new = loopgen.set_orch_review({**data, "flows": {**(data.get("flows") or {}), made: new}}, made, True)
+        return made, new
+    name, flow = build(ctx.cfg.raw)
     comments = "config.yaml을 새로 쓰므로 직접 적어 둔 주석은 사라집니다"
     print("\n".join(loopgen.describe(name, flow)))
     if interactive and not _confirm_for(actor)(f"{comments}. 이대로 추가할까요? [y/N] > "):
@@ -901,7 +970,7 @@ def _add_loop(ctx, actor, tab, args, running: bool = False) -> str:
     added = []
 
     def change(data):
-        made, new = loopgen.build_flow(data, _tab_key(data, tab.name), **answers)  # against the file as it is now
+        made, new = build(data)  # against the file as it is now
         if not data.get("flows"):
             data["flows"] = {}
         data["flows"][made] = new
@@ -1921,7 +1990,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("flow")
     s.add_argument("--detach", action="store_true")
     s.add_argument("--same-folder", action="store_true", help="loop flow: 다른 탭의 loop와 작업 폴더가 겹쳐도 시작")
-    s = sub.add_parser("loop", help="탭의 loop flow 실행: loop <탭> | loop [<탭>] --continue \"의견\"")
+    s = sub.add_parser("loop", help="탭의 loop flow 실행: loop <탭> | loop add <탭> | loop review <탭> on|off")
     s.add_argument("words", nargs="*", metavar="탭")
     s.add_argument("--tab", help="탭 이름 (명령 단어와 겹칠 때)")
     s.add_argument("--flow", help="loop flow가 여러 개일 때")
@@ -1934,6 +2003,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--run", dest="test_cmd", help="add: 판정 쉘의 테스트 명령")
     s.add_argument("--rounds", type=int, help="add: 최대 회차 (기본 3)")
     s.add_argument("--name", help="add: flow 이름 (기본 <탭>-loop)")
+    s.add_argument("--review", action=argparse.BooleanOptionalAction, default=None,
+                   help="add: orchestrator 검토를 마지막 단계로 (orchestrator가 있는 탭은 기본 켜짐)")
     s = sub.add_parser("diff", help="loop 검토용 변경 보기: diff <run> [파일] [--page N] [--since-last] | diff <run> --task")
     s.add_argument("run")
     s.add_argument("file", nargs="?", help="목록에 나온 경로 그대로")
@@ -2045,12 +2116,15 @@ LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "loop", "resume"
 
 def _ordered_argv(argv: list[str]) -> list[str]:
     """`hctrl diff` takes a path as the list shows it and `hctrl verdict` free text, also ones that start with `-`: their
-    options go first and everything else behind `--`."""
+    options go first and everything else behind `--`. `loop review` is reordered the same way."""
     at = 2 if argv[:1] == ["--project"] else 0
     if argv[at:at + 1] == ["diff"]:
         valued, flags = ("--page",), ("--since-last", "--task", "-h", "--help")
     elif argv[at:at + 1] == ["verdict"]:
         valued, flags = ("--to",), ("-h", "--help")
+    elif argv[at:at + 2] == ["loop", "review"]:  # `loop review <tab> --flow F on`: argparse stops at the option
+        valued = ("--tab", "--flow", "--steps", "--judge", "--fail-to", "--run", "--rounds", "--name", "--continue")
+        flags = ("--detach", "--same-folder", "--review", "--no-review", "-h", "--help")
     else:
         return argv
     opts, words, rest = [], [], iter(argv[at + 1:])

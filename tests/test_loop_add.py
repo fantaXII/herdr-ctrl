@@ -1,4 +1,5 @@
 """Making loops: the generator, `hctrl loop add`, the orchestrator's rules, init's and dev-team's loop, templates."""
+import copy
 import sys
 from pathlib import Path
 
@@ -150,7 +151,7 @@ def test_add_with_every_answer(cx, hctrl):
     assert flow["tab"] == "Blog" and flow["rounds"] == 2 and flow["steps"][2]["fail_to"] == "writer"
     assert "내 주석" not in cx.project.config_path.read_text() and "주석은 사라집니다" in out
     assert "hctrl loop Blog" in out and "hctrl role blog-orch --apply" in out and str(rules) in out
-    assert "- blog-loop: researcher → writer → reviewer  (loop: reviewer 판정 → FAIL이면 writer, 최대 2회)" in rules.read_text()
+    assert "- blog-loop: researcher → writer → reviewer → blog-orch  (loop: reviewer 판정 → FAIL이면 writer, blog-orch 판정 → FAIL이면 writer, 최대 2회)" in rules.read_text()
     assert not cx.h.agents["blog-orch"].prompts  # nothing is slipped into its conversation
     assert check_file(cx.project.config_path, which=always_found)[0] is not None
     code, out, _ = hctrl(*ADD)
@@ -204,7 +205,7 @@ def test_add_asks_by_number(cx, hctrl, monkeypatch):
     code, out, err = hctrl("loop", "add", "Blog")
     assert code == 0, err
     flow = saved(cx)["flows"]["blog-loop"]
-    assert [s["agent"] for s in flow["steps"]] == ["writer", "reviewer"] and flow["steps"][1]["fail_to"] == "writer"
+    assert [s["agent"] for s in flow["steps"]] == ["writer", "reviewer", "blog-orch"] and flow["steps"][1]["fail_to"] == "writer"
     assert "Enter=1,2,3" in asked[0] and "Enter=3" in asked[1] and "Enter=2" in asked[2]
     assert "주석" in asked[3] and "순서: writer → reviewer" in out
 
@@ -212,7 +213,7 @@ def test_add_asks_by_number(cx, hctrl, monkeypatch):
 def test_add_asks_the_command_of_a_shell_judge(cx, hctrl, monkeypatch):
     terminal(monkeypatch, "", "4", "Make Test", "1", "y")
     assert hctrl("loop", "add", "Blog")[0] == 0
-    last = saved(cx)["flows"]["blog-loop"]["steps"][-1]
+    last = saved(cx)["flows"]["blog-loop"]["steps"][-2]  # before the review
     assert last == {"shell": "build", "run": "Make Test", "fail_to": "researcher"}
 
 
@@ -232,6 +233,8 @@ def test_loop_on_a_tab_without_one(cx, hctrl, monkeypatch):
     assert hctrl("loop", "Blog")[0] == 1 and not saved(cx).get("flows")
     cx.h.on_prompt["reviewer"] = lambda a, t: (Path(OUT_RE.search(t).group(1)).write_text("좋음\n판정: PASS\n"), "done")[1]
     asked = terminal(monkeypatch, "y", "", "", "", "y")
+    cx.h.on_prompt["blog-orch"] = lambda a, t: (cli.main(["verdict", "r0001", "pass"]), "done")[1]  # the added review
+    monkeypatch.setenv("HC_ORCH_IDLE_S", "0.05")
     code, out, err = hctrl("loop", "Blog")
     assert code == 0, (out, err)
     assert "추가할까요" in asked[0] and R.list_runs(cx.project)[-1]["status"] == "done"
@@ -246,7 +249,7 @@ def test_a_generated_loop_really_goes_back(cx, hctrl):
         Path(OUT_RE.search(text).group(1)).write_text(answers.pop(0) + "\n")
         return "done"
     cx.h.on_prompt["reviewer"] = review
-    assert hctrl(*ADD)[0] == 0
+    assert hctrl(*ADD, "--no-review")[0] == 0
     task = cx.project.root / ".herdr-flow" / "work" / "Blog" / "task.md"
     task.parent.mkdir(parents=True)
     task.write_text(TASK)
@@ -307,10 +310,11 @@ def test_dev_team_comes_with_a_loop(tmp_path):
     cfg, issues = check_file(p.config_path, which=always_found)
     assert cfg is not None and issues == [] and list(cfg.flows) == ["dev-loop"]
     flow = cfg.flows["dev-loop"]
-    assert [(s.agent, s.fail_to) for s in flow.steps] == [("coder", None), ("tester", "coder")]
+    assert [(s.agent, s.fail_to) for s in flow.steps] == [("coder", None), ("tester", "coder"), ("dev-team-orch", "coder")]
     role = (p.roles_dir / "dev-team-orch.md").read_text()
-    assert "hctrl loop" in role and "최대 3회" not in role and "hctrl run dev" not in role
-    assert "git diff" in role and "release" in role and "git stash" in role
+    assert "hctrl loop dev-team --detach" in role  # the tab is called dev-team here
+    assert "최대 3회" not in role and "hctrl run dev" not in role
+    assert "hctrl diff" in role and "hctrl verdict" in role and "release" in role and flow.rounds == 5
 
 
 # ----------------------------------------------------------------- templates
@@ -351,3 +355,146 @@ def test_template_rename_copy_import_keep_the_pair(cx, hctrl):
     assert "work/legend/task.md" in work_refs(T.load("legend"))
     T.update("legend", "user", T.load("legend"), new_name="myth")
     assert "work/myth/task.md" in work_refs(T.load("myth")) and "work/legend/" not in work_refs(T.load("myth"))
+
+
+# ----------------------------------------------------------------- the orchestrator's review and the test command (3a)
+def looped(review=True, rounds=None):
+    d = data()
+    name, flow = loopgen.build_flow(d, "Blog", ["researcher", "writer", "reviewer"], "reviewer", "writer", rounds=rounds)
+    d["flows"] = {name: flow}
+    if review:
+        d["flows"][name] = loopgen.set_orch_review(d, name, True)
+    return d, name
+
+
+def steps_of(flow):
+    return [(s.get("agent") or s.get("shell"), s.get("fail_to")) for s in flow["steps"]]
+
+
+def test_review_on_off_round_trip(cx, hctrl):
+    d, name = looped(review=False)
+    before = copy.deepcopy(d)
+    on = loopgen.set_orch_review(d, name, True)
+    assert d == before and on["rounds"] == 5 and steps_of(on)[-1] == ("blog-orch", "writer")
+    assert ".herdr-flow/work/Blog/task.md" in on["steps"][-1]["prompt"]
+    d["flows"][name] = on
+    assert not errors(d) and loopgen.set_orch_review(d, name, True) == on
+    off = loopgen.set_orch_review(d, name, False)
+    assert off["steps"] == before["flows"][name]["steps"] and off["rounds"] == 5
+    assert looped(rounds=2)[0]["flows"]["blog-loop"]["rounds"] == 2  # what was written stays
+    d["flows"]["only"] = {"tab": "Blog", "steps": [{"agent": "writer", "prompt": "a"},
+                                                  {"agent": "blog-orch", "prompt": "b", "fail_to": "writer"}]}
+    with pytest.raises(loopgen.LoopError, match="판정 단계가 없습니다"):
+        loopgen.set_orch_review(d, "only", False)
+    # the command: new loops get the review, --no-review and `loop review` change it
+    assert hctrl(*ADD)[0] == 0
+    assert steps_of(saved(cx)["flows"]["blog-loop"])[-1] == ("blog-orch", "writer")
+    code, out, err = hctrl("loop", "review", "Blog", "off")
+    assert code == 0, err
+    assert "껐습니다" in out and "blog-orch" not in [s["agent"] for s in saved(cx)["flows"]["blog-loop"]["steps"]]
+    assert "이미 꺼져" in hctrl("loop", "review", "Blog", "off")[1]
+    assert "켰습니다" in hctrl("loop", "review", "on", "--tab", "Blog")[1]
+    assert steps_of(saved(cx)["flows"]["blog-loop"])[-1] == ("blog-orch", "writer")
+    assert hctrl(*ADD, "--no-review", "--name", "plain")[0] == 0
+    assert "rounds" not in saved(cx)["flows"]["plain"] and len(saved(cx)["flows"]["plain"]["steps"]) == 3
+    assert "--flow로 고르세요" in hctrl("loop", "review", "Blog", "on")[2]
+    assert hctrl("loop", "review", "Blog", "--flow", "plain", "on")[0] == 0
+    assert "loop flow 'ghost'이 없습니다" in hctrl("loop", "review", "Blog", "--flow", "ghost", "on")[2]
+    assert "사용법" in hctrl("loop", "review", "Blog")[2]
+    assert "--rounds는" in hctrl("loop", "review", "Blog", "on", "--rounds", "2")[2]
+
+
+def test_review_without_orchestrator_refused(cx, hctrl):
+    add = ("loop", "add", "Solo", "--steps", "solo", "--judge", "solo", "--fail-to", "solo")
+    d = data()
+    d["flows"] = {"s": {"tab": "Solo", "steps": [{"agent": "solo", "prompt": "a"}]}}
+    with pytest.raises(loopgen.LoopError, match="orchestrator가 없습니다"):
+        loopgen.set_orch_review(d, "s", True)
+    assert "orchestrator가 없습니다" in hctrl(*add, "--review")[2]
+    cfg = saved(cx)
+    cfg["tabs"]["Solo"]["agents"]["two"] = {"kind": "claude"}
+    cx.project.config_path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False))
+    cx.cfg = check_file(cx.project.config_path, which=always_found)[0]
+    assert hctrl("loop", "add", "Solo", "--steps", "solo,two", "--judge", "two", "--fail-to", "solo")[0] == 0
+    assert len(saved(cx)["flows"]["solo-loop"]["steps"]) == 2  # no orchestrator: no review, no error
+    assert "orchestrator가 없습니다" in hctrl("loop", "review", "Solo", "on")[2]
+
+
+def test_review_off_by_orch_refused(cx, hctrl, monkeypatch):
+    assert hctrl(*ADD)[0] == 0
+    before = cx.project.config_path.read_text()
+    as_actor = lambda a: monkeypatch.setattr(cli, "current_actor", lambda ctx: a)
+    as_actor(Actor("orch", tab="Blog", name="blog-orch"))
+    for argv in (("loop", "review", "Blog", "off"), (*ADD, "--no-review")):
+        assert "orchestrator 검토는 사용자만 끌 수 있습니다" in hctrl(*argv)[2], argv
+    assert cx.project.config_path.read_text() == before
+    assert hctrl("loop", "review", "Blog", "on")[0] == 0
+    as_actor(Actor("agent", tab="Blog", name="writer"))
+    assert hctrl("loop", "review", "Blog", "off")[0] != 0 and cx.project.config_path.read_text() == before
+
+
+def test_test_command_keep_inserts_before_agent_judge():
+    d, name = looped()
+    d["flows"][name]["steps"][2]["prompt"] = "내가 쓴 판정 지시"
+    before = copy.deepcopy(d)
+    assert loopgen.keep_default(d, name) is True
+    out = loopgen.set_test_command(d, name, "make test")
+    assert d == before
+    assert steps_of(out) == [("researcher", None), ("writer", None), ("build", "writer"), ("reviewer", "writer"),
+                             ("blog-orch", "writer")]
+    assert out["steps"][3] == before["flows"][name]["steps"][2]  # the agent's judge step is untouched
+    d["flows"][name] = out
+    assert not errors(d)
+    assert loopgen.set_test_command(d, name, "pytest")["steps"][2]["run"] == "pytest"
+    moved = loopgen.set_test_command(before, name, "make test", keep=False)
+    assert steps_of(moved)[2:4] == [("reviewer", None), ("build", "writer")]
+    # a sentence hctrl wrote can be turned into a test writer's: the command takes the verdict, as without a review
+    d, name = looped()
+    assert loopgen.keep_default(d, name) is False
+    assert steps_of(loopgen.set_test_command(d, name, "make"))[2:4] == [("reviewer", None), ("build", "writer")]
+    d["flows"][name]["steps"].insert(3, {"agent": "researcher", "prompt": "x", "fail_to": "writer"})
+    with pytest.raises(loopgen.LoopError, match="판정이 한 곳인"):
+        loopgen.set_test_command(d, name, "make")
+
+
+@pytest.mark.parametrize("review", [True, False])
+@pytest.mark.parametrize("keep", [True, False])
+def test_test_command_remove_keeps_agent_judge(review, keep):
+    for prompt in (None, "내가 쓴 판정 지시"):
+        d, name = looped(review)
+        if prompt:
+            d["flows"][name]["steps"][2]["prompt"] = prompt
+        before = copy.deepcopy(d["flows"][name])
+        d["flows"][name] = loopgen.set_test_command(d, name, "make", keep=keep)
+        d["flows"][name] = loopgen.set_test_command(d, name, "make test")
+        assert [s["run"] for s in d["flows"][name]["steps"] if "shell" in s] == ["make test"]
+        assert loopgen.set_test_command(d, name, "") == before  # prompts and all
+
+
+def test_v1_and_new_dev_team_prompts_swap():
+    task = ".herdr-flow/work/dev/task.md"
+    for writer, judge in loopgen.DEV_TEAM_PROMPTS:
+        d = {"tabs": {"dev": {"orchestrator": {"kind": "claude"}, "agents": {"coder": {"kind": "claude"},
+             "tester": {"kind": "claude"}}, "shells": {"build": {}}}}, "session": "s",
+             "flows": {"f": {"tab": "dev", "steps": [{"agent": "coder", "prompt": "a"},
+                       {"agent": "tester", "fail_to": "coder", "prompt": judge.replace("{task}", task)},
+                       {"agent": "dev-orch", "fail_to": "coder", "prompt": "r"}]}}}
+        before = copy.deepcopy(d["flows"]["f"])
+        assert loopgen.keep_default(d, "f") is False
+        d["flows"]["f"] = loopgen.set_test_command(d, "f", "pytest -q")
+        assert d["flows"]["f"]["steps"][1]["prompt"] == writer.replace("{task}", task)
+        assert loopgen.set_test_command(d, "f", "") == before
+    builtin = T.instantiate(T.load("dev-team"), "dev")[1]["dev-loop"]["steps"][1]["prompt"]
+    assert builtin == loopgen.DEV_TEAM_PROMPTS[0][1].replace("{task}", task)
+
+
+def test_no_review_loop_unchanged():
+    d, name = looped(review=False)
+    d["flows"][name]["steps"][2]["prompt"] = "내가 쓴 판정 지시"
+    before = copy.deepcopy(d["flows"][name])
+    assert loopgen.keep_default(d, name) is False  # as before: the command takes over the verdict
+    out = loopgen.set_test_command(d, name, "make")
+    assert steps_of(out) == [("researcher", None), ("writer", None), ("reviewer", None), ("build", "writer")]
+    assert "rounds" not in out and out["steps"][2]["prompt"] == "내가 쓴 판정 지시"
+    d["flows"][name] = out
+    assert loopgen.set_test_command(d, name, "") == before

@@ -107,6 +107,8 @@ def default_flow(tab_name: str, tab: dict, flows: dict | None = None) -> dict | 
         return None
     data = {**build_config("session", {tab_name: tab}, {}), "flows": flows or {}}
     name, flow = loopgen.build_flow(data, tab_name, order, judge, back, run=test)
+    if isinstance(tab.get("orchestrator"), dict):  # it reviews what the loop changed, as the last step
+        flow = loopgen.set_orch_review({**data, "flows": {**data.get("flows", {}), name: flow}}, name, True)
     return {name: flow}
 
 

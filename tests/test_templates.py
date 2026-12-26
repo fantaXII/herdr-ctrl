@@ -5,7 +5,7 @@ import yaml
 from herdr_ctl import cli
 from herdr_ctl import roles as R
 from herdr_ctl import templates as T
-from herdr_ctl.config import check_file
+from herdr_ctl.config import check_data, check_file
 from herdr_ctl.init_cmd import run_init_template
 from herdr_ctl.project import Project, register
 from conftest import always_found, make_project
@@ -245,16 +245,48 @@ def test_builtin_flows_only_read_what_exists():
         for fname, f in t["flows"].items():
             for i, st in enumerate(f["steps"]):
                 p = st.get("prompt", "")
-                assert "{out}" in p, (name, fname, i)
+                assert "{out}" in p or st["agent"] == "@orch", (name, fname, i)  # the review answers with `hctrl verdict`
                 assert "'재현'" not in p and "리뷰 기록" not in p, (name, fname, i)
                 if "step-1.md" in p:
                     assert i >= 1 and "{prev}" in p
 
 
+@pytest.mark.parametrize("name", BUILTINS)
+def test_builtin_templates_pass_check(name, proj):
+    """Added under any tab id: no error, and the steps, work paths and commands name that tab."""
+    tab, flows, texts = T.instantiate(T.load(name), "web")
+    cfg, issues = check_data({"session": "s", "tabs": {"web": tab}, "flows": flows}, which=always_found)
+    assert cfg is not None and [i for i in issues if i.level == "error"] == []
+    said = [*texts.values(), *(s.get("prompt", "") for f in flows.values() for s in f["steps"])]
+    assert not [x for x in said if f"work/{name}/" in x or f"hctrl loop {name}" in x or f"hctrl task {name}" in x]
+    assert not [x for x in said if "brief.md" in x or "issue.md" in x or "target.md" in x]
+    for f in flows.values():
+        judging = [s for s in f["steps"] if s.get("fail_to")]
+        if judging:
+            assert f["rounds"] == 5 and f["steps"][-1]["agent"] == "web-orch" and f["steps"][-1]["fail_to"]
+    for m in ("checker", "verifier"):
+        assert tab["agents"].get(m, {"model": "sonnet"})["model"] == "sonnet"
+    # exported and imported under another name, then added under yet another: still nothing names the old one
+    T.commit_import(T.export_text(name)[0], name="mine-team")
+    T.rename("mine-team", "ours-team")
+    tab, flows, texts = T.instantiate(T.load("ours-team"), "web")
+    assert check_data({"session": "s", "tabs": {"web": tab}, "flows": flows}, which=always_found)[0] is not None
+    said = " ".join([*texts.values(), *(s.get("prompt", "") for f in flows.values() for s in f["steps"])])
+    assert "mine-team" not in said and "ours-team" not in said and name not in said.replace("design-review\n", "")
+
+
+def test_template_commands_follow_the_tab_name():
+    fix = T.work_path_fix("dev", "web")
+    assert fix("`hctrl loop dev --detach`, hctrl task dev --add, hctrl loop review dev on") == \
+        "`hctrl loop web --detach`, hctrl task web --add, hctrl loop review web on"
+    assert fix("hctrl loop dev-team, dev") == "hctrl loop dev-team, dev"
+    assert T.rename_refs("coder가 coder2 에게", {"coder": "c-b"}) == "c-b가 coder2 에게"
+
+
 def test_instantiate_moves_the_team_work_folder():
     tab, flows, texts = T.instantiate(T.load("dev-team"), "web")
     assert ".herdr-flow/work/web/task.md" in flows["dev-loop"]["steps"][0]["prompt"]
-    assert ".herdr-flow/work/web/" in texts["web-orch"] and "work/dev-team/" not in texts["coder"]
+    assert ".herdr-flow/work/web/" in texts["coder"] and "work/dev-team/" not in texts["coder"]
 
 
 def test_draft_keeps_role_details_written_before_the_first_save(client, proj):

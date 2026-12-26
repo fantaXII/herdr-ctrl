@@ -43,3 +43,17 @@ def test_ui_role_summary_counts_prompt_lines(ctx):
     roles = srv.get_config(ctx.project)["roles"]
     assert roles["x1"] == 2 and roles["x2"] == 0 and roles["x-orch"] == 0
     assert "xbuild" not in roles  # shells have no prompt
+
+
+def test_rules_mention_verdict_and_task(ctx):
+    text = render_orchestrator_rules(ctx.project, ctx.cfg, ctx.cfg.tab("X")).read_text()
+    for word in ("hctrl task X --goal", "hctrl diff <run-id>", "hctrl verdict <run-id>", "검토 대기(exit 4)",
+                 "질문 대기(exit 3)", "Read 도구", "한 번에 하나씩", "다시 돌리지 말고", "`| head`", "백그라운드",
+                 '"loop"라는 말이 없어도', "제안"):
+        assert word in text, word
+
+
+def test_agents_are_told_to_read_flow_files_without_the_shell(ctx):
+    """Unattended: a shell command naming `.herdr-flow` goes to the user (unattended.SENSITIVE), so the run would wait."""
+    brief = render_agent_brief(ctx.project, ctx.cfg, ctx.cfg.member("x1")).read_text()
+    assert "`.herdr-flow`라는 글자를 넣지 마세요" in brief and "Read 도구" in brief

@@ -171,12 +171,13 @@ def test_test_command_on_the_dev_team_prompts(cx, srv):
     tpl = yaml.safe_load((Path(U.__file__).parent / "builtin_templates" / "dev-team.yaml").read_text())
     flow = copy.deepcopy(tpl["flows"]["dev-loop"])
     flow["tab"] = "dev"
+    flow["steps"][2]["agent"] = "dev-orch"
     judge_prompt = flow["steps"][1]["prompt"].replace("dev-team", "dev")
     flow["steps"][1]["prompt"] = judge_prompt
     data = data_of(cx)
     data["flows"]["dev-loop"] = flow
     out = post(srv, "loop-test", {"data": data, "flow": "dev-loop", "run": "pytest -q"})["flow"]
-    assert "PASS" not in out["steps"][1]["prompt"] and "실행해줘" in out["steps"][1]["prompt"]
+    assert "PASS" not in out["steps"][1]["prompt"] and "테스트로 작성해줘" in out["steps"][1]["prompt"]
     data["flows"]["dev-loop"] = out
     back = post(srv, "loop-test", {"data": data, "flow": "dev-loop", "run": ""})["flow"]
     assert back["steps"][1]["prompt"] == judge_prompt and templates  # round trip, nothing lost
@@ -313,7 +314,7 @@ def node(js):
 
 
 LOOP_PIECES = ("h", "code", "desc", "frow", "clone", "forSave", "loopSteps", "loopRounds", "failTarget", "verdictText", "tabFlowNames",
-               "tabsOfFlow", "allMembers", "hasOrch", "loopCard", "loopHead", "loopForm", "loopMembers")
+               "tabsOfFlow", "allMembers", "hasOrch", "loopCard", "reviewAt", "loopHead", "keepDefault", "loopForm", "loopMembers")
 
 
 def view(js, data):
@@ -354,8 +355,9 @@ def test_page_flow_head_asks_for_the_test_command_only_where_it_is_safe():
     flows["noshell"] = {"tab": "solo", "steps": [{"agent": "one", "prompt": "a"}, {"agent": "two", "prompt": "b", "fail_to": "one"}]}
     r = view("""
 const out = {}; for (const n of ["agentj", "shellj", "many", "lost", "noshell"]) {
-  const el = loopHead(n, S.data.flows[n]); out[n] = { text: text(el), inputs: all(el, "input").length, buttons: all(el, "button").map(text),
-    value: (all(el, "input")[0] || {}).value, label: (all(el, "input")[0] || { attrs: {} }).attrs["aria-label"] }; }
+  const el = loopHead(n, S.data.flows[n]), inputs = all(el, "input").filter((x) => x.attrs.type !== "checkbox");
+  out[n] = { text: text(el), inputs: inputs.length, buttons: all(el, "button").map(text),
+    value: (inputs[0] || {}).value, label: (inputs[0] || { attrs: {} }).attrs["aria-label"] }; }
 console.log(JSON.stringify(out));""", data)
     assert "↻ loop · 통과할 때까지 반복 (최대 3회)" in r["agentj"]["text"] and "최대 4회" in r["shellj"]["text"]
     assert "tester가 판정합니다 · 테스트 명령을 등록하면 더 정확합니다" in r["agentj"]["text"] and r["agentj"]["inputs"] == 1
@@ -390,7 +392,8 @@ console.log(JSON.stringify(out));""", yaml.safe_load(CONFIG))
 
 
 def dialog_script(api_body, *, edit=""):
-    return DOM + "".join(piece(n) for n in LOOP_PIECES + ("addLoopBody", "makeLoop", "openAddLoop", "opDialog", "setTestCommand",
+    return DOM + "".join(piece(n) for n in LOOP_PIECES + ("addLoopBody", "makeLoop", "openAddLoop", "opDialog", "setTestCommand", "changeLoop",
+                                                         "setReview",
                                                          "redrawKeepCaret")) + f"""
 const dlg = {{ open: false, showModal() {{ this.open = true; }}, close() {{ this.open = false; }} }};
 const body = {{ replaceChildren(...k) {{ this.kids = k; }}, kids: [] }};
@@ -489,3 +492,51 @@ def test_tab_flows_tab_name_ignores_case():
     assert "lower" in tab_flows(data, "dev") and "lower" in tab_flows(data, "Dev")
     data["flows"]["bad"] = {"tab": 5, "steps": [{"agent": "coder", "prompt": "x"}]}
     assert "bad" not in tab_flows(data, "dev")  # a non-string tab neither matches nor raises
+
+
+def test_loop_review_and_keep_endpoints(cx, srv):
+    data = data_of(cx)
+    data["flows"]["lp"] = {"tab": "dev", "steps": [{"agent": "coder", "prompt": "a"}, {"agent": "tester", "prompt": "b", "fail_to": "coder"}]}
+    on = post(srv, "loop-review", {"data": data, "flow": "lp", "on": True})["flow"]
+    assert on["rounds"] == 5 and on["steps"][-1]["agent"] == "dev-orch"
+    data["flows"]["lp"] = on
+    assert post(srv, "loop-keep", {"data": data, "flow": "lp"}) == {"keep": True}
+    kept = post(srv, "loop-test", {"data": data, "flow": "lp", "run": "make"})["flow"]
+    assert [s.get("agent") or s.get("shell") for s in kept["steps"]] == ["coder", "build", "tester", "dev-orch"]
+    moved = post(srv, "loop-test", {"data": data, "flow": "lp", "run": "make", "keep": False})["flow"]
+    assert [s.get("agent") or s.get("shell") for s in moved["steps"]] == ["coder", "tester", "build", "dev-orch"]
+    assert post(srv, "loop-review", {"data": data, "flow": "lp", "on": False})["flow"]["steps"] == on["steps"][:2]
+    bad(srv, "loop-review", {"data": data, "flow": "lp", "on": "yes"}, "확인")
+    bad(srv, "loop-test", {"data": data, "flow": "lp", "run": "make", "keep": "yes"}, "확인")
+    args = {"tab": "dev", "steps": ["coder", "tester"], "judge": "tester", "fail_to": "coder"}
+    made_ = post(srv, "loop", {"data": data_of(cx), **args, "review": True})
+    assert made_["flow"]["steps"][-1]["agent"] == "dev-orch" and made_["flow"]["rounds"] == 5
+
+
+@needs_node
+def test_page_review_toggle_and_keep_checkbox():
+    data = yaml.safe_load(CONFIG)
+    data["flows"]["lp"] = {"tab": "dev", "rounds": 5, "steps": [{"agent": "coder", "prompt": "a"},
+                           {"agent": "tester", "prompt": "b", "fail_to": "coder"}, {"agent": "dev-orch", "prompt": "r", "fail_to": "coder"}]}
+    data["flows"]["pair"] = {"tab": "dev", "steps": [{"agent": "coder", "prompt": "a"}, {"shell": "build", "run": "x", "fail_to": "coder"},
+                             {"agent": "tester", "prompt": "b", "fail_to": "coder"}]}
+    r = node(dialog_script("return p.endsWith('loop-keep') ? { keep: true } : { flow: { steps: [{ agent: 'coder', prompt: 'n' }] } };", edit=f"""
+S.data.flows = {json.dumps(data["flows"])};
+(async () => {{
+  const boxes = (el) => all(el, "input").filter((x) => x.attrs.type === "checkbox");
+  const el = loopHead("lp", S.data.flows.lp), pair = loopHead("pair", S.data.flows.pair);
+  await new Promise((done) => setTimeout(done, 0));
+  const [review, keep] = boxes(el);
+  const out = {{ labels: boxes(el).map((x) => x.attrs["aria-label"]), checked: [review.attrs.checked !== undefined || review.checked === true, keep.checked], pair: text(pair),
+    pairValue: all(pair, "input").find((x) => x.attrs.type !== "checkbox").value }};
+  all(el, "input").find((x) => x.attrs.type !== "checkbox").value = "make";
+  keep.on.change({{ target: {{ checked: false }} }});
+  await all(el, "button")[0].on.click();
+  S.data.flows.lp = {json.dumps(data["flows"]["lp"])};
+  await setReview("lp", false);
+  out.sent = calls.map((c) => [c.p.split("/").pop(), c.b.run, c.b.keep, c.b.on]);
+  console.log(JSON.stringify(out));
+}})();"""))
+    assert r["labels"] == ["lp orchestrator 검토", "lp agent 판정도 유지"] and r["checked"] == [True, True]
+    assert r["pairValue"] == "x" and "명령 바꾸기" in r["pair"] and "바꿀 수 없습니다" not in r["pair"]
+    assert r["sent"] == [["loop-keep", None, None, None], ["loop-test", "make", False, None], ["loop-review", None, None, False]]

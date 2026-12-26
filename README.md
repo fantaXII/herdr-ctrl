@@ -261,7 +261,7 @@ hctrl task X     # 탭 X의 task.md 보기 (4.2, 승인은 6장)
 - 그 사이 누가 파일을 고쳤으면 저장하지 않고 다시 불러올지 묻습니다.
 - 세션이 실행 중일 때 저장하면 탭 표시 이름은 바로 바뀌고, 창/agent 변경(창 닫기·추가, 재시작, 역할 알리기)은 **반영 창**이 떠서 항목별로 고른 뒤 [지금 반영]으로 적용합니다. [나중에]를 누르면 상단의 "변경 반영 (N)" 버튼이나 `_hc` 탭의 `c`(= `hctrl changes`)로 반영합니다. 반영에 실패한 변경은 대기 목록에 "지난 반영 실패 (HH:MM): 이유"로 남고(`pending_changes.json`의 `error`·`error_at`), `.herdr-flow/var/hc.log`에도 기록됩니다.
 
-**loop**: flow에 `fail_to`가 있으면(통과할 때까지 반복, [4.2](#42-loop-통과할-때까지-자동-반복)) 화면에 표시됩니다. 왼쪽 flow 목록에 `↻ 최대 N회`, flow 화면에 "↻ loop · 통과할 때까지 반복 (최대 N회)"와 판정 단계의 [판정]·"불합격이면 N단계 ○○(으)로", 탭 화면에 `loop: <flow 이름>`(누르면 그 flow로)이 나옵니다. 탭 화면의 **[+ loop 추가]**는 일하는 순서, 합격 판정, 불합격이면 돌려보낼 agent, 최대 회차(1~10), 테스트 명령(선택)을 고르면 탭 멤버 순서로 미리 채워 flow를 만들어 줍니다(`hctrl loop add`와 같은 규칙, orchestrator는 고를 수 없음). 만든 flow는 화면에만 들어가므로 **[저장]**해야 적용되고, 저장하지 않은 다른 편집은 그대로입니다. agent가 판정하는 loop에는 테스트 명령 입력 칸이 있어, 등록하면 쉘이 exit code로 판정하고(기준선을 쓰려면 `pytest -q --junitxml={junit}`처럼 `{junit}` 포함) 비우면 agent 판정으로 돌아갑니다. 이미 있는 loop의 순서·판정·회차 고치기는 아직 flow 화면의 단계 편집으로 합니다. 세션이 실행 중일 때 flow를 바꿔 저장하면 orchestrator의 규칙 파일(flow 목록)도 새로 써지고, 창에는 아무것도 보내지 않습니다(바로 알리려면 `hctrl role <orchestrator> --apply`).
+**loop**: flow에 `fail_to`가 있으면(통과할 때까지 반복, [4.2](#42-loop-통과할-때까지-자동-반복)) 화면에 표시됩니다. 왼쪽 flow 목록에 `↻ 최대 N회`, flow 화면에 "↻ loop · 통과할 때까지 반복 (최대 N회)"와 판정 단계의 [판정]·"불합격이면 N단계 ○○(으)로", 탭 화면에 `loop: <flow 이름>`(누르면 그 flow로)이 나옵니다. 탭 화면의 **[+ loop 추가]**는 일하는 순서, 합격 판정, 불합격이면 돌려보낼 agent, 최대 회차(1~10), 테스트 명령(선택)을 고르면 탭 멤버 순서로 미리 채워 flow를 만들어 줍니다(`hctrl loop add`와 같은 규칙, orchestrator는 고를 수 없음). 만든 flow는 화면에만 들어가므로 **[저장]**해야 적용되고, 저장하지 않은 다른 편집은 그대로입니다. agent가 판정하는 loop에는 테스트 명령 입력 칸이 있어, 등록하면 쉘이 exit code로 판정하고(기준선을 쓰려면 `pytest -q --junitxml={junit}`처럼 `{junit}` 포함) 비우면 agent 판정으로 돌아갑니다. 이미 있는 loop의 순서·판정·회차 고치기는 아직 flow 화면의 단계 편집으로 합니다. orchestrator가 있는 탭의 loop에는 **orchestrator 검토** 체크가 있습니다. 세션이 실행 중일 때 flow를 바꿔 저장하면 orchestrator의 규칙 파일(flow 목록)도 새로 써지고, 창에는 아무것도 보내지 않습니다(바로 알리려면 `hctrl role <orchestrator> --apply`).
 
 **탭 복사**: 탭 화면의 **[⧉ 탭 복사]**로 같은 구성의 팀을 하나 더 만듭니다(예: 기능별 팀). 새 탭 이름을 정하면 멤버 이름에 붙어 바뀌고(`coder` → `coder-login`, orchestrator는 `login-orch`), 이 탭의 flow(`tab:`이 이 탭이거나 모든 단계가 이 탭 멤버인 flow)도 새 이름으로 복사됩니다. 역할 상세(prompt)는 복사 직후부터 각 멤버의 **[✎ 역할 상세]**에서 보고 고칠 수 있고, [저장]할 때 새 멤버의 파일로 만들어집니다(같은 이름의 파일이 이미 있으면 그대로 두고 저장 결과에 알려 줍니다). 저장 전에 새로 추가한 멤버도 같은 방식으로 prompt를 쓸 수 있습니다. 대화 기록과 상태는 복사하지 않습니다. 두 팀이 같은 폴더에서 같은 파일을 고치지 않도록 **별도 worktree**(새 브랜치)가 기본으로 켜져 있습니다(git 저장소일 때).
 
@@ -269,13 +269,13 @@ hctrl task X     # 탭 X의 task.md 보기 (4.2, 승인은 6장)
 
 | 기본 템플릿 | 멤버 (모두 claude) | 하는 일 |
 |---|---|---|
-| `dev-team` | orchestrator(opus), coder(sonnet), tester(haiku), 쉘 build | 설계·분배 → 구현 → 테스트·git. loop flow `dev-loop`: 구현 → 테스트(판정, FAIL이면 다시 구현) |
-| `design-review-team` | orchestrator(opus), designer(opus), reviewer(sonnet), critic(opus) | 요구 → 설계 문서 → 일반 리뷰 + **적대적 리뷰** 반복(최대 3회, 사용자 확인) → 코드를 포함한 구현 spec. flow `design-draft`, `design-review`, `design-spec` |
-| `debug-team` | orchestrator(opus), investigator(opus), fixer(sonnet), verifier(haiku), 쉘 test | 증상 → root cause 확인 → 실패하는 재현 테스트 → 최소 수정 → 재현 테스트 + 기존 전체 테스트 통과. flow `debug` |
-| `review-team` | orchestrator(opus), reviewer(sonnet), critic(opus), fixer(sonnet) | 리뷰 대상 정리 → 일반 리뷰 + **반례·보안 리뷰** → orchestrator가 지적을 판정(수용/기각) → 수용된 지적만 수정 → 테스트 확인. flow `review` |
-| `docs-team` | orchestrator(sonnet), writer(sonnet), checker(haiku) | 문서 작성 → 명령·옵션·경로·코드 예시를 실제로 실행하거나 코드와 대조해 검증 → 수정. flow `docs` |
+| `dev-team` | orchestrator(opus), coder(sonnet), tester(haiku), 쉘 build | 설계·분배 → 구현 → 테스트 → orchestrator 검토. loop `dev-loop` |
+| `design-review-team` | orchestrator(opus), designer(opus), reviewer(sonnet), critic(opus) | 요구 → 설계 문서 → 일반 리뷰 + **적대적 리뷰** loop → 사용자 승인 → 구현 spec loop. flow `design-draft`, loop `design-loop`, `spec-loop` |
+| `debug-team` | orchestrator(opus), investigator(opus), fixer(sonnet), verifier(sonnet), 쉘 test | 증상 → root cause 확인 → 실패하는 재현 테스트 → 최소 수정 → 재현 테스트 + 기존 전체 테스트 → orchestrator 검토. loop `debug-loop` |
+| `review-team` | orchestrator(opus), reviewer(sonnet), critic(opus), fixer(sonnet), 쉘 test | 일반 리뷰 + **반례·보안 리뷰**(flow `review`) → orchestrator가 판정하고 사용자가 확인 → 수용한 지적만 수정하는 loop `fix-loop` |
+| `docs-team` | orchestrator(sonnet), writer(sonnet), checker(sonnet) | 문서 작성 → 명령·옵션·경로·코드 예시를 실제로 실행하거나 코드와 대조 → orchestrator 검토. loop `docs-loop` |
 
-- 작업 내용은 orchestrator 창에 말로 주면 됩니다. orchestrator가 `.herdr-flow/work/<탭 ID>/` 아래 작업 파일(task.md / brief.md / issue.md / target.md)에 정리한 뒤 flow를 돌리고, 반복(리뷰 재실행, 수정 후 재검증)과 판정을 맡습니다. 같은 템플릿을 두 번 추가하면(기능별 팀) 두 번째 팀의 멤버·flow 이름과 작업 폴더가 바뀌고, 역할 상세와 flow prompt 속 이름도 함께 바뀝니다.
+- 작업 내용은 orchestrator 창에 말로 주면 됩니다. orchestrator가 `.herdr-flow/work/<탭 ID>/` 아래 `task.md`에 정리한 뒤(`hctrl task`) 팀의 loop를 돌리고 마지막에 검토합니다. 내장 팀은 "loop"라고 말하지 않아도 정해진 loop(최대 5회)로 진행합니다. 이미 만들어 둔 탭과 같은 이름의 내 템플릿은 바뀌지 않습니다. 같은 템플릿을 두 번 추가하면(기능별 팀) 두 번째 팀의 멤버·flow 이름과 작업 폴더가 바뀌고, 역할 상세와 flow prompt 속 이름도 함께 바뀝니다.
 - 기본 템플릿은 hctrl에 들어 있어 고칠 수 없습니다. 탭으로 추가해 고친 뒤 **[＋ 템플릿 만들기]**(템플릿 화면 위쪽)하면 내 템플릿이 됩니다. 같은 이름으로 저장하면 기본 템플릿을 덮어쓰고, 그 내 템플릿을 지우면(**[기본값으로 되돌리기]**) 기본 템플릿이 돌아옵니다.
 - 내 템플릿은 프로젝트 밖(`~/.config/herdr_ctl/templates/`)에 저장됩니다. 담기는 것은 탭 구성(모델·역할·권한·limits 등), 그 탭의 flow, 멤버별 역할 상세(prompt) 전문이고, 작업 폴더(`cwd`)·`worktree`·표시 이름은 빠집니다. 저장된 설정으로 만들어지므로 먼저 [저장]하세요. 템플릿 화면의 **[편집]**(멤버·역할 상세·flow·이름 바꾸기)과 삭제로 고칩니다. 기본 템플릿은 [편집]을 누르면 내 템플릿이나 프로젝트 템플릿으로 복사한 사본을 편집합니다.
 - 내 템플릿이 생기면 목록에서 내 템플릿이 위에 펼쳐지고 기본 템플릿은 접힙니다(펼침 상태는 브라우저가 기억합니다).
@@ -345,7 +345,7 @@ orchestrator? [claude/opus] / none
 검사 중... ✔ 오류 0, 경고 0
 ```
 
-[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team`, `review-team`, `docs-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). `hctrl init`의 기본 flow는 [loop](#42-loop-통과할-때까지-자동-반복)입니다: 테스트 명령을 적으면 그 명령이 판정해 첫 agent로 되돌리고, 비우면 마지막 agent가 판정해 바로 앞 agent로 되돌립니다(agent가 1개이고 명령이 없으면 만들지 않습니다). 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
+[팀 템플릿](#11-설정-화면-hctrl-ui)(기본 `dev-team`, `design-review-team`, `debug-team`, `review-team`, `docs-team` 또는 내 템플릿)으로 바로 시작하려면 `hctrl init --template <이름>`을 씁니다(묻는 것 없이 템플릿 탭·flow·역할 상세로 config.yaml을 만듭니다). `hctrl init`의 기본 flow는 [loop](#42-loop-통과할-때까지-자동-반복)입니다: 테스트 명령을 적으면 그 명령이 판정해 첫 agent로 되돌리고, 비우면 마지막 agent가 판정해 바로 앞 agent로 되돌립니다(agent가 1개이고 명령이 없으면 만들지 않습니다). orchestrator가 있는 탭에는 orchestrator 검토가 마지막 단계로 붙습니다. 탭을 추가할 때는 `hctrl init --tab work2`를 씁니다. 기본 이름은 탭이 `work1`, `work2`…, agent가 역할에 맞춘 `coder`, `tester`, `reviewer`, `helper`(이미 있으면 `coder2`…), 쉘이 `build`입니다.
 
 ### 검사: `hctrl check` (자동)
 
@@ -765,6 +765,7 @@ hctrl loop X                          # 탭 X의 loop 실행 (여러 개면 --fl
 hctrl loop add X --steps x1,x2 --judge x2 --fail-to x1        # loop 만들기
 hctrl loop add X --steps x1 --judge xbuild --fail-to x1 --run "python -m pytest --junitxml={junit}"
 hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop를 의견과 함께 더 돌리기
+hctrl loop review X on                 # 마지막에 orchestrator 검토 켜기/끄기 (off)
 ```
 
 - 시작하기 전에 `.herdr-flow/work/<탭>/task.md`에 `## 완료 기준`이 있어야 합니다(worktree 탭이면 그 worktree 아래). 판정자는 이것을 기준으로 봅니다. 직접 써도 되고 아래 `hctrl task`로 써도 됩니다.
@@ -778,7 +779,12 @@ hctrl loop X --continue "세션 만료부터 고쳐"   # 회차를 다 쓴 loop�
 
 ### orchestrator 검토
 
-loop의 **마지막** 단계를 그 탭의 orchestrator 판정으로 두면, orchestrator가 바뀐 내용을 직접 읽고 통과시킵니다. 지금은 `config.yaml`에 직접 적습니다.
+loop의 **마지막** 단계를 그 탭의 orchestrator 판정으로 두면, orchestrator가 바뀐 내용을 직접 읽고 통과시킵니다.
+
+- orchestrator가 있는 탭에 새로 만드는 loop(`hctrl loop add`, `hctrl init`, 화면의 [+ loop 추가])에는 기본으로 들어갑니다. 빼려면 `--no-review`(화면은 체크 해제). `rounds`를 적지 않았으면 5가 됩니다. 이미 있는 loop는 바뀌지 않습니다.
+- 있는 loop는 `hctrl loop review <탭> [--flow 이름] on|off`나 flow 화면의 **orchestrator 검토** 체크로 바꿉니다. 켜는 것은 orchestrator도 할 수 있지만 **끄는 것은 사용자만** 합니다.
+- 화면에서 테스트 명령을 등록할 때 **agent 판정도 유지**를 켜면 명령이 먼저 판정하고 agent가 이어서 판정합니다. 검토가 있는 loop의 agent 판정 지시가 hctrl이 만든 문장이 아니면(`debug-team`, `review-team` 등) 기본으로 켜지고, `dev-team`처럼 테스트 작성 지시로 바꿀 수 있으면 꺼집니다.
+- 이전 버전의 hctrl은 orchestrator 단계가 있는 `config.yaml`을 오류로 거부합니다. 같은 프로젝트를 함께 쓰는 PC는 모두 업데이트하세요.
 
 ```yaml
 flows:

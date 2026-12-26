@@ -1,6 +1,6 @@
 # loop v0.2 구현 spec
 
-- 상태: **구현 전**. 아래의 `hctrl task`/`diff`/`verdict`와 orchestrator 검토 단계는 아직 없는 기능입니다.
+- 상태: **구현됨**(1단계 v2.40.0, 2단계 v2.41.0, 3단계 v2.42.0).
 - 기준 커밋: `4fc7982` (v2.39.0). 파일:줄은 이 커밋의 `src/herdr_ctl/` 기준입니다.
 - 관련 문서: [설계와 고민한 과정](hctrl_loop_v02.md), [리뷰](hctrl_loop_v02_review.md), [v1](hctrl_loop.md). v02와 다르면 이 문서를 따릅니다.
 
@@ -726,6 +726,7 @@ DEV_TEAM_PROMPTS = [
 - `templates.instantiate`(580-600): 단계의 `@orch`를 `orch_name(tab_id)`로.
 - `templates.parse_import`(451): 단계 agent를 지금은 검사하지 않습니다. `@orch` 단계가 있는데 `tab.orchestrator`가 없으면 `템플릿에 @orch 단계가 있는데 tab.orchestrator가 없습니다`.
 - `ui_page.html`의 `copyTab`(1101-1130)은 `copyPlan`(983)이 넣은 `names[src.orchKey]`로 이미 `st.agent`·`st.fail_to`를 바꿉니다. 테스트만 추가. 템플릿 편집 화면이 `@orch` 단계를 보여 주는지는 3b에서 확인합니다.
+- 탭 ID가 바뀌는 곳(추가·복사·이름 변경·가져오기)은 작업 폴더 경로와 함께 `hctrl loop <탭>`, `hctrl loop add|review <탭>`, `hctrl task <탭>`의 탭 이름도 바꿉니다(`templates.work_path_fix`, `copyTab`). 화면의 탭 복사도 경로·명령·flow와 역할 상세 속 멤버·flow 이름을 바꿉니다(쉘 단계의 명령은 경로만).
 
 ### 9.2 팀 정의
 
@@ -863,10 +864,11 @@ flows:
 - 사용자가 loop로 해 달라고 하면:
   - loop flow가 있으면 `hctrl task {tab} --goal '…' --done '…'`로 작업(`.herdr-flow/work/{tab}/task.md`)을 저장하고(긴 내용은 문서로 써서 `--ref`), 사용자에게 보여 준 뒤 `hctrl loop {tab} --detach` → `hctrl wait <run-id>`. 여러 개면 `--flow <이름>`.
   - 없으면 초안(순서 / 합격 판정 / 되돌릴 곳 / 최대 회차)을 보여 주고 **동의를 받고** `hctrl loop add {tab} --steps a,b --judge b --fail-to a`를 실행합니다(판정자가 쉘이면 `--run "<명령>"`). 필요한 agent가 없으면 먼저 묻습니다.
-- "될 때까지"처럼 말하면 loop를 **제안**만 합니다. 같은 문제로 두 번째 수정을 시키게 될 때도 한 번만 제안합니다.
+- 역할 지시가 이 팀의 진행 방법을 loop로 정했으면 "loop"라는 말이 없어도 그대로 합니다. 그 밖에 "될 때까지"처럼 말하면 loop를 **제안**만 합니다. 같은 문제로 두 번째 수정을 시키게 될 때도 한 번만 제안합니다.
 - `hctrl wait`의 결과:
-  - 검토 대기(exit 4): 안내대로 `hctrl diff <run-id>`로 변경을 다 읽고 `hctrl verdict <run-id> pass` 또는 `fail '고칠 점'`, 그리고 다시 `hctrl wait`. 결과 파일의 주장만 믿고 판정하지 않습니다.
+  - 검토 대기(exit 4): 안내대로 `hctrl diff <run-id>`로 변경을 다 읽고 `hctrl verdict <run-id> pass` 또는 `fail '고칠 점'`, 그리고 다시 `hctrl wait`. 결과 파일의 주장만 믿고 판정하지 않고, agent가 돌린 테스트는 다시 돌리지 말고 결과 파일을 읽습니다.
   - 질문 대기(exit 3): `hctrl pending`, `hctrl answer`.
+- 결과 파일은 Read 도구로 읽고, `hctrl` 명령은 한 번에 하나씩 경로를 그대로 적습니다 (변수·`;`·`&&`로 묶으면 승인 창이 뜹니다).
 - loop가 도는 동안 이 탭에 `hctrl send`/`run`을 하지 않습니다.
 - 끝나면 `{runs}/<run-id>/summary.md`를 확인해 보고합니다. 회차 초과면 사용자 의견을 받아 `hctrl loop {tab} --continue "<의견>" --detach`.
 - 무인 중에는 사용자가 승인한 작업만 시작됩니다. 거절되면 다시 시도하지 말고 사용자를 기다립니다.
@@ -893,7 +895,7 @@ flows:
 | 종류 | CLI | 모델 | 상태 |
 |---|---|---|---|
 | claude | Claude Code 2.1.358 | Sonnet 5.6 (`sonnet`) | 측정 |
-| opencode 2.x | opencode 2.6.4 | GLM-5.4 (`zai-coding-plan/glm-5.4`) | 승인 창·출력 한도 측정. `wait`는 사용 한도으로 못 함 |
+| opencode 2.x | opencode 2.6.4 | GLM-5.4 (`zai-coding-plan/glm-5.4`) | 승인 창·출력 한도 측정. `wait`·exit 4·`##` heredoc은 사용 한도로 못 함(2026-12-26 재시도도 못 함) |
 | agy | agy 1.6.4 | `gemini-4-carbon-medium` | **확인 못 함**: 임시 폴더에서 '폴더 신뢰' 창이 뜸. 수락하면 전역 설정이 바뀌어 누르지 않음 |
 
 opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
@@ -955,7 +957,7 @@ opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
 - `PAGE_LINES=300`, `PAGE_BYTES=12_000`은 그대로입니다.
 - `taskcmd.STDIN_ORCH_KINDS = {"claude", "opencode"}` (§6). agy는 재기 전까지 뺍니다.
 - claude의 `wait`는 끊기지 않고 백그라운드로 넘어갑니다. 안내는 '다시 부르지 말고 알림을 기다렸다가 출력 파일 읽기'입니다(§3.4).
-- **남은 실측:** agy 전체, opencode의 `wait`·exit 4와 `##` heredoc. 2c를 켜기 전에 잽니다.
+- **남은 실측:** agy 전체, opencode의 `wait`·exit 4와 `##` heredoc. 2026-12-26에 opencode를 다시 시도했지만 사용 한도로 재지 못했습니다.
 
 | 실측 | 결과가 나쁘면 |
 |---|---|
@@ -1052,6 +1054,15 @@ opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
 
 `pytest`, `ruff check`, 실제 herdr에서 dev-team loop를 사람/무인 각 1회: 검토 FAIL → 다음 회차 → PASS, 무인은 승인 → 시작 → 자동 검토까지.
 
+#### 4단계 결과 (2026-12-26)
+
+방법: claude 2.1.358, 전용 herdr 세션, 임시 프로젝트·상태 폴더, 작업 폴더의 `hctrl`. 내장 템플릿을 `init`으로 만들고 opus 자리는 sonnet으로 낮춤.
+
+- **사람 모드 dev-team, 2회:** "loop"라는 말 없이 요청하면 orchestrator가 역할 문장만으로 `task` → 사용자 확인 → `loop --detach` → `wait` → `diff`(파일별) → `verdict`까지 갔습니다. 둘 다 1회차 PASS라 **orchestrator 스스로의 FAIL은 보지 못했습니다**. coder 역할에 심은 문제(범위 밖 설정 변경, 디버그 `print`)는 coder가 거절하거나 orchestrator가 `task.md`에서 미리 막았습니다.
+- **무인 approve debug-team(테스트 명령을 keep으로 등록):** 승인 → `auto on approve` → `done`. 처음 두 run은 verifier의 셸 명령에 `.herdr-flow`라는 글자가 들어가 사용자에게 올라가 멈췄습니다. 작업 규칙 문장을 고친 세 번째 run은 사용자 개입 없이 끝났습니다.
+- **나머지 템플릿:** `init --template` → `check` 오류 0, 렌더링한 orchestrator 규칙의 탭 이름·flow 목록이 맞고 서로 어긋나는 문장은 없었습니다.
+- **고친 것:** 시작 확인 창에 응답한 뒤에도 `status`가 "시작 중 확인 대기"를 계속 보여 orchestrator가 사용자에게 응답을 부탁하던 것.
+
 ### 2c 실제 claude 확인 (claude 2.1.358, orchestrator sonnet·readonly, 작업 agent haiku·edit)
 
 - 사람 모드: orchestrator가 `task` → `loop --detach` → `wait`(224초, 백그라운드로 넘어간 뒤 exit 4) → `diff` → `verdict`까지 갔습니다. 1회차 FAIL(사용자 `verdict`) → 2회차 → PASS → `done`.
@@ -1076,6 +1087,7 @@ opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
 - 탭을 지워도 `approvals/<탭>.json`은 남습니다(경로·내용이 같아야 쓰임).
 - opencode 1.x는 `readonly`가 적용되지 않고 확인하지 못했습니다.
 - agy의 승인 창·출력 한도·`wait`, opencode 2.x의 `wait`는 아직 재지 못했습니다(§10 0단계).
+- 무인에서 작업 agent의 셸 명령에 `.herdr-flow` 같은 글자가 있으면 읽기 전용이어도 사용자에게 올라가 run이 기다립니다. 작업 규칙 문장으로 줄일 뿐이고 LLM이 지키지 않을 수 있습니다.
 - 셸 출력 한도는 각 CLI의 기본 설정에서 잰 값입니다. 사용자가 낮추면 쪽이 잘릴 수 있고, 열람 검사는 이를 모릅니다.
 - 사용자가 직접 입력한 시각을 읽지 못하면(대화 기록 없음) 끝난 무인 구간 뒤에는 무인으로 봅니다. 사용자가 직접 시작하면 됩니다.
 

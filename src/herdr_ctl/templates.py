@@ -151,10 +151,26 @@ def tab_flows(data: dict, tab_id: str) -> list[str]:
 
 
 def work_path_fix(old: str, new: str):
-    """text → the same with the team work folder `.herdr-flow/work/<old>/` renamed to `<new>/` (other values as they
-    are). The trailing slash keeps `dev` from matching `dev-team`. Saving templates and renaming tabs share it."""
+    """text → the same with what names the tab `old` renamed to `new` (other values as they are): the team work folder
+    `.herdr-flow/work/<old>/` and the commands that take the tab (`hctrl loop <old>`, `hctrl task <old>`). The trailing
+    slash and the end of the name keep `dev` from matching `dev-team`. Saving templates and renaming tabs share it."""
     before, after = f".herdr-flow/work/{old}/", f".herdr-flow/work/{new}/"
-    return lambda x: x.replace(before, after) if isinstance(x, str) else x
+    command = re.compile(rf"(hctrl (?:loop (?:add |review )?|task )(?:--tab )?){re.escape(old)}(?![\w-])")
+
+    def fix(x):
+        if not isinstance(x, str) or old == new:
+            return x
+        return command.sub(lambda m: m.group(1) + new, x.replace(before, after))
+    return fix
+
+
+def rename_refs(text: str, names: dict[str, str]) -> str:
+    """`text` with the member and flow names in `names` renamed: whole names only, in one pass (ui_page renameRefs)."""
+    keys = sorted((k for k, v in names.items() if k and v != k), key=len, reverse=True)
+    if not keys:
+        return text
+    found = re.compile(rf"(^|[^A-Za-z0-9_-])({'|'.join(map(re.escape, keys))})(?![A-Za-z0-9_-])")
+    return found.sub(lambda m: m.group(1) + names[m.group(2)], text)
 
 
 def fix_flow_paths(flow, fix) -> list[tuple[int, str, str]]:
@@ -592,8 +608,7 @@ def instantiate(t: dict, tab_id: str) -> tuple[dict, dict, dict[str, str]]:
     """(tab, flows, role texts by member) for a NEW project: member names stay as saved
     (nothing to collide with); the orchestrator follows the tab id."""
     tab = copy.deepcopy(t["tab"])
-    old, new = f".herdr-flow/work/{t['name']}/", f".herdr-flow/work/{tab_id}/"  # the team work folder
-    fix = (lambda x: x.replace(old, new) if isinstance(x, str) else x) if old != new else (lambda x: x)
+    fix = work_path_fix(t["name"], tab_id)  # the team work folder and the commands naming the tab
     flows = {}
     for fname, f in (t.get("flows") or {}).items():
         f = copy.deepcopy(f)

@@ -1114,9 +1114,14 @@ function copyTab(o, plan, quiet) {
     const n = copyName(f, new Set(Object.keys(d.flows).map((x) => x.toLowerCase())), src.id, o.id, 64, null);
     flowNames[f] = n; d.flows[n] = null;  // reserve the name for the next flow
   }
-  const refs = src.kind === "tpl" ? { ...Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith("@"))), ...flowNames } : {};
-  const work = (txt) => src.kind === "tpl" && src.id !== o.id ? txt.split(".herdr-flow/work/" + src.id + "/").join(".herdr-flow/work/" + o.id + "/") : txt;
+  const shells = new Set(Object.keys(src.tab.shells || {}));
+  const refs = { ...Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith("@") && (src.kind === "tpl" || !shells.has(k)))), ...flowNames };
+  // the team work folder and the commands naming the tab (`hctrl loop <tab>`) follow the new tab id
+  const work = (txt) => src.id === o.id ? txt : txt.split(".herdr-flow/work/" + src.id + "/").join(".herdr-flow/work/" + o.id + "/")
+    .replace(new RegExp("(hctrl (?:loop (?:add |review )?|task )(?:--tab )?)" + src.id + "(?![\\w-])", "g"), "$1" + o.id);
   const fix = (txt) => typeof txt === "string" ? work(renameRefs(txt, refs)) : txt;
+  // a command may hold a member's name as a plain word ("npm test"): a tab copy changes only its paths
+  const fixRun = (txt) => src.kind === "tpl" ? fix(txt) : typeof txt === "string" ? work(txt) : txt;
   if (o.flows) for (const f of plan.flows) {
     const n = flowNames[f];
     const c = clone(src.flows[f]);
@@ -1124,16 +1129,15 @@ function copyTab(o, plan, quiet) {
     for (const st of c.steps || []) {
       if (st.agent in map) st.agent = map[st.agent]; if (st.shell in map) st.shell = map[st.shell];
       if (st.fail_to in map) st.fail_to = map[st.fail_to];
-      if (st.prompt) st.prompt = fix(st.prompt); if (st.run) st.run = fix(st.run);
+      if (st.prompt) st.prompt = fix(st.prompt); if (st.run) st.run = fixRun(st.run);
     }
     d.flows[n] = c;
   }
   if (o.roles) {
-    const shells = new Set(Object.keys(src.tab.shells || {}));
     for (const [a, b] of Object.entries(map)) {
       if (shells.has(a)) continue;  // shells have no role
       if (src.kind === "tpl") { if (src.roles[a] !== undefined) S.roleTexts[b] = fix(src.roles[a]); }
-      else if (S.roleTexts[a] !== undefined) S.roleTexts[b] = S.roleTexts[a];  // copy of an unsaved template tab
+      else if (S.roleTexts[a] !== undefined) S.roleTexts[b] = fix(S.roleTexts[a]);  // copy of an unsaved template tab
       else S.copies[b] = S.copies[a] || a;  // copy of an unsaved copy: take the saved original
     }
   }
@@ -1488,13 +1492,15 @@ function editTplBody(o) {
     const flowBox = (fn, f) => {
       f.steps = f.steps || [];
       const move = (i, d) => { const j = i + d; if (j < 0 || j >= f.steps.length) return; [f.steps[i], f.steps[j]] = [f.steps[j], f.steps[i]]; redraw(); };
-      const optsOf = (list, cur) => [...list, ...(cur && !list.includes(cur) ? [cur] : [])].map((x) => h("option", { value: x, selected: x === cur }, x + (list.includes(x) ? "" : " (없음)")));
+      const optsOf = (list, cur) => [...list, ...(cur && !list.includes(cur) ? [cur] : [])].map((x) => h("option", { value: x, selected: x === cur },
+        (x === "@orch" ? "◆ orchestrator" : x) + (list.includes(x) ? "" : " (없음)")));
+      const agentsAndOrch = hasOrch(o.tab) ? [...members, "@orch"] : members;
       const stepRow = (st, i) => st.shell !== undefined
         ? h("div", { class: "tpledstep" }, h("span", { class: "shellstep" }, "⚠ " + (i + 1) + "."),
           h("select", { "aria-label": "쉘", onchange: (e) => { st.shell = e.target.value; } }, optsOf(shells, st.shell)),
           h("input", { "aria-label": "shell 명령", value: st.run || "", placeholder: "이 PC에서 실행되는 명령", oninput: (e) => { st.run = e.target.value; } }))
         : h("div", { class: "tpledstep" }, h("span", {}, (i + 1) + "."),
-          h("select", { "aria-label": "agent", onchange: (e) => { st.agent = e.target.value; } }, optsOf(members, st.agent)),
+          h("select", { "aria-label": "agent", onchange: (e) => { st.agent = e.target.value; } }, optsOf(agentsAndOrch, st.agent)),
           h("textarea", { rows: 2, "aria-label": "prompt", oninput: (e) => { st.prompt = e.target.value; } }, st.prompt || ""));
       return h("div", { class: "card tpledflow" },
         h("div", { class: "row" }, h("input", { "aria-label": "flow 이름", value: fn, size: 20, onchange: (e) => {
@@ -1528,7 +1534,8 @@ function editTplCheck(o) {  // what the page can see is wrong before asking the 
   const names = editTplMembers(o);
   for (const [fn, f] of Object.entries(o.flows)) for (const [i, st] of (f.steps || []).entries()) {
     const who = st.shell !== undefined ? st.shell : st.agent;
-    if (st.shell !== undefined ? !(st.shell in o.tab.shells) : !(who in o.tab.agents || String(who).endsWith("-orch")))  // a tab-saved template names its orchestrator "<tab>-orch"
+    const orch = hasOrch(o.tab) && (who === "@orch" || String(who).endsWith("-orch"));  // a tab-saved template says "@orch"
+    if (st.shell !== undefined ? !(st.shell in o.tab.shells) : !(who in o.tab.agents || orch))  // a tab-saved template names its orchestrator "<tab>-orch"
       return "flow '" + fn + "' " + (i + 1) + "단계가 없는 멤버를 가리킵니다: " + who;
   }
   return names.length || hasOrch(o.tab) ? "" : "멤버가 하나도 없습니다";
@@ -2999,7 +3006,7 @@ function renderSamples() {
     const chips = [];
     s.steps.forEach((x, i) => {
       if (i) chips.push(h("span", { class: "chip-arrow" }, "shell" in s.steps[i - 1] && s.steps[i - 1].on_fail === "continue" ? "┄▶" : "─▶"));
-      chips.push(h("span", { class: "chip" + ("shell" in x ? " shell" : "") }, ("shell" in x ? "$ " + x.shell : "● " + x.agent)));
+      chips.push(h("span", { class: "chip" + ("shell" in x ? " shell" : "") }, ("shell" in x ? "$ " + x.shell : x.agent === "@orch" ? "◆ orchestrator" : "● " + x.agent)));
     });
     return h("button", { class: "sample", onclick: () => addSample(s) },
       h("span", { class: "sample-title" }, s.title),
@@ -3168,44 +3175,73 @@ function loopCard(tname, t) {
         : h("span", { class: "muted" }, "loop 없음 · 통과할 때까지 자동으로 고치고 다시 확인합니다"),
       h("span", { class: "grow" }), add));
 }
+function reviewAt(steps, tab) {  // the orchestrator's review: the last step, the tab's orchestrator with a fail_to (loopgen)
+  const last = steps[steps.length - 1];
+  return last && tab && last.agent === tab.toLowerCase() + "-orch" && last.fail_to ? steps.length - 1 : -1;
+}
 function loopHead(fname, f) {
-  const d = S.data, steps = f.steps, at = loopSteps(f), j = at[0], st = steps[j];
+  const d = S.data, steps = f.steps, tabs = tabsOfFlow(d, fname), tab = tabs.length === 1 ? tabs[0] : "";
+  const review = reviewAt(steps, tab), at = loopSteps(f).filter((i) => i !== review), j = at[0], st = steps[j];
   const box = h("div", { class: "loopbox" },
     h("p", { style: "margin:0" }, h("b", {}, "↻ loop · 통과할 때까지 반복 (최대 " + loopRounds(f) + "회)")));
   const note = (...parts) => box.append(h("p", { class: "muted small", style: "margin:4px 0" }, ...parts));
-  const byShell = st.shell !== undefined;
-  if (at.length !== 1 || failTarget(steps, j) < 0 || (!byShell && st.agent === st.fail_to)) {
+  if (tab && hasOrch(d.tabs[tab])) box.append(h("label", { class: "row small" },
+    h("input", { type: "checkbox", checked: review >= 0, "aria-label": fname + " orchestrator 검토", onchange: (e) => setReview(fname, e.target.checked) }),
+    "orchestrator 검토 (마지막에 orchestrator가 변경을 읽고 판정)"));
+  if (!st) { note("orchestrator 검토만 판정합니다. 테스트 명령은 아래 단계에서 고치세요."); return box; }
+  const byShell = st.shell !== undefined, next = steps[j + 1];
+  // a command and right after it an agent, both sending a FAIL to the same agent ("agent 판정도 유지")
+  const pair = at.length === 2 && at[1] === j + 1 && byShell && !!next.agent && next.fail_to === st.fail_to;
+  if ((at.length !== 1 && !pair) || failTarget(steps, j) < 0 || (!byShell && st.agent === st.fail_to)) {
     note("판정이 여러 곳이거나 모양이 달라 테스트 명령을 여기서 바꿀 수 없습니다. 아래 단계에서 고치세요.");
     return box;
   }
-  const tabs = tabsOfFlow(d, fname);
-  if (tabs.length !== 1) { note("어느 탭의 flow인지 알 수 없어 테스트 명령을 여기서 바꿀 수 없습니다. 아래 단계에서 고치세요."); return box; }
-  if (!byShell && !Object.keys(d.tabs[tabs[0]].shells || {}).length) {
-    note(st.agent + "가 판정합니다 · 테스트 명령을 등록하려면 탭 '" + tabs[0] + "'에 쉘 창을 먼저 추가하세요.");
+  if (!tab) { note("어느 탭의 flow인지 알 수 없어 테스트 명령을 여기서 바꿀 수 없습니다. 아래 단계에서 고치세요."); return box; }
+  if (!byShell && !Object.keys(d.tabs[tab].shells || {}).length) {
+    note(st.agent + "가 판정합니다 · 테스트 명령을 등록하려면 탭 '" + tab + "'에 쉘 창을 먼저 추가하세요.");
     return box;
   }
   note(byShell ? "테스트 명령이 판정합니다 (exit code). 비우고 누르면 agent 판정으로 되돌립니다."
     : st.agent + "가 판정합니다 · 테스트 명령을 등록하면 더 정확합니다");
   const input = h("input", { value: byShell ? st.run || "" : "", "aria-label": fname + " 테스트 명령",
     placeholder: "pytest -q --junitxml={junit}", style: "flex:1;min-width:200px" });
+  // "agent 판정도 유지": null (the server decides) until its default is here or the user picks
+  let keep = null;
+  const keepBox = byShell ? null : h("input", { type: "checkbox", "aria-label": fname + " agent 판정도 유지",
+    onchange: (e) => { keep = e.target.checked; } });
   box.append(h("div", { class: "row" }, input,
-    h("button", { onclick: () => setTestCommand(fname, input.value) }, byShell ? "명령 바꾸기" : "명령 등록")));
+    h("button", { onclick: () => setTestCommand(fname, input.value, keep) }, byShell ? "명령 바꾸기" : "명령 등록")));
+  if (keepBox) {
+    box.append(h("label", { class: "row small" }, keepBox, "agent 판정도 유지 (명령이 먼저, " + st.agent + "가 이어서 판정)"));
+    if (review >= 0) keepDefault(fname).then((v) => { if (keep === null && v !== null) keepBox.checked = keep = v; });
+  }
   note("처음부터 실패하는 테스트가 있으면 명령에 ", code("{junit}"), "을 넣으세요. 새로 생긴 실패만 가립니다 (예: ",
     code("pytest -q --junitxml={junit}"), ").");
   return box;
 }
-async function setTestCommand(fname, run) {
-  const d = S.data, f = d.flows[fname], before = JSON.stringify(f);
-  const byShell = f.steps[loopSteps(f)[0]].shell !== undefined;
-  if (!run.trim() && !byShell) { toast("테스트 명령을 입력하세요"); return; }
-  if (!run.trim() && !confirm("테스트 명령을 지우고 agent가 판정하게 할까요?")) return;
+async function keepDefault(fname) {
+  try { return (await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/loop-keep", { data: forSave(S.data), flow: fname })).keep; }
+  catch (e) { return null; }
+}
+// replaces one flow with what the server made of the page's unsaved data
+async function changeLoop(fname, path, extra, done) {
+  const d = S.data, before = JSON.stringify(d.flows[fname]);
   try {
-    const res = await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/loop-test", { data: forSave(d), flow: fname, run });
-    if (S.data !== d || JSON.stringify(d.flows[fname]) !== before) { toast("그 사이 flow가 바뀌었습니다. 다시 눌러 주세요."); return; }
+    const res = await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/" + path, { data: forSave(d), flow: fname, ...extra });
+    if (S.data !== d || JSON.stringify(d.flows[fname]) !== before) { toast("그 사이 flow가 바뀌었습니다. 다시 눌러 주세요."); render(); return; }
     d.flows[fname] = res.flow;
     changed();
-    toast("flow '" + fname + "'의 판정을 바꿨습니다. [저장]을 눌러야 적용됩니다.");
-  } catch (e) { toast(e.message); }
+    toast(done + " [저장]을 눌러야 적용됩니다.");
+  } catch (e) { toast(e.message); render(); }  // a checkbox goes back to what the data says
+}
+async function setTestCommand(fname, run, keep) {
+  const byShell = S.data.flows[fname].steps[loopSteps(S.data.flows[fname])[0]].shell !== undefined;
+  if (!run.trim() && !byShell) { toast("테스트 명령을 입력하세요"); return; }
+  if (!run.trim() && !confirm("테스트 명령을 지우고 agent가 판정하게 할까요?")) return;
+  await changeLoop(fname, "loop-test", { run, keep: keep === undefined ? null : keep }, "flow '" + fname + "'의 판정을 바꿨습니다.");
+}
+async function setReview(fname, on) {
+  await changeLoop(fname, "loop-review", { on }, "flow '" + fname + "'의 orchestrator 검토를 " + (on ? "켰습니다." : "껐습니다."));
 }
 // what the [+ loop 추가] dialog shows and would send: guesses from the tab until the user picks
 function loopForm(o, agents, shells) {
@@ -3231,7 +3267,8 @@ function loopMembers(tname) {
   return { agents: Object.keys(t.agents || {}), shells: Object.keys(t.shells || {}) };
 }
 function openAddLoop(tname) {
-  addLoopBody({ tab: tname, steps: loopMembers(tname).agents, judge: "", back: "", rounds: "3", run: "", err: "", busy: false });
+  const review = hasOrch(S.data.tabs[tname] || {});  // on unless turned off, as `hctrl loop add`
+  addLoopBody({ tab: tname, steps: loopMembers(tname).agents, judge: "", back: "", rounds: review ? "5" : "3", run: "", review, err: "", busy: false });
 }
 function addLoopBody(o) {
   const { agents, shells } = loopMembers(o.tab), f = loopForm(o, agents, shells);
@@ -3254,7 +3291,10 @@ function addLoopBody(o) {
       frow("합격 판정", pick("합격 판정", f.judge, f.judges, (v) => { o.judge = v; }), f.run ? "명령을 실행할 쉘 창입니다." : "이 agent가 PASS/FAIL을 정합니다."),
       frow("불합격이면", h("span", { class: "row" }, pick("불합격이면 돌려보낼 agent", f.fail_to, f.backs, (v) => { o.back = v; }), "에게 돌려보냄"), ""),
       frow("최대 회차", h("input", { id: "loopRounds", value: o.rounds, "aria-label": "최대 회차", inputmode: "numeric", style: "width:70px",
-        oninput: (e) => { o.rounds = e.target.value; redraw(e.target); } }), "첫 실행을 포함해 1~10회.")),
+        oninput: (e) => { o.rounds = e.target.value; redraw(e.target); } }), "첫 실행을 포함해 1~10회."),
+      hasOrch(S.data.tabs[o.tab] || {}) ? frow("orchestrator 검토", h("input", { type: "checkbox", checked: !!o.review, "aria-label": "orchestrator 검토",
+        onchange: (e) => { o.review = e.target.checked; if (o.rounds === (o.review ? "3" : "5")) o.rounds = o.review ? "5" : "3"; redraw(); } }),
+        "마지막에 orchestrator가 변경을 읽고 판정합니다.") : null),
     f.problem ? h("p", { class: "small", role: "status", style: "color:var(--warn)" }, "⚠ " + f.problem) : null,
     o.err ? h("p", { class: "small", role: "alert", style: "color:var(--err)" }, "✘ " + o.err) : null,
     h("p", { class: "muted small" }, "[만들기]는 화면에만 추가합니다. [저장]해야 적용되고, 저장하면 config.yaml에 직접 적어 둔 주석은 사라집니다."));
@@ -3269,7 +3309,8 @@ async function makeLoop(o) {
   const d = S.data;
   try {
     const res = await api("POST", "/api/project/" + encodeURIComponent(S.project) + "/loop", { data: forSave(d), tab: o.tab, steps: f.steps,
-      judge: f.judge, fail_to: f.fail_to, run: f.run || null, rounds: f.rounds === 3 ? null : f.rounds, role_texts: S.roleTexts || {} });
+      judge: f.judge, fail_to: f.fail_to, run: f.run || null, rounds: !o.review && f.rounds === 3 ? null : f.rounds, review: !!o.review,
+      role_texts: S.roleTexts || {} });
     if (S.data !== d || !$("tabOpDialog").open) return;  // cancelled while waiting
     d.flows = d.flows || {};
     if (d.flows[res.name]) throw new Error("그 사이 같은 이름의 flow가 생겼습니다. 다시 눌러 주세요.");

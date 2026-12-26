@@ -545,12 +545,15 @@ def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) ->
     return sid
 
 
+BLOCKED_START = "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+
+
 def _blocked_start_reason(h, m: Member, pane_id: str) -> str:
     """Why a just-started agent waits for a person: agy's folder-trust screen has its own text."""
     if m.kind == "agy" and _agy_trust_prompt(h, pane_id):
         return ("agy가 이 폴더를 신뢰할지 묻고 있습니다. 창에서 'Yes, I trust this folder'를 선택하세요 "
                 f"(그 뒤 hctrl restart {m.name}으로 역할을 전달합니다)")
-    return "시작 중 확인 대기(blocked) — 화면에서 응답 필요"
+    return BLOCKED_START
 
 
 SHELL_READY_S = 10.0  # how long to wait for a new pane's shell before `agent start` (herdr: "agent_pane_busy … is not an available shell")
@@ -1596,8 +1599,11 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
                 holder = lock_holder(ctx.project, m.name)
                 if holder:
                     extra.append(f"잠금: {holder.get('owner')} 사용 중")
-                if m.name in st["attention"]:
-                    extra.append("확인 필요: " + st["attention"][m.name])
+                why = st["attention"].get(m.name)
+                # someone has answered the start-up question since: the agent runs and nothing is left to deliver
+                answered = why == BLOCKED_START and state in ("idle", "working", "done") and not pending_brief_path(ctx, m.name)
+                if why and not answered:
+                    extra.append("확인 필요: " + why)
                 if state == "blocked" and m.kind == "opencode":
                     from .ocadapter import llm_blocked_now, stale_blocked_now
                     if llm_blocked_now(ctx, m.name, 0.0) is not None:  # herdr says blocked; nothing is asked of anyone

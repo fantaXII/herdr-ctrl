@@ -33,7 +33,7 @@ from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEF
 from .herdr import AGENT_KINDS, Herdr, HerdrError
 from .project import Project, _expand, find_project, load_registry, register
 from .state import LockBusy, State, config_lock, digest
-from .templates import work_path_fix
+from .templates import rename_refs, tab_flows, work_path_fix
 
 COOKIE = "hctrl_ui"
 MAX_BODY = 1 << 20
@@ -594,6 +594,10 @@ class UIServer:
                 return self.make_loop(project, body)
             if rest == ["loop-test"] and method == "POST":
                 return self.loop_test_command(body)
+            if rest == ["loop-keep"] and method == "POST":
+                return self.loop_keep(body)
+            if rest == ["loop-review"] and method == "POST":
+                return self.loop_review(body)
             if rest == ["config"] and method == "PUT":
                 return self.save_config(project, body)
             if rest == ["draft"] and method == "PUT":
@@ -760,10 +764,11 @@ class UIServer:
     def make_loop(self, project: Project, body: dict) -> dict:
         data = self._loop_data(body)
         tab, steps, judge, back = (body.get(k) for k in ("tab", "steps", "judge", "fail_to"))
-        run, rounds = body.get("run"), body.get("rounds")
+        run, rounds, review = body.get("run"), body.get("rounds"), body.get("review")
         if not all(isinstance(x, str) for x in (tab, judge, back)) or not isinstance(steps, list) \
                 or not all(isinstance(s, str) for s in steps) or not isinstance(run or "", str) \
-                or (rounds is not None and (not isinstance(rounds, int) or isinstance(rounds, bool))):
+                or (rounds is not None and (not isinstance(rounds, int) or isinstance(rounds, bool))) \
+                or (review is not None and not isinstance(review, bool)):
             raise ApiError(400, "tab, steps, judge, fail_to를 확인하세요")
         spec = data["tabs"].get(tab)
         if spec is None:
@@ -771,17 +776,41 @@ class UIServer:
         try:
             name, flow = loopgen.build_flow(data, tab, steps, judge, back, run=run or None, rounds=rounds,
                                             roles=self._one_liners(project, spec, body.get("role_texts")))
+            if review:
+                flow = loopgen.set_orch_review({**data, "flows": {**(data.get("flows") or {}), name: flow}}, name, True)
         except loopgen.LoopError as e:
             raise ApiError(400, str(e)) from e
         return {"name": name, "flow": flow}
 
     def loop_test_command(self, body: dict) -> dict:
         data = self._loop_data(body)
-        name, run = body.get("flow"), body.get("run")
-        if not isinstance(name, str) or not isinstance(run, str):
+        name, run, keep = body.get("flow"), body.get("run"), body.get("keep")
+        if not isinstance(name, str) or not isinstance(run, str) or not isinstance(keep, (bool, type(None))):
             raise ApiError(400, "flow와 run을 확인하세요")
         try:
-            return {"flow": loopgen.set_test_command(data, name, run)}
+            return {"flow": loopgen.set_test_command(data, name, run, keep=keep)}
+        except loopgen.LoopError as e:
+            raise ApiError(400, str(e)) from e
+
+    def loop_keep(self, body: dict) -> dict:
+        """Whether registering a test command would keep the agent's verdict unless told (the page's checkbox)."""
+        data = self._loop_data(body)
+        name = body.get("flow")
+        if not isinstance(name, str):
+            raise ApiError(400, "flow를 확인하세요")
+        try:
+            return {"keep": loopgen.keep_default(data, name)}
+        except loopgen.LoopError as e:
+            raise ApiError(400, str(e)) from e
+
+    def loop_review(self, body: dict) -> dict:
+        """The orchestrator's review step of a loop on or off. The page is the user's, who may turn it off."""
+        data = self._loop_data(body)
+        name, on = body.get("flow"), body.get("on")
+        if not isinstance(name, str) or not isinstance(on, bool):
+            raise ApiError(400, "flow와 on을 확인하세요")
+        try:
+            return {"flow": loopgen.set_orch_review(data, name, on)}
         except loopgen.LoopError as e:
             raise ApiError(400, str(e)) from e
 
@@ -935,6 +964,7 @@ class UIServer:
         if not copies or old_cfg is None:
             return []
         new_cfg, _ = check_file(project.config_path, which=self.which)
+        refs = self._copy_refs(old_cfg, new_cfg, copies)
         done = []
         for new, src in copies.items():
             m, s = (new_cfg.member(new) if new_cfg else None), old_cfg.member(src)
@@ -948,11 +978,31 @@ class UIServer:
                         kept.append(new)
                     continue
                 one, detail = roles_mod.effective_role(project, s)
+                if m.tab != s.tab:  # names and paths in the text follow the copy
+                    detail = rename_refs(work_path_fix(s.tab, m.tab)(detail), refs.get(m.tab, {}))
                 roles_mod.write_role(project, m, one, detail, actor="user", reason=f"탭 복사: {src}")
             except (OSError, RuntimeError):  # unreadable source / role_file outside the project
                 continue
             done.append(new)
         return done
+
+    @staticmethod
+    def _copy_refs(old_cfg, new_cfg, copies: dict[str, str]) -> dict[str, dict[str, str]]:
+        """New tab → {name in the source's texts: name in the copy} for its agents and flows (the page copies a tab's
+        flows in tab_flows order)."""
+        out: dict[str, dict[str, str]] = {}
+        if new_cfg is None:
+            return out
+        for new, src in copies.items():
+            m, s = new_cfg.member(new), old_cfg.member(src)
+            if m is not None and s is not None and m.tab != s.tab and m.type != "shell":
+                out.setdefault(m.tab, {})[src] = new
+        for tab, names in out.items():
+            source = old_cfg.member(next(iter(names))).tab
+            was, now = tab_flows(old_cfg.raw, source), tab_flows(new_cfg.raw, tab)
+            if len(was) == len(now):
+                names.update(zip(was, now))
+        return out
 
     def sync_live_titles(self, project: Project) -> list[str]:
         """Running session: apply tab titles now (other changes go through `hctrl changes`)."""
