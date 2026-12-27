@@ -442,7 +442,7 @@ hctrl은 PATH의 `opencode`(`opencode --version`)를 보고 1.x(1.19.4에서 확
 |---|---|
 | `ask` | 명령 실행 ask, 파일 수정 ask |
 | `edit` (작업 agent 기본) | 파일 수정 allow, 명령 실행 ask |
-| `readonly` (orchestrator 기본) | 파일 수정 ask, 명령 실행 ask, `hctrl *` 명령 allow |
+| `readonly` (orchestrator 기본) | 파일 수정 ask, 명령 실행 ask, `hctrl *` 명령 allow. **orchestrator**는 읽기 명령(`ls`, `cat`, `grep`, `git status`/`log`/`diff` 등)과 자기 인수인계 파일 쓰기도 allow이고, 나머지 요청은 bridge가 승인 창 없이 거절합니다([5.1](#51-위험한-명령-거절과-보류)) |
 | `auto`, `bypass` | 모두 allow. 단 opencode 기본 보호 규칙(`.env` 읽기 ask, browser deny, 서명 없는 skill ask)은 유지 |
 
 orchestrator에는 마지막에 `hctrl auto on *`(`herdr_ctl` 형태 포함) ask 규칙 하나(접두사)가 붙어, `hctrl auto on …`을 실행하면 확인창이 뜨고 사용자가 허용해야 켜집니다. orchestrator가 그 밖의 형태(`--project P` 앞붙임, `auto`와 `on` 사이에 옵션: `hctrl auto --tab X on …`)로 켜려는 것은 규칙이 아니라 CLI가 거부합니다("--project 없이"). agent·orchestrator의 창은 `--project` 없이도 프로젝트를 찾으므로(아래 worktree 탭 참고) 쓸 일이 없습니다. `hctrl send x "… auto on …"`처럼 지시문에 글자만 들어 있는 명령은 확인창이 뜨지 않습니다.
@@ -850,6 +850,17 @@ agent를 켜 두고 자리를 비워도 되도록, hctrl은 위험한 도구 호
 
 `unattended_policy.deny`에 걸리는 push·배포는 명시해도 보류합니다.
 
+### opencode 2.x의 readonly orchestrator
+
+opencode 2.x의 orchestrator(`readonly`, 기본값)는 승인 창을 기다리지 않습니다. 무인 모드와 상관없습니다.
+
+- **그냥 실행**: 읽기 명령(파일 목록·검색·내용, `git` 조회), `hctrl` 명령, 파일 읽기, 자기 인수인계 파일 쓰기. `cd 폴더 && git status`, `git diff | head`, `2>/dev/null`처럼 섞어 써도 됩니다.
+- **거절(안내만)**: 파일 수정, 쓰거나 다른 프로그램을 실행하는 형태(`>`, `sed -i`, `find -exec`, `npm test` 등), `webfetch` 같은 그 밖의 요청. `hctrl send`로 작업 agent에게 맡기라고 알려 줍니다. 보류 목록에는 적지 않습니다.
+- **확인창**: `hctrl auto on`. 다른 명령과 한 번에 실행하면 거절하고 따로 실행하라고 합니다.
+- 직접 승인하며 쓰려면 `permission: ask`로 바꾸세요.
+- `hctrl`로 시작하는 부분은 묻지 않으므로 `hctrl status > 파일` 같은 리다이렉션은 막지 못합니다.
+- 업데이트 뒤 orchestrator를 한 번 재시작(`hctrl changes`)해야 적용됩니다.
+
 ### 보류 목록: `hctrl hold`
 
 ```bash
@@ -893,7 +904,8 @@ deploy_commands: ["make deploy", "./scripts/release.sh"]
 | claude 작업 agent `edit`·`auto`·`readonly`·`bypass`, claude orchestrator | `PreToolUse` 훅 |
 | opencode 2.x 작업 agent `edit`·`auto`·`readonly`·`bypass` (하위 agent 포함) | [bridge](#opencode-2x에서의-차이) |
 | `permission: ask` | 적용 안 함 (사용자가 직접 승인) |
-| opencode 1.x, agy, 그 밖의 kind, opencode orchestrator | 아직 적용 안 함 |
+| opencode 2.x orchestrator `readonly`·`edit`·`auto`·`bypass` (하위 agent 포함) | [bridge](#opencode-2x에서의-차이). 위험 명령은 작업 agent에게 맡기라고 거절하고, 작업 agent가 없는 탭이면 작업 agent처럼 보류 |
+| opencode 1.x, agy, 그 밖의 kind | 아직 적용 안 함 |
 
 `edit` 권한에서 위험하지 않은 명령은 지금처럼 승인 창이 뜹니다. 업데이트 뒤 agent를 한 번 재시작(`hctrl changes`)해야 적용됩니다. claude 훅은 위험할 수 있는 낱말이 없는 호출은 바로 통과시키고, 판정기가 고장 나거나 45초를 넘기면 위험할 수 있는 명령만 막습니다.
 
@@ -1182,8 +1194,8 @@ claude는 `PreToolUse` 훅이 판정합니다. 대상, 보류 목록, 한계는 
 2.x는 모든 창이 서비스 하나를 함께 쓰고 agent별 plugin을 넣을 수 없어서, 1.x의 plugin 대신 **프로젝트마다 하나씩 도는 bridge 프로세스**(`hctrl _oc2-bridge`)가 승인·질문을 받습니다. 판단은 1.x·claude와 같은 공통 경로(`hctrl _oc-hook`, 정책·deny·상한·orchestrator 답)를 씁니다. 1.x와의 차이 요약은 [opencode 1.x와 2.x](#opencode-1x와-2x) 표를 보세요.
 
 - **무엇을 하나**: 서비스의 이벤트 스트림(`/api/event`)을 구독하다가 **이 프로젝트의 opencode 작업 agent**(orchestrator가 있는 탭)의 권한 요청과 질문을 받으면 agent마다 `hctrl _oc-hook <agent>`에 물어 REST로 답합니다. 권한은 `once`/`reject`(+거절 이유가 모델에 전달됨)만 보내고 `always`는 보내지 않습니다. 질문은 단일·다중 선택 답을 보내고, 거절은 질문을 취소합니다. 요청마다 따로 처리하므로 한 요청이 orchestrator의 답을 몇 분 기다려도 다른 요청은 막히지 않습니다.
-- **위험·보호 명령**: 작업 agent의 권한 요청은 bridge가 무인 모드와 상관없이 먼저 판정합니다(무엇을 거절·보류하는지는 [위험한 명령: 거절과 보류](#51-위험한-명령-거절과-보류)). `auto`/`bypass` 세션에는 위험할 수 있는 명령만 묻는 규칙이 들어가며 무해하면 바로 `once`로 답합니다(모르는 종류의 요청은 거절). bridge가 뜨지 않으면 알림을 보냅니다.
-- **사용자에게 남기는 것**(화면의 승인 창이 그대로 남음): 다른 프로젝트나 사용자 본인의 세션, orchestrator의 세션, 질문이 아닌 form, 그리고 `ask`/`edit`/`readonly` agent의 요청 중 위에서 거절하지 않은 것 가운데 `shell`/`edit` 밖의 요청, 무인 모드가 off인 탭(`answer` 모드는 질문만), 판단이 "사용자가 결정"인 요청. 사람이 화면에서 먼저 처리하면(응답이 404/409) bridge는 기록만 하고 끝냅니다.
+- **위험·보호 명령**: 작업 agent의 권한 요청은 bridge가 무인 모드와 상관없이 먼저 판정합니다(무엇을 거절·보류하는지는 [위험한 명령: 거절과 보류](#51-위험한-명령-거절과-보류)). orchestrator의 요청도 판정합니다([readonly orchestrator](#opencode-2x의-readonly-orchestrator)). `auto`/`bypass` 세션에는 위험할 수 있는 명령만 묻는 규칙이 들어가며 무해하면 바로 `once`로 답합니다(모르는 종류의 요청은 거절). bridge가 뜨지 않으면 알림을 보냅니다.
+- **사용자에게 남기는 것**(화면의 승인 창이 그대로 남음): 다른 프로젝트나 사용자 본인의 세션, `permission: ask` orchestrator의 요청, orchestrator의 질문, 질문이 아닌 form, 그리고 `ask`/`edit`/`readonly` agent의 요청 중 위에서 거절하지 않은 것 가운데 `shell`/`edit` 밖의 요청, 무인 모드가 off인 탭(`answer` 모드는 질문만), 판단이 "사용자가 결정"인 요청. 사람이 화면에서 먼저 처리하면(응답이 404/409) bridge는 기록만 하고 끝냅니다.
 - **언제 뜨나**: 2.x 작업 agent를 시작할 때, `hctrl auto on` 때, `hctrl watch`가 60초마다 점검할 때 없으면 띄웁니다(프로젝트마다 하나, 잠금 파일). 처리할 2.x 작업 agent가 설정에 없으면 60초 뒤 스스로 끝납니다. `hctrl down`으로 창을 닫아도 설정에 agent가 남아 있으면 계속 떠 있습니다(처리할 요청이 없어 부담은 거의 없음). hctrl을 업데이트하면 약 10초 안에 스스로 새 버전의 bridge를 띄우고 끝납니다. 서비스를 끄지는 않습니다.
 - **서비스가 다시 뜰 때**: 연결이 끊기면 1~30초 간격으로 다시 접속하고 `service.json`을 다시 읽습니다. 3번 연속 접속하지 못하면 알림을 한 번 보냅니다. 서비스를 `opencode service stop/start` 해도 몇 초 안에 다시 붙고, 그 사이에 생긴 요청은 재접속 때 읽어 처리합니다.
 - **orchestrator의 `hctrl auto on`**: 1.x의 `/hctrl:auto` 명령과 guard plugin은 2.x에 없습니다. 세션의 `hctrl auto on *` ask 규칙이 확인창을 띄우고, orchestrator 지침은 `hctrl auto on approve --for 6h`를 **한 번만** 직접 실행하라고 안내합니다. `permission`이 `readonly`/`edit`/`ask`이면 `hctrl …` 형태가 아닌 우회 명령(`/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 등)도 일반 명령 승인 대상이라 확인창이 뜹니다. orchestrator 권한이 `auto`/`bypass`이면 `hctrl auto on`이 거부됩니다(1.x와 같음).

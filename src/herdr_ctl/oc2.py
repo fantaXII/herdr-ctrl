@@ -166,16 +166,20 @@ def ensure_service(binary: str | None = None, run=subprocess.run, sleep=time.sle
 
 
 # ----------------------------------------------------------------- mapping
-def permissions_for(m, ctx=None) -> list[dict]:
+def permissions_for(m, ctx=None, directory: str | None = None) -> list[dict]:
     """hctrl `permission` -> session permission rules {action, resource, effect}. They are added after opencode's own
     defaults (the `.env` ask rules, browser deny, ...). 2.x allows everything by default, so ask/edit/readonly must
     say what asks. Later rules win: the orchestrator's `hctrl auto on` ask is last.
     `auto` and `bypass` are `*` allow (not the --auto flag: it breaks `prompt --wait`, probe E6) followed by the
     defaults a `*` allow would otherwise override (PROTECTED_DEFAULTS).
 
-    An auto/bypass WORK agent also asks for what may be dangerous (coarse patterns; the project's bridge judges each
-    request and answers, docs/hctrl_nonstop.md §3.4.2). ask/edit already ask for every shell command. Never an
-    orchestrator: nothing answers its requests, so it would wait forever. `ctx` adds the state folder to protect."""
+    An auto/bypass agent also asks for what may be dangerous (coarse patterns; the project's bridge judges each request
+    and answers, docs/hctrl_nonstop.md §3.4.2). ask/edit already ask for every shell command. `ctx` adds the state folder
+    to protect.
+
+    A readonly ORCHESTRATOR may read without asking: allow rules, then asks for the forms of those commands that write or
+    run something (the bridge judges them), then `hctrl *` and its own handoff file (§3.3, §3.4.8). `directory` is the
+    session's folder: the service names a file in it by its relative path (§9.5)."""
     perm = m.permission or ("readonly" if m.type == "orch" else "edit")
 
     def rule(action, resource, effect):
@@ -183,19 +187,36 @@ def permissions_for(m, ctx=None) -> list[dict]:
     if perm == "ask":
         rules = [rule("shell", "*", "ask"), rule("edit", "*", "ask")]
     elif perm == "readonly":
-        rules = [rule("edit", "*", "ask"), rule("shell", "*", "ask"), rule("shell", "hctrl *", "allow")]
+        rules = [rule("edit", "*", "ask"), rule("shell", "*", "ask")]
+        if m.type == "orch":
+            rules += [rule("shell", pat, "allow") for pat in safety.READ_ALLOW_PATTERNS]
+            rules += [rule("shell", pat, "ask") for pat in safety.READ_EXCLUDE_PATTERNS]
+        rules.append(rule("shell", "hctrl *", "allow"))
+        if m.type == "orch":
+            rules += [rule("edit", pat, "allow") for pat in _handoff_resources(m, ctx, directory)]
     elif perm in ("auto", "bypass"):
         rules = [rule("*", "*", "allow")] + [rule(*r) for r in PROTECTED_DEFAULTS]
-        if m.type == "agent":
+        if m.type in ("agent", "orch"):
             rules += [rule("shell", pat, "ask") for pat in safety.opencode_shell_patterns(m.deploy)]
             rules += [rule("edit", pat, "ask") for pat in _protected_edits(ctx)]
+        if m.type == "orch":  # an instruction that names push or rm is not the command (and needs no bridge)
+            rules.append(rule("shell", "hctrl *", "allow"))
     else:  # edit
         rules = [rule("edit", "*", "allow"), rule("shell", "*", "ask")]
-        if m.type == "agent":  # hctrl's and claude's settings and state are asked about, and refused (§3.4.7)
+        if m.type in ("agent", "orch"):  # hctrl's and claude's settings and state are asked about, and refused (§3.4.7)
             rules += [rule("edit", pat, "ask") for pat in _protected_edits(ctx)]
     if m.type == "orch":
         rules += [rule("shell", pat, "ask") for pat in ASK_PATTERNS]
     return rules
+
+
+def _handoff_resources(m, ctx, directory: str | None) -> list[str]:
+    """The orchestrator's handoff file as the service names it: relative inside the session's folder, else absolute."""
+    if ctx is None:
+        return []
+    path = str(ctx.project.handoff_dir / f"{m.name}.md")
+    rel = os.path.relpath(path, directory) if directory else ".."
+    return [path] if rel.split(os.sep)[0] == ".." else [rel, path]
 
 
 def _protected_edits(ctx) -> list[str]:
@@ -232,7 +253,7 @@ def put_brief(svc: Service, session_id: str, text: str) -> None:
 def create_session(svc: Service, m, directory: str, title: str, brief_text: str, warn=lambda s: None, ctx=None) -> str:
     """A new conversation for member `m`: agent, model, permissions and the brief. Returns its id.
     An unknown primary agent is dropped with a warning (1.x also fell back to its default agent)."""
-    body: dict = {"title": title, "location": {"directory": directory}, "permissions": permissions_for(m, ctx)}
+    body: dict = {"title": title, "location": {"directory": directory}, "permissions": permissions_for(m, ctx, directory)}
     model = model_object(m.model)
     if model:
         body["model"] = model
@@ -263,10 +284,11 @@ def session_exists(svc: Service, session_id: str) -> bool:
         raise
 
 
-def sync_session(svc: Service, session_id: str, m, brief_text: str, warn=lambda s: None, ctx=None) -> None:
+def sync_session(svc: Service, session_id: str, m, brief_text: str, warn=lambda s: None, ctx=None,
+                 directory: str | None = None) -> None:
     """Continuing a conversation after a config change: bring its permissions, brief, agent and model up to date.
     Each step is best effort (a failing one is a warning: the conversation still continues)."""
-    steps = [("권한", lambda: svc.request("PATCH", f"/api/session/{session_id}", {"permissions": permissions_for(m, ctx)})),
+    steps = [("권한", lambda: svc.request("PATCH", f"/api/session/{session_id}", {"permissions": permissions_for(m, ctx, directory)})),
              ("brief", lambda: put_brief(svc, session_id, brief_text))]
     if m.primary_agent:
         steps.append(("agent", lambda: svc.request("POST", f"/api/session/{session_id}/agent", {"agent": m.primary_agent})))

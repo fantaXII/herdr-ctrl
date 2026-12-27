@@ -103,7 +103,7 @@ def opencode_edit_patterns(secure_dir: str) -> list[str]:
 # matcher of claude's PreToolUse hook
 CLAUDE_TOOLS = "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit"
 
-# opencode 2.x read-only allow list and the exclusions put after it (§3.3, used by R2)
+# opencode 2.x read-only allow list and the exclusions put after it (§3.3, the readonly orchestrator's rules)
 _GIT_READ = ("status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "config --get")
 _GIT_QUERY = ("branch", "branch --list*", "branch -a", "branch -r", "branch -v", "branch --show-current",
               "remote", "remote -v", "remote show *")
@@ -1267,18 +1267,49 @@ def _call_reads_only(c: Call) -> bool:
     return True
 
 
-def is_read_only(command: str, scope: Scope) -> bool:
-    """True when every part of `command` only reads: no write target, no other program, no `.env` (§3.3)."""
+def _quiet(c: Call) -> bool:
+    """No redirect that writes a file."""
+    for op, target in c.redirects:
+        fd_dup = op in (">&", "<&") and re.fullmatch(r"\d+|-", target.value)
+        if ">" in op and not fd_dup and target.value != "/dev/null":
+            return False
+    return True
+
+
+def _all_calls(command: str, scope: Scope, ok) -> bool:
+    """True when `command` can be told apart, every call passes `ok`, writes no file and reads no `.env`."""
     parsed = parse(command)
     if parsed.unknown or parsed.shells or not parsed.calls:
         return False
     j = _Judge(scope, command)
     for c in parsed.calls:
-        for op, target in c.redirects:
-            fd_dup = op in (">&", "<&") and re.fullmatch(r"\d+|-", target.value)
-            if ">" in op and not fd_dup and target.value != "/dev/null":
-                return False
-        if c.wrapped or c.from_pipe or (c.name and not _call_reads_only(c)):
+        if not _quiet(c) or c.wrapped or c.from_pipe or (c.name and not ok(c)):
             return False
         j.call(c)
     return not any(v.kind != ALLOW for v in j.found)
+
+
+def is_read_only(command: str, scope: Scope) -> bool:
+    """True when every part of `command` only reads: no write target, no other program, no `.env` (§3.3)."""
+    return _all_calls(command, scope, _call_reads_only)
+
+
+_HCTRL = ("hctrl", "herdr_ctl")
+_NO_EFFECT = ("echo", "printf", "true", "cd", "pushd", "popd")  # what an orchestrator puts around its reads
+
+
+def _auto_on(c: Call) -> bool:
+    return c.name in _HCTRL and [w.value for w in c.args[:2]] == ["auto", "on"]
+
+
+def orchestrator_command(command: str, scope: Scope) -> str:
+    """What a readonly orchestrator asks to run (§3.4.8): "ok" (only reads and plain hctrl calls; hctrl itself refuses
+    what only the user may do), "auto-on" (`hctrl auto on` by itself: the user's confirmation), "auto-mixed" (it with
+    anything else, which the confirmation would cover too) or "no"."""
+    calls = parse(command).calls
+    if any(_auto_on(c) for c in calls):
+        alone = len(calls) == 1 and not calls[0].wrapped and _quiet(calls[0])
+        return "auto-on" if alone else "auto-mixed"
+    ok = _all_calls(command, scope,
+                    lambda c: c.name in _HCTRL or c.name in _NO_EFFECT or _call_reads_only(c))
+    return "ok" if ok else "no"

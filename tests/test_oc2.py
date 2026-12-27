@@ -200,14 +200,82 @@ def test_permission_mapping_per_value():
     assert {"action": "read", "resource": "*.env", "effect": "ask"} in PROTECTED
 
 
-def test_an_orchestrator_is_never_asked_about_dangerous_calls():
+def effect(rules, action, resource):
+    """What 2.x does with `resource`: the last rule that matches (`*` is anything, newlines too; a trailing ` *` may
+    also be nothing: measured 2.4.3)."""
+    found = None
+    for r in rules:
+        rx = re.escape(r["resource"]).replace(r"\*", ".*")
+        if r["resource"].endswith(" *"):
+            rx = rx[:-len(r"\ .*")] + "( .*)?"
+        if r["action"] in (action, "*") and re.fullmatch(rx, resource, re.DOTALL):
+            found = r["effect"]
+    return found
+
+
+def _orch(permission="readonly", **kw):
     from dataclasses import replace
-    # nothing answers its requests: a rule of its own would leave it waiting forever
-    for p in ("auto", "bypass"):
-        rules = oc2.permissions_for(replace(_member(permission=p), type="orch"))
-        assert [r for r in rules if r["effect"] == "ask" and r["action"] == "shell"] == [
-            {"action": "shell", "resource": pat, "effect": "ask"} for pat in oc2.ASK_PATTERNS]
-        assert not [r for r in rules if r["action"] == "edit" and r["effect"] == "ask"]
+    return replace(_member(permission=permission, **kw), type="orch", name="x-orch")
+
+
+def _ctx(tmp_path):
+    from types import SimpleNamespace
+    return SimpleNamespace(project=SimpleNamespace(secure_dir=tmp_path / "secure",
+                                                   handoff_dir=tmp_path / "proj" / ".herdr-flow" / "handoff"))
+
+
+def test_a_readonly_orchestrators_rules_in_order(tmp_path):
+    rules = oc2.permissions_for(_orch(), _ctx(tmp_path), str(tmp_path / "proj"))
+    order = [(r["action"], r["resource"], r["effect"]) for r in rules]
+
+    def at(action, resource, eff):
+        return order.index((action, resource, eff))
+
+    assert order[:2] == [("edit", "*", "ask"), ("shell", "*", "ask")]
+    assert (at("shell", "git status", "allow") < at("shell", "*>*", "ask") < at("shell", "hctrl *", "allow")
+            < at("shell", "hctrl auto on *", "ask"))
+    assert order[-len(oc2.ASK_PATTERNS):] == [("shell", p, "ask") for p in oc2.ASK_PATTERNS]
+    handoff = tmp_path / "proj" / ".herdr-flow" / "handoff" / "x-orch.md"
+    assert [r for a, r, e in order if a == "edit" and e == "allow"] == [".herdr-flow/handoff/x-orch.md", str(handoff)]
+    assert effect(rules, "edit", ".herdr-flow/handoff/x-orch.md") == effect(rules, "edit", str(handoff)) == "allow"
+    assert effect(rules, "edit", ".herdr-flow/handoff/other.md") == effect(rules, "edit", "a.txt") == "ask"
+    # a worktree elsewhere: the service names the file by its absolute path
+    away = oc2.permissions_for(_orch(), _ctx(tmp_path), str(tmp_path / "worktree"))
+    assert [r["resource"] for r in away if r["action"] == "edit" and r["effect"] == "allow"] == [str(handoff)]
+
+
+@pytest.mark.parametrize("command", [
+    "ls", "ls -la src", "cat a.txt", "head -50", "git status", "git log --oneline -5", "git diff", "git branch -a",
+    "git remote -v", "grep -rn x src", "find . -name '*.py'", "pwd", "tail -n1 a.txt", "hctrl", "hctrl status",
+    'hctrl send w1 "push; rm -rf x > y\n.env --output" --detach', "hctrl task X --goal 'sed -i' --done 'git push'"])
+def test_what_a_readonly_orchestrator_runs_without_asking(command):
+    assert effect(oc2.permissions_for(_orch()), "shell", command) == "allow"
+
+
+@pytest.mark.parametrize("command", [
+    "ls > f", "ls >> f", "git log --output=f", "git diff --ext-diff", "find . -exec rm {} ;", "find . -delete",
+    "find . -fprint f", "sort -o f s", "sed -n 'w f' a", "sed -i s/a/b/ a", "cat .env", "git -C . log",
+    "git -c k=v log", "tail -f log", "rg --pre x y", "git push", "git branch -D x", "git remote add o u",
+    "touch f", "FOO=1 hctrl status", "hctrl auto on", "hctrl auto on approve --for 1h", "herdr_ctl auto on"])
+def test_what_a_readonly_orchestrator_is_asked_about(command):
+    assert effect(oc2.permissions_for(_orch()), "shell", command) == "ask"
+
+
+@pytest.mark.parametrize("permission", ["auto", "bypass", "edit"])
+def test_other_orchestrators_ask_for_dangerous_and_protected_calls(permission):
+    rules = oc2.permissions_for(_orch(permission))
+    assert effect(rules, "shell", "git push") == effect(rules, "shell", "rm -rf x") == "ask"
+    assert effect(rules, "edit", ".herdr-flow/config.yaml") == "ask" and effect(rules, "edit", "a.txt") == "allow"
+    assert effect(rules, "shell", "hctrl auto on") == "ask"
+    # an instruction that names a push is not one (auto/bypass need no bridge for it)
+    if permission != "edit":
+        assert effect(rules, "shell", 'hctrl send w1 "git push"') == effect(rules, "shell", "ls") == "allow"
+
+
+def test_an_ask_orchestrators_rules_are_unchanged():
+    assert oc2.permissions_for(_orch("ask")) == [*_rules(permission="ask"),
+                                                 *({"action": "shell", "resource": p, "effect": "ask"}
+                                                   for p in oc2.ASK_PATTERNS)]
 
 
 def test_the_users_deploy_commands_and_state_folder_are_in_the_rules(tmp_path):
@@ -225,7 +293,7 @@ def test_permission_default_follows_config_defaults():
     orch = cfg.member("T-orch") or next(m for m in cfg.tab("T").members if m.type == "orch")
     assert orch.permission == "readonly"
     rules = oc2.permissions_for(orch)
-    assert rules[:3] == _rules(permission="readonly")
+    assert rules[:2] == _rules(permission="readonly")[:2] and effect(rules, "shell", "hctrl status") == "allow"
 
 
 def test_orchestrator_gets_the_auto_on_ask_rules_last():
@@ -496,3 +564,38 @@ def test_another_start_failure_shows_the_error_line_not_the_stack(monkeypatch):
     assert msg.endswith("TypeError: bad config")
     assert _start_error(monkeypatch, "something odd\n    at /y.js:3:4\n").endswith("something odd")
     assert _start_error(monkeypatch, "").endswith("종료 코드 1")
+
+
+# ------------------------------------------- the orchestrator's rules reach its session (R2)
+def test_a_resumed_orchestrator_session_is_patched_with_the_new_rules(v2, svc, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from herdr_ctl import oc2bridge
+    monkeypatch.setattr(oc2bridge, "ensure_or_alert", lambda ctx: None)
+    orch = replace(v2.cfg.member("x2"), type="orch", name="x-orch", permission="readonly")
+    brief = tmp_path / "brief.md"
+    brief.write_text("b")
+    old = oc2.create_session(oc2.current_service(), _member(permission="ask"), str(v2.project.root), "t", "old")
+    assert up_mod._prepare_session_v2(v2, orch, brief, old) == old
+    rules = svc.sessions[old]["permissions"]
+    assert {"action": "shell", "resource": "git status", "effect": "allow"} in rules
+    assert {"action": "edit", "resource": ".herdr-flow/handoff/x-orch.md", "effect": "allow"} in rules
+
+
+def test_the_orchestrators_rule_version_is_in_its_fingerprint(v2, monkeypatch):
+    from dataclasses import replace
+    monkeypatch.setattr(ocadapter, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "2.4.3", "major": 2})
+    orch = replace(v2.cfg.member("x2"), type="orch", name="x-orch", permission="readonly")
+    assert up_mod.fingerprint(v2.project, orch)["ocperm"] == [1]
+    assert "ocperm" not in up_mod.fingerprint(v2.project, replace(orch, permission="ask"))
+    for kind in ("claude", "agy"):
+        assert "ocperm" not in up_mod.fingerprint(v2.project, replace(orch, kind=kind))
+
+
+@pytest.mark.parametrize("permission, told", [(None, True), ("ask", False), ("bypass", False)])
+def test_a_readonly_orchestrators_brief_says_what_its_shell_can_do(v2, permission, told):
+    from dataclasses import replace
+    from herdr_ctl.roles import render_orchestrator_rules
+    tab = next(t for t in v2.cfg.tabs if t.orchestrator is not None)
+    tab.orchestrator = replace(tab.orchestrator, kind="opencode", permission=permission)
+    text = render_orchestrator_rules(v2.project, v2.cfg, tab).read_text()
+    assert ("셸에서는 읽기 명령과 `hctrl`만 실행됩니다" in text) is told

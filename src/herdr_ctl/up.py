@@ -73,6 +73,8 @@ def fingerprint(project: Project, m: Member) -> dict:
             # 2.x session rules (1: ask for dangerous calls; a restart PATCHes them in). The user's deploy commands are
             # part of the rules.
             fp["ocperm"] = [1, *m.deploy]
+        elif ad is not None and m.permission != "ask":  # the orchestrator's (1: read allow list, asks, handoff file)
+            fp["ocperm"] = [1, *m.deploy]
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
@@ -537,12 +539,11 @@ def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) ->
         path = _private_write(sealed_brief_path(ctx.project, m, start=True), text)
         warn(f"brief가 {oc2.BRIEF_MAX_BYTES}바이트를 넘어 파일로 두고 읽으라고 지시합니다: {path}")
         text = f"[hctrl] 역할과 규칙이 길어 파일에 있습니다. 먼저 이 파일을 읽고 그대로 따르세요: {path}"
+    directory = (ctx.state.member(m.name) or {}).get("cwd") or member_cwd(ctx, ctx.cfg.tab(m.tab), m)
     if resume:
-        oc2.sync_session(svc, resume, m, text, warn, ctx=ctx)
+        oc2.sync_session(svc, resume, m, text, warn, ctx=ctx, directory=directory)
         sid = resume
     else:
-        rec = ctx.state.member(m.name) or {}
-        directory = rec.get("cwd") or member_cwd(ctx, ctx.cfg.tab(m.tab), m)
         sid = oc2.create_session(svc, m, directory, f"hctrl {m.name}", text, warn, ctx=ctx)
     update_sessions(ctx.project, lambda r: r.update({m.name: {"agent": "opencode", "id": sid, "at": time.time()}}))
     # the bridge answers this agent's requests, with or without hctrl watch (idempotent); the agent starts either way

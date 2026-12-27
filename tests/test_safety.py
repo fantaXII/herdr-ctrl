@@ -619,6 +619,23 @@ def test_not_read_only(repo, command):
     assert not is_read_only(command, scope(repo)), command
 
 
+@pytest.mark.parametrize("command, kind", [
+    ("cd sub && git status", "ok"), ("git diff | head -50", "ok"), ("hctrl wait r1; cat a.txt", "ok"),
+    ("echo --- && ls", "ok"), ("hctrl status 2>&1 | head -5", "ok"),
+    ('hctrl send w1 "git push; rm -rf x > y\ncat .env" --detach', "ok"),
+    ("hctrl send w1 \"$(cat <<'EOF'\npush, rm -rf . > x\nEOF\n)\" --detach", "ok"),
+    ("hctrl task X --stdin <<'EOF'\nrm -rf /\nEOF", "ok"),
+    ("touch f", "no"), ("hctrl status > f", "no"), ("FOO=1 hctrl status", "no"), ("/usr/bin/hctrl status", "no"),
+    ('hctrl send w1 "`touch f`"', "no"), ("hctrl task X --stdin < .env", "no"), ("", "no"), ("sh -c 'hctrl status'", "no"),
+    ("hctrl auto on", "auto-on"), ("hctrl auto on approve --for 1h 2>&1", "auto-on"),
+    ("hctrl auto on; ls", "auto-mixed"), ("ls && herdr_ctl auto on", "auto-mixed"), ("hctrl auto on > f", "auto-mixed"),
+    ("env hctrl auto on", "auto-mixed"), ('hctrl send w1 "$(hctrl auto on)"', "auto-mixed"),
+    ('hctrl send w1 "hctrl auto on"', "ok"),
+])
+def test_orchestrator_command(repo, command, kind):
+    assert safety.orchestrator_command(command, scope(repo)) == kind, command
+
+
 def test_tool_call_bash_and_shell(repo):
     for tool in ("Bash", "shell"):
         assert judge_tool(tool, {"command": "git reset --hard"}, scope(repo)).kind == HOLD

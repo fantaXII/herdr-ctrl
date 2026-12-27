@@ -178,7 +178,7 @@
 - `edit`/`readonly` agent는 `refuse`/`hold`만 답하고 `allow`도 대신 승인하지 않는다(권한이 넓어지므로). 예외: `edit` agent의 `edit` 요청은 거절이 아니면 `once`다. 세션이 `edit * allow`라 보호 패턴에만 걸린 것(`*herdr_ctl/*`)을 물을 사람이 없다.
 - 하위 세션(subagent, §9.10)은 부모 규칙을 물려받는다. bridge는 `parentID`를 따라 올라가 우리 작업 agent의 세션이면 그 agent로 판정하고(부모 관계는 캐시), 연결할 때는 폴더별 `GET /api/permission/request`로 열린 요청을 회수한다. 하위 세션의 질문(question)은 지금처럼 화면에 남는다.
 - 응답을 못 보낸 요청(1회 재시도 포함)이 있으면 연결이 살아 있어도 약 10초 뒤 열린 요청을 다시 읽는다. 보류는 같은 항목의 `count`만 늘고 알림은 다시 가지 않는다.
-- `permissions_for(m, ctx=None)`: `directory`는 R2에서 필요할 때 넣는다. `ocperm`은 2.x 작업 agent에만 두며 사용자 `deploy_commands`를 함께 넣어, 바뀌면 재시작 대상이 된다. orchestrator 키는 규칙이 바뀌는 R2에서 둔다.
+- `permissions_for(m, ctx=None)`: `directory`는 R2에서 필요할 때 넣는다. `ocperm`은 2.x 작업 agent에만 두며 사용자 `deploy_commands`를 함께 넣어, 바뀌면 재시작 대상이 된다. orchestrator 키는 R2에서 뒀다(§3.4.8).
 - 버전 교체는 연결이 살아 있는 동안에도 약 10초마다 확인한다(스트림이 안 끊기면 `run()`이 끝나지 않는다). 같은 버전으로 이미 교체했는데 또 새 버전이 보이면 교체하지 않고 계속 답한다(반복 방지).
 - 끝까지 확인: `scripts/e2e_oc2_bridge.py <opencode2 경로>` (가짜 LLM `scripts/fake_tool_llm.py`).
 
@@ -240,7 +240,7 @@
 | `edit` | 훅이 위험·보호를 판정(`acceptEdits`에서도 훅이 불리고 거절됨, §9.9). 판정 밖은 지금대로 | 이미 `shell * ask`: bridge가 위험·보호는 reject, **무해한 요청은 답하지 않고 둔다**(지금처럼 승인 창 또는 무인 판단. `edit` 요청만 `once`, §3.4.2) |
 | `bypass` | 훅이 위험·보호를 판정(`bypassPermissions`에서도 훅이 불리고 거절됨, §9.9) | `auto`와 같은 규칙(`oc2.permissions_for`가 한 분기로 처리) |
 | `ask` | 적용하지 않는다(훅을 설치하지 않음). 사람이 직접 승인하려는 선택 | 적용하지 않는다 |
-| orchestrator(`readonly`, 그 밖의 권한과 `bypass` 포함) | 훅(`.env`·설정 보호, 위험 명령은 **단순 거절** + "작업 agent에게 맡기세요") | R2에서 bridge가 예외 외 전부 거절하고 위험 명령도 같은 안내의 단순 거절(`auto`/`bypass` orchestrator의 위험 `ask`도 R2부터 bridge가 받는다) |
+| orchestrator(`readonly`, 그 밖의 권한과 `bypass` 포함) | 훅(`.env`·설정 보호, 위험 명령은 **단순 거절** + "작업 agent에게 맡기세요") | bridge가 readonly는 예외 외 전부 거절하고 위험 명령도 같은 안내의 단순 거절(`auto`/`bypass` orchestrator의 위험 `ask`도 bridge가 받는다) |
 | 작업 agent가 없는 탭의 orchestrator | 작업 agent와 같은 규칙(보류 포함) | 같음 |
 
 #### 3.4.6 삭제 판정과 보류 대상 표 (**확정(설계)**, **결정(사용자)** 5, A1, A3)
@@ -313,6 +313,16 @@
 - **예외 외 모든 action을 거절+안내**한다(`shell`, `edit`뿐 아니라 `read`, `webfetch`, `websearch`, `external_directory`, `skill`, `doom_loop` 등). 예외: `hctrl auto on`(확인창 유지, `oc2.ASK_PATTERNS`: 답하지 않고 둔다), 인수인계 파일 쓰기(허용 규칙 또는 `once`), §3.3의 읽기(허용 규칙으로 승인 없이, 제외·미허용에 걸린 무해한 읽기는 bridge가 `once`).
 - 인수인계 파일 예외 규칙은 `edit * ask` **뒤에** 두고, 경로는 **작업 폴더 기준 상대 경로**(폴더 안)와 **절대 경로**(폴더 밖, worktree 등) 두 형태를 다 넣는다(§9.5: 절대 경로 규칙은 폴더 안 파일에 안 맞는다). 이를 위해 `permissions_for`가 `directory`와 인수인계 파일 경로를 알아야 한다(§3.4.2의 시그니처 변경).
 - 이 거절은 보류 목록에 적지 않는다(§3.1: 단순 거절).
+
+**구현에서 정한 것 (R2)**
+- 판정은 `safety.orchestrator_command`가 명령 **전문**을 해석한다. 모든 부분이 읽기(§3.3)이거나 그냥 `hctrl`/`herdr_ctl` 호출이어야 `once`다. 앞에 변수·경로·wrapper가 붙은 `hctrl`(`FOO=1 hctrl`, `/usr/bin/hctrl`)은 거절한다. 읽기 앞뒤에 흔히 붙는 `cd`·`pushd`·`popd`·`echo`·`printf`·`true`는 쓰지 않는 한 통과시킨다(§3.3 목록에 없지만 거절하면 `echo ---; cat f` 같은 흔한 형태가 막힌다).
+- **`hctrl auto on`**: 그 호출 하나뿐이면(`2>&1`은 허용) 답하지 않고 확인창에 둔다. 다른 명령·파일 리다이렉션·wrapper·치환과 섞이면 "따로 실행하세요"로 **전체를 거절**한다. 확인창 하나가 다른 명령까지 승인하거나, 섞인 명령이 확인 없이 넘어가지 않게 하기 위해서다. 모든 권한의 orchestrator에 같다.
+- 판정 순서는 보호·위험(R1의 `safety.judge`) → `auto on` → 읽기다. 작업 agent가 있는 탭의 위험 명령은 명시해도 거절(작업 agent에게), 작업 agent가 없는 탭은 보류하고, 명시한 push·배포는 `once`다.
+- `edit`: readonly는 그 orchestrator의 인수인계 파일만 `once`. `read`: `.env`만 거절. 그 밖의 action은 거절. `external_directory`는 문서대로 거절하지만 기본 설정에서는 읽기 도구가 폴더 밖 파일을 묻지 않는다(§9.11).
+- `auto`/`bypass` orchestrator의 규칙에는 위험·보호 `ask` 뒤에 `shell hctrl * allow`를 둔다(지시문의 `push` 글자 때문에 bridge를 거치지 않게). `edit`은 보호 `edit ask`만 더한다.
+- `ask` orchestrator의 세션은 요청 대상에 넣지 않는다. orchestrator의 질문(form)은 늘 화면에 둔다. orchestrator 요청은 `_oc-hook`으로 보내지 않는다. 판정 자체가 실패하면 readonly·auto는 거절로 답한다(기다리지 않게).
+- `permissions_for(m, ctx, directory)`: 인수인계 allow는 세션 폴더 안이면 상대 경로와 절대 경로, 밖이면 절대 경로만 넣는다. 지문 키는 2.x orchestrator의 `ocperm = [1, *deploy_commands]`(`ask` 제외).
+- 남는 것: `hctrl *` allow가 뒤에 있어 `hctrl status > f` 같은 리다이렉션은 묻지 않고 실행된다(R1 전부터의 동작). `cd`는 `resources`에서 빠지므로 다른 폴더의 `git status`는 그 저장소 설정(`core.fsmonitor` 등)을 따른다. 1.x orchestrator는 대상이 아니다.
 
 ### 3.5 보류 목록 (**확정(설계)**, M1, B5)
 
@@ -461,6 +471,8 @@
 **[완료] R1-7 문서·문구**: §3.7의 목록(README, `roles.py`, 내장 템플릿, 거절 문구)을 갱신한다. 완료 기준: README의 deny 예시가 코드 기본값과 맞고 새 기능 절이 있다.
 
 ### R2: opencode 2.x 읽기 허용 + readonly orchestrator 거절 + 인수인계 예외 (R1 뒤)
+
+**상태: 구현 완료(2026-12-28, 릴리스 전).** 구현하며 정한 것은 §3.4.8, 실측은 §9.11.
 
 고칠 곳: `oc2.permissions_for`(readonly orchestrator 규칙: 읽기 허용 → 제외 ask → `hctrl *` allow → 인수인계 allow(상대·절대 두 형태) → `hctrl auto on *` ask 순서), `oc2bridge`(orchestrator 세션 `orch_agents`도 요청 대상으로, `pending`·`wanted`·idle 조건, 예외 외 모든 action 거절, 무해한 읽기 `once`), `safety.py`(읽기 판정 함수는 R1-1에 있다), `up.fingerprint`의 `ocperm` 갱신. 테스트: 규칙 순서(§3.4.8), 읽기 허용·제외 형태(§9.4 목록), 무해한 읽기(`2>/dev/null`, `.env.example`, `sed -n`)는 `once`, 쓰기·실행 형태는 reject+안내, 모든 action 거절, `hctrl auto on`·인수인계 예외, 모드 `off`에서도 동작, 거절이 보류 목록에 안 적힘, claude·agy 불변. 완료 기준: 가짜 service 위에서 readonly orchestrator가 승인 창 없이 읽기는 하고 나머지는 안내를 받는다. 읽기 허용은 R1의 bridge 해석 없이는 나가지 않는다.
 
@@ -714,3 +726,22 @@
 | 필터 파일을 지운 상태 | **됨.** `git push`만 막히고 `echo`는 실행. 모델이 받는 오류 앞에 훅 명령 전체(약 1KB)가 붙는다 |
 
 대화형 화면에서의 확인은 하지 않았다(§9.9 6번은 같은 판정).
+
+### 9.11 R2 실측: 명령이 `resources`로 나뉘는 방식 (opencode 2.4.3)
+
+분리한 서비스, 가짜 LLM, `shell * ask` 세션. 요청의 `resources`를 읽고 reject로 닫았다.
+
+| 명령 | `resources` |
+|---|---|
+| `cd sub && git status`, `(cd sub; cat c.txt)` | `cd`는 빠지고 나머지만 |
+| `git diff \| head -50`, `a; b`, `a && b`, 줄바꿈 | 하위 명령별로 여러 개 |
+| `hctrl send w1 "…push; rm > log && git push…"`, 따옴표 안 줄바꿈 | **명령 하나.** 따옴표 안의 글자로는 나뉘지 않는다 |
+| `"$(git push)"`, `` `rm a` `` (큰따옴표 안) | 바깥 명령 + 안쪽 명령(실제로 실행되는 것) |
+| `hctrl send w1 "$(cat <<'EOF' … EOF)"` | 바깥 명령 + `cat <<'EOF' …`(heredoc 본문 포함) |
+| 리다이렉션(`cat a > f`, `2>/dev/null`, `2>&1`) | 그 명령 글자에 그대로 남는다 |
+
+- 규칙 글롭의 `*`는 **줄바꿈도** 맞는다(`hctrl *` allow가 여러 줄 지시에 맞음). 끝의 ` *`는 없어도 맞는다(`hctrl auto on *`이 `hctrl auto on`에, `hctrl *`이 `hctrl`에).
+- `resources` 중 하나라도 `ask`면 요청 하나에 전부 담겨 온다.
+- `read` 도구로 세션 폴더 밖 파일을 읽는 것은 위 규칙에서 묻지 않았다(`external_directory` 요청 없음). 셸의 폴더 밖 읽기는 따로 재지 않았다.
+- 끝까지 확인(`scripts/e2e_oc2_bridge.py`): readonly orchestrator의 읽기·`hctrl`(heredoc 지시 포함) 실행, 거절 뒤 턴 계속, 같은 명령 반복에 매번 답, `auto on` 단독은 대기, 인수인계 파일 쓰기, 세션 이어 갈 때 `PATCH`, bridge 없이도 읽기 실행. 37/37.
+

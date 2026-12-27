@@ -2,7 +2,7 @@
 
 opencode 1.x asks hctrl through a plugin it loads. 2.x has one shared service and no per-agent plugin, so this
 process sits outside: it subscribes to the service's event stream (`GET /api/event`, Basic auth from service.json)
-and answers the requests of THIS project's opencode work agents over REST.
+and answers the requests of THIS project's opencode agents over REST.
 
 A permission request of an auto/bypass/edit/readonly agent (not `ask`: those are the user's to approve, §3.4.5) is
 first judged here, in every mode and also in a tab without an orchestrator (safety.py, docs/hctrl_nonstop.md §3.4.2): a
@@ -16,9 +16,14 @@ same common judgement as 1.x: unattended.run_hook, via ocadapter.OpenCodeV2) dec
     POST /api/session/<sid>/form/<id>/reply         {"answer": {"q0": "x", "q1": ["a", "b"]}}      (questions)
     DELETE /api/session/<sid>/form/<id>                                                            (reject a question)
 
-Left alone, with the dialog on the screen for the user: another project's or the user's own sessions, an orchestrator's
-session, a form that is not a question, and (edit/readonly/ask agents) whatever the judgement does not answer while the
-mode is off, or a "the user decides" verdict. 404/409 on a reply mean a person answered first.
+An orchestrator's requests (and its subagents') are judged too, in every mode, and never go to `_oc-hook`. A readonly
+one gets "once" for reads, plain hctrl calls and its handoff file, and a refusal with what to do for everything else
+(§3.4.8, nothing is held); `hctrl auto on` by itself is left on the screen for the user's confirmation. A dangerous call
+of an orchestrator that has workers is refused, not held.
+
+Left alone, with the dialog on the screen for the user: another project's or the user's own sessions, an `ask`
+orchestrator's session, an orchestrator's questions, a form that is not a question, and (edit/readonly/ask work agents)
+whatever the judgement does not answer while the mode is off, or a "the user decides" verdict. 404/409 on a reply mean a person answered first.
 """
 from __future__ import annotations
 
@@ -54,6 +59,11 @@ PARENT_TIMEOUT_S = 5.0    # read in the stream thread: keep it short
 VERSION_CHECK_S = 10.0    # while connected: how often to look for a newer hctrl on disk
 MSG_UNJUDGED = ("[hctrl 거절] hctrl이 이 요청을 판정하지 못해 실행하지 않았습니다. 같은 요청을 되풀이하지 말고 "
                 "결과 파일에 적은 뒤 다른 일을 계속하세요.")
+MSG_READONLY = ("[hctrl 자동 거절] orchestrator(readonly)는 이 명령을 직접 실행하지 않습니다. 파일 수정·실행은 작업 "
+                "agent에게 `hctrl send <agent> \"...\"`로 맡기고, 파일은 Read 도구로 읽으세요. 직접 승인하며 쓰려면 "
+                "사용자가 `permission: ask`로 바꿔야 합니다.")
+MSG_AUTO_ALONE = ("[hctrl 거절] `hctrl auto on`은 사용자 확인을 받는 명령이라 다른 명령과 함께 실행하지 않습니다. "
+                  "`hctrl auto on …` 한 줄만 따로 실행하세요.")
 MSG_ACTION = ("[hctrl 거절] 무인으로 승인할 수 없는 요청입니다: {action}. 되풀이하지 말고 다른 방법으로 하거나 "
               "결과 파일에 적고 다른 일을 계속하세요.")
 
@@ -112,8 +122,8 @@ def work_agents(cfg) -> list:
 
 
 def orch_agents(cfg) -> list:
-    """The opencode orchestrators: the bridge only RECORDS their LLM errors (for the watcher's auto-resume); it never
-    answers their permissions or questions."""
+    """The opencode orchestrators: their LLM errors are recorded (for the watcher's auto-resume) and their permission
+    requests judged (never their questions)."""
     return [t.orchestrator for t in cfg.open_tabs if t.orchestrator is not None and t.orchestrator.kind == "opencode"]
 
 
@@ -128,10 +138,11 @@ def wanted(project: Project, cfg) -> bool:
 
 
 def session_map(project: Project, cfg) -> dict[str, str]:
-    """{session id: agent name} of every opencode work agent of this project (sessions.json, written when oc2 starts
-    them): the sessions whose requests are judged."""
+    """{session id: agent name} of the sessions whose requests are judged (sessions.json, written when oc2 starts them):
+    every opencode work agent, and every orchestrator but an `ask` one (its approvals are all the user's)."""
     from .up import load_sessions
-    names = {m.name for m in [*work_agents(cfg), *plain_agents(cfg)]}
+    names = {m.name for m in [*work_agents(cfg), *plain_agents(cfg),
+                              *(o for o in orch_agents(cfg) if o.permission != "ask")]}
     return {rec["id"]: name for name, rec in load_sessions(project).items() if name in names}
 
 
@@ -224,6 +235,10 @@ def _terminate(info: dict) -> None:
         if not same_process_alive(info.get("pid"), info.get("start")):
             return
         time.sleep(0.1)
+
+
+def _readonly_orch(m) -> bool:
+    return m.type == "orch" and (m.permission or "readonly") == "readonly"
 
 
 # ------------------------------------------------------------------ bridge
@@ -331,12 +346,14 @@ class Bridge:
     def _request(self, kind: str, props: dict, directory: str | None, cfg) -> None:
         rid, name = props.get("id"), self._agent_of(props, cfg)
         if not isinstance(rid, str) or name is None:
-            return  # another project's, the user's own, or an orchestrator's session: not ours to answer
+            return  # another project's or the user's own session: not ours to answer
         m = cfg.member(name)
         tab = cfg.tab(m.tab) if m else None
         if tab is None:
             return
         if kind == "question":
+            if m.type == "orch":
+                return  # the orchestrator asks the user
             if (props.get("metadata") or {}).get("kind") != "question" or self._mode(cfg, tab) == "off":
                 return  # the dialog stays on the screen (the same rule run_hook applies; saves a process)
         with self._lock:
@@ -369,16 +386,17 @@ class Bridge:
 
     # ---- the judgement of a permission request (§3.4.2)
     def _permission(self, props: dict, directory: str | None, name: str, cfg) -> None:
-        rid, auto, res, tab = props["id"], True, None, None
+        rid, alone, res, tab, m = props["id"], True, None, None, None
         try:
             m = cfg.member(name)
             tab = cfg.tab(m.tab)
             auto = m.permission in ("auto", "bypass")
+            alone = auto or _readonly_orch(m)  # nobody else is going to answer
             if m.permission != "ask":  # an ask agent's approvals are not ours to judge (§3.4.5)
                 res = self._judge(props, directory, name, cfg, tab, m, auto)
         except Exception as e:  # noqa: BLE001 - never leave an auto agent waiting for an answer nobody gives
             log(self.project, f"{name} permission {rid}: 판정 실패 {type(e).__name__}: {e}")
-            res = {"decision": "reject", "message": MSG_UNJUDGED} if auto else None
+            res = {"decision": "reject", "message": MSG_UNJUDGED} if alone else None
         finally:
             with self._lock:
                 self.judging.discard(rid)
@@ -388,7 +406,8 @@ class Bridge:
             return  # a person answered on screen first
         if res is not None:
             self._reply("permission", props, name, res)
-        elif tab is not None and tab.orchestrator is not None and self._mode(cfg, tab) == "approve":
+        elif tab is not None and tab.orchestrator is not None and m is not None and m.type != "orch" \
+                and self._mode(cfg, tab) == "approve":
             self._decide("permission", props, directory, name)  # someone else decides: the unattended way
         else:
             self._forget(rid)
@@ -433,6 +452,9 @@ class Bridge:
             scope = explicit.scope_for(ctx, tab, m, cwd)
         elif auto:
             return {"decision": "reject", "message": MSG_ACTION.format(action=action)}
+        elif _readonly_orch(m):
+            command, cwd, texts = None, session_dir, []
+            scope = explicit.scope_for(ctx, tab, m, cwd)
         else:
             return None
         verdicts = [(safety.judge(t, scope) if action == "shell" else
@@ -444,13 +466,46 @@ class Bridge:
         with self._lock:
             if props["id"] in self.cancelled:
                 return {}
-        verdict, text = blocked[0] if blocked else verdicts[0]
+        verdict, text = blocked[0] if blocked else verdicts[0] if verdicts else (safety.Verdict(safety.PASS), str(action))
+        if m.type == "orch" and not blocked:
+            verdict = self._orchestrator(ctx, tab, m, action, [command] if command else texts, session_dir, scope, verdict)
+            if verdict is None:
+                return None
         # an edit agent's session allows every other edit, so nobody else would be asked about one
-        if not (blocked or auto or (action == "edit" and (m.permission or "edit") == "edit")):
+        elif not (blocked or auto or (action == "edit" and (m.permission or "edit") == "edit")):
             return None
         message = explicit.conclude(ctx, tab, m, verdict, command or text, cwd or member_cwd(ctx, tab, m), scope,
                                     cwd_exact=cwd is not None, shell=action == "shell")
         return {"decision": "once"} if message is None else {"decision": "reject", "message": message}
+
+    def _orchestrator(self, ctx, tab, m, action: str, texts: list, session_dir: str, scope, verdict):
+        """An orchestrator's request that nothing dangerous or protected was found in: the verdict to answer with, or
+        None to leave it on the screen (§3.4.8)."""
+        from . import safety
+
+        def refuse(message: str):
+            return safety.Verdict(safety.REFUSE, "orchestrator", message, category="orchestrator")
+        readonly = _readonly_orch(m)
+        if action == "shell":
+            kinds = [safety.orchestrator_command(t, scope) for t in texts]
+            if "auto-mixed" in kinds or ("auto-on" in kinds and len(kinds) > 1):
+                return refuse(MSG_AUTO_ALONE)
+            if "auto-on" in kinds:
+                return None  # the confirmation
+            if readonly:
+                # without workers it is the one that works: a push or deploy the user asked for goes through
+                asked = not tab.agents and verdict.kind == safety.ALLOW and verdict.category in ("push", "deploy")
+                return verdict if asked or all(k == "ok" for k in kinds) else refuse(MSG_READONLY)
+        elif readonly:
+            if action == "read" and texts:
+                return verdict
+            handoff = os.path.realpath(ctx.project.handoff_dir / f"{m.name}.md")
+            if action == "edit" and texts and all(os.path.realpath(os.path.join(session_dir, t)) == handoff for t in texts):
+                return verdict
+            return refuse(MSG_READONLY)
+        if m.permission in ("auto", "bypass") or action == "edit":
+            return verdict  # its session runs everything else: nobody else would be asked
+        return None
 
     def _spawn_hook(self, name: str, payload: str) -> subprocess.Popen:
         cmd = [*self_cmd(), "--project", str(self.project.root), "_oc-hook", name]

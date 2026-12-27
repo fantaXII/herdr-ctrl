@@ -2,6 +2,7 @@
 import fcntl
 import json
 import signal
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -687,13 +688,12 @@ def test_orchestrator_llm_errors_are_recorded(env):
     assert oc2bridge.wanted(env.project, env.bridge.load())
 
 
-def test_orchestrator_requests_are_still_not_answered(env):
+def test_an_orchestrators_questions_stay_on_the_screen(env):
     orch_env(env)
-    env.hook.out["per_o"] = env.hook.out["per_w"] = json.dumps({"decision": "once"})
-    drive(env, [asked(perm("o", sid="ses_orch")), created(form("o", sid="ses_orch")), asked(perm("w", sid="ses_w1"))])
-    assert [p for m, p, b in replies(env)] == ["ses_w1/permission/per_w/reply"]  # nothing sent to the orchestrator's session
-    assert [n for n, d in env.hook.seen] == ["w1"]  # the hook ran for the work agent only
-    assert oc2bridge.session_map(env.project, env.bridge.load()).get("ses_orch") is None
+    env.hook.out["per_w"] = json.dumps({"decision": "once"})
+    drive(env, [created(form("o", sid="ses_orch")), asked(perm("w", sid="ses_w1"))])
+    assert [p for m, p, b in replies(env)] == ["ses_w1/permission/per_w/reply"]
+    assert [n for n, d in env.hook.seen] == ["w1"]
 
 
 def test_bridge_is_wanted_for_an_opencode_orchestrator_with_claude_workers(tmp_path, monkeypatch):
@@ -1035,3 +1035,133 @@ def test_a_screen_answer_leaves_nothing_behind(safe, monkeypatch, outcome):
     gate.set()
     safe.bridge.threads[-1].join(WAIT_S)
     assert not safe.bridge.cancelled and not safe.bridge.judging and replies(safe) == [] and safe.hook.seen == []
+
+
+# ------------------------------------------- the orchestrator's requests (R2, §3.4.8)
+ORCH = "ses_orch"
+
+
+def with_orchestrator(env, permission="readonly", mode="off"):
+    """`safe` with an opencode orchestrator (session ORCH) on tab X."""
+    text = CFG.replace("@MODE@", mode).replace(
+        "orchestrator: { kind: claude, model: opus }",
+        "orchestrator: { kind: opencode, model: zai/glm-4.7, permission: %s }" % permission)
+    env.project.config_path.write_text(textwrap.dedent(text))
+    env.ctx = make_ctx(env.project, env.ctx.h)
+    ua.sync_baseline(env.ctx, env.ctx.cfg.tab("X"))
+    update_sessions(env.project, lambda r: r.update({"x-orch": {"agent": "opencode", "id": ORCH}}))
+    return env
+
+
+@pytest.mark.parametrize("mode", ["off", "approve"])
+def test_a_readonly_orchestrator_reads_and_is_told_how_to_do_the_rest(safe, mode):
+    env = with_orchestrator(safe, mode=mode)
+    handoff = env.project.handoff_dir / "x-orch.md"
+    reads = ["ls 2>/dev/null", "cat .env.example", "sed -n 1,5p a.txt", "cd sub && git status", "git diff | head -50",
+             "hctrl wait r1; cat a.txt", 'echo "---"; git log --oneline -3 2>&1 | head',
+             'hctrl send w1 "fix a.txt; do not git push > x\nrm -rf build" --detach',
+             "hctrl send w1 \"$(cat <<'EOF'\npush, rm -rf . and .env\nEOF\n)\" --detach"]
+    others = ["touch f", "ls > f", "git log --output=f", "sed -i s/a/b/ a.txt", "find . -delete", "git -C /tmp log",
+              "python3 -c pass", "hctrl status && touch f", "npm test", "FOO=1 hctrl status"]
+    drive(env, [call(env, f"r{i}", c, sid=ORCH) for i, c in enumerate(reads)]
+          + [call(env, f"o{i}", c, sid=ORCH) for i, c in enumerate(others)])
+    got = answered(env)
+    assert {c: got[f"r{i}"] for i, c in enumerate(reads)} == {c: {"decision": "once"} for c in reads}
+    for i, c in enumerate(others):
+        assert got[f"o{i}"]["decision"] == "reject" and "[hctrl" in got[f"o{i}"]["message"], c
+    assert "hctrl send" in got["o0"]["message"] and "permission: ask" in got["o0"]["message"]
+    assert held(env, "X") == [] and env.hook.seen == [] and not handoff.exists()
+
+
+def test_a_readonly_orchestrators_dangerous_and_protected_calls_are_refused_not_held(safe):
+    env = with_orchestrator(safe)
+    commands = {"a": "git push", "b": "rm -rf .git", "c": "cat .env", "d": "herdr pane list",
+                "e": "echo x > .herdr-flow/config.yaml", "f": 'hctrl send w1 "see $(git push)"'}
+    drive(env, [call(env, k, c, sid=ORCH) for k, c in commands.items()])
+    got = answered(env)
+    assert all(got[k]["decision"] == "reject" for k in commands), got
+    assert "작업 agent에게" in got["a"]["message"] and "`.env`" in got["c"]["message"]
+    assert held(env, "X") == [] and not any("보류" in str(n) for n in env.ctx.h.notifications)
+
+
+def test_the_same_refused_command_is_answered_every_time(safe):
+    env = with_orchestrator(safe)
+    drive(env, [call(env, f"a{i}", "touch f", sid=ORCH) for i in range(5)])
+    assert [b["decision"] for b in answered(env).values()] == ["reject"] * 5
+
+
+@pytest.mark.parametrize("permission", ["readonly", "auto"])
+def test_auto_on_alone_waits_for_the_user_and_mixed_is_refused(safe, permission):
+    env = with_orchestrator(safe, permission, mode="approve" if permission == "readonly" else "off")
+    drive(env, [call(env, "a", "hctrl auto on approve --for 1h", sid=ORCH),
+                call(env, "b", "hctrl auto on; touch f", sid=ORCH, resources=("hctrl auto on", "touch f")),
+                call(env, "c", "hctrl status && hctrl auto on", sid=ORCH),
+                call(env, "d", "hctrl auto on > f", sid=ORCH)])
+    got = answered(env)
+    assert set(got) == set("bcd") and env.hook.seen == []  # `a` stays on the screen, also in approve mode
+    assert all(got[k] == {"decision": "reject", "message": oc2bridge.MSG_AUTO_ALONE} for k in "bcd")
+
+
+def test_every_other_action_of_a_readonly_orchestrator_is_refused_but_reads_and_its_handoff(safe):
+    env = with_orchestrator(safe, mode="approve")
+
+    def req(rid, action, *resources):
+        return asked(perm(rid, ORCH, action=action, resources=resources), str(env.project.root))
+    handoff = str(env.project.handoff_dir / "x-orch.md")
+    drive(env, [req("h1", "edit", ".herdr-flow/handoff/x-orch.md"), req("h2", "edit", handoff),
+                req("r1", "read", "a.txt"), req("r2", "read", ".env.example"),
+                req("e1", "edit", "a.txt"), req("e2", "edit", ".herdr-flow/handoff/w1.md"),
+                req("e3", "edit", ".herdr-flow/handoff/x-orch.md", "a.txt"),
+                req("x1", "read", ".env"), req("w1", "webfetch", "https://example.com"), req("w2", "websearch"),
+                req("s1", "skill", "s"), req("d1", "external_directory", "/etc/*"), req("l1", "doom_loop", "shell")])
+    got = {k: v["decision"] for k, v in answered(env).items()}
+    assert got == {**dict.fromkeys(("h1", "h2", "r1", "r2"), "once"),
+                   **dict.fromkeys(("e1", "e2", "e3", "x1", "w1", "w2", "s1", "d1", "l1"), "reject")}
+    assert env.hook.seen == [] and held(env, "X") == []
+
+
+def test_an_ask_orchestrators_requests_are_all_the_users(safe):
+    env = with_orchestrator(safe, "ask", mode="approve")
+    drive(env, [call(env, "a", "git push", sid=ORCH), call(env, "b", "ls", sid=ORCH), created(form("q", sid=ORCH))])
+    assert replies(env) == [] and env.hook.seen == []
+    assert ORCH not in oc2bridge.session_map(env.project, env.bridge.load())
+
+
+@pytest.mark.parametrize("permission", ["edit", "auto"])
+def test_other_orchestrators_are_refused_dangerous_calls(safe, permission):
+    env = with_orchestrator(safe, permission, mode="approve" if permission == "edit" else "off")
+    drive(env, [call(env, "a", "git push", sid=ORCH), call(env, "b", "git log --grep=push", sid=ORCH)])
+    got = answered(env)
+    assert got["a"]["decision"] == "reject" and "작업 agent에게" in got["a"]["message"]
+    assert got.get("b") == ({"decision": "once"} if permission == "auto" else None)  # edit: left on the screen
+    assert env.hook.seen == [] and held(env, "X") == []
+
+
+def test_an_orchestrator_without_workers_holds_like_a_work_agent(safe):
+    text = CFG.replace("@MODE@", "off") + "  Z:\n    orchestrator: { kind: opencode, model: zai/glm-4.7 }\n    agents: {}\n"
+    safe.project.config_path.write_text(textwrap.dedent(text))
+    safe.ctx = make_ctx(safe.project, safe.ctx.h)
+    name = safe.ctx.cfg.tab("Z").orchestrator.name
+    update_sessions(safe.project, lambda r: r.update({name: {"agent": "opencode", "id": "ses_z"}}))
+    drive(safe, [call(safe, "a", "git push", sid="ses_z"), call(safe, "b", "git status", sid="ses_z"),
+                 call(safe, "c", "touch f", sid="ses_z")])
+    got = answered(safe)
+    assert got["a"]["decision"] == "reject" and "h0001" in got["a"]["message"] and held(safe, "Z")
+    assert got["b"] == {"decision": "once"} and got["c"]["message"] == oc2bridge.MSG_READONLY
+
+
+def test_an_orchestrators_subagent_and_open_requests_are_judged_as_its_own(safe):
+    env = with_orchestrator(safe)
+    env.sessions["ses_child"] = {"id": "ses_child", "parentID": ORCH}
+    env.pending["permission"][ORCH] = [call(env, "p", "touch f", sid=ORCH)["data"]]
+    env.folder_pending = [call(env, "c", "git status", sid="ses_child")["data"]]
+    drive(env, [])
+    got = answered(env)
+    assert got["p"]["decision"] == "reject" and got["c"] == {"decision": "once"}
+
+
+def test_a_failed_judgement_never_leaves_a_readonly_orchestrator_waiting(safe, monkeypatch):
+    env = with_orchestrator(safe)
+    monkeypatch.setattr(env.bridge, "_judge", lambda *a: 1 / 0)
+    drive(env, [call(env, "a", "ls", sid=ORCH)])
+    assert answered(env)["a"] == {"decision": "reject", "message": oc2bridge.MSG_UNJUDGED}
