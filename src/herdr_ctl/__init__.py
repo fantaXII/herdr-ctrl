@@ -1,2 +1,2 @@
 """herdr_ctl: project sessions, layouts and agent pipelines on top of herdr."""
-__version__ = "2.45.0"
+__version__ = "2.46.0"
