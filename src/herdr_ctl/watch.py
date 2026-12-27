@@ -1,6 +1,7 @@
 """Config/role change detection (`hctrl watch`, `hctrl changes`) and agent restart (`hctrl restart`)."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import select
@@ -213,15 +214,48 @@ def _wait_shell(ctx: Ctx, pane: str, timeout_s: float = 20.0) -> bool:
     return False
 
 
+DRAFT_RECHECK_S = 3.0  # collect_handoff: how long unsent text in the box may stay before the handoff is refused
+DRAFT_RECHECK_STEP_S = 0.5
+
+
+def _clear_of_draft(ctx: Ctx, name: str, kind: str | None, timeout_s: float,
+                    recheck_s: float | None = None) -> None:
+    """Refuse (RuntimeError) while text sits unsent in `name`'s input box: a handoff request typed there would be sent
+    together with it. Text that is only just being sent (hctrl's own notice, a turn about to start) goes within moments,
+    so the box is looked at again for `recheck_s` first; once it is gone, wait for the agent's turn to end. Never types or
+    deletes anything."""
+    pane = (ctx.state.member(name) or {}).get("pane_id")
+
+    def refuse():
+        raise RuntimeError(f"'{name}' 입력창에 보내지 않은 글이 있어 인수인계를 요청하지 않았습니다. 보내거나 지운 뒤 다시 하거나 "
+                           f"hctrl restart {name} --no-handoff (글은 지워집니다)")
+    if not orchresume.draft_in_pane(ctx.h, pane, kind):
+        return
+    wait = DRAFT_RECHECK_S if recheck_s is None else recheck_s
+    for _ in range(max(1, math.ceil(wait / DRAFT_RECHECK_STEP_S))):
+        _sleep(DRAFT_RECHECK_STEP_S)
+        if not orchresume.draft_in_pane(ctx.h, pane, kind):
+            break
+    else:
+        refuse()
+    st = agent_status(ctx.h, name)
+    if st is not None and st not in READY_STATES:  # the sent text started a turn: let it end first
+        if st == "blocked":
+            raise RuntimeError(f"'{name}'가 승인 대기 중이라 인수인계를 요청하지 않았습니다. 화면에서 먼저 처리하세요")
+        res = ctx.h.agent_wait(name, timeout_ms=int(timeout_s * 1000))
+        if ((res.get("agent") or {}).get("agent_status")) == "blocked":
+            raise RuntimeError(f"'{name}'가 승인 대기 중이라 인수인계를 요청하지 않았습니다. 화면에서 먼저 처리하세요")
+        if orchresume.draft_in_pane(ctx.h, pane, kind):
+            refuse()
+
+
 def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
     """Ask live agent `name` (idle) to write its handoff file and wait for it. Raises HandoffMissing
     (or RuntimeError) when no file came."""
     hp = (ctx.project.handoff_dir / f"{name}.md").resolve()
     ctx.project.handoff_dir.mkdir(parents=True, exist_ok=True)
     m = ctx.cfg.member(name)
-    if orchresume.draft_in_pane(ctx.h, (ctx.state.member(name) or {}).get("pane_id"), m.kind if m else None):
-        raise RuntimeError(f"'{name}' 입력창에 보내지 않은 글이 있어 인수인계를 요청하지 않았습니다. 보내거나 지운 뒤 다시 하거나 "
-                           f"hctrl restart {name} --no-handoff (글은 지워집니다)")
+    _clear_of_draft(ctx, name, m.kind if m else None, timeout_s)
     # an earlier handoff of this agent: it may answer "already written, nothing changed"
     previous = hp.read_text() if hp.exists() else ""
     hp.unlink(missing_ok=True)
@@ -293,11 +327,12 @@ def _nothing_open(ctx: Ctx, m) -> bool:
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
             timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None,
-            model: str | None = None) -> str:
+            model: str | None = None, notices: list[str] | None = None) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
     resume: continue the same conversation (reloads skills/MCP/settings, keeps the context); when the
     agent's CLI cannot, falls back to a handoff (or a fresh start with handoff=False).
-    tell: let the tab's orchestrator know.
+    tell: let the tab's orchestrator know. With tell=False, a list given as `notices` gets the notice text instead (the
+    caller sends it later, e.g. restart_tab bundles them).
     lock_owner: the caller (a run's step, runner.py) already holds the agent's lock under this owner and keeps it: restart
     neither takes nor drops the lock then (dropping and retaking it would let another run in between).
     model: continue the conversation on this model instead of the configured one (resume only: refused before anything is
@@ -408,10 +443,14 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
     finally:
         if lock_owner is None:
             release(ctx.project, name, "restart")
-    if tell:
-        _tell_orchestrator(ctx, m, f"[hctrl] '{name}'가 " + ("같은 대화로 다시 시작됐습니다 (설정·skill·MCP 다시 불러옴)."
-                                                             if rid else "새 설정으로 재시작됐습니다.") +
-                           (f" 인수인계: {handoff_path}" if handoff_path else ""))
+    if tell or notices is not None:
+        text = (f"[hctrl] '{name}'가 " + ("같은 대화로 다시 시작됐습니다 (설정·skill·MCP 다시 불러옴)."
+                                          if rid else "새 설정으로 재시작됐습니다.") +
+                (f" 인수인계: {handoff_path}" if handoff_path else ""))
+        if tell:
+            _tell_orchestrator(ctx, m, text)
+        else:
+            notices.append(text)
     how = " (대화 유지)" if rid else (f" (인수인계 {handoff_path.name})" if handoff_path else "")
     if resume_failed:
         how += " — 이어 갈 대화로 시작하지 못해 새 대화로 시작"

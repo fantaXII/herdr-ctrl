@@ -111,3 +111,113 @@ def test_a_job_is_not_typed_over_a_draft(live):  # noqa: F811
     rec = execute(live, create_job(live.project, "x1", "새 작업", 10))
     assert rec["status"] == "failed" and "보내지 않은 글" in rec["steps"][0]["error"] and "--resend" in rec["steps"][0]["error"]
     assert prompts(live, "x1") == before
+
+
+# ------------------------------------------------ a notice that is only just being sent
+def _quick_recheck(monkeypatch):
+    import herdr_ctl.watch as W
+    monkeypatch.setattr(W, "_sleep", lambda s: None)
+
+
+def test_a_draft_that_is_sent_a_moment_later_does_not_stop_the_handoff(live, monkeypatch):  # noqa: F811
+    from pathlib import Path
+
+    from herdr_ctl.watch import collect_handoff
+    _quick_recheck(monkeypatch)
+    show(live, "x1", DRAFT)
+    real = live.h.pane_read
+    reads = []
+
+    def pane_read(pane, **k):
+        reads.append(1)
+        if len(reads) == 3:  # it was sent in the meantime
+            show(live, "x1", EMPTY)
+        return real(pane, **k)
+    live.h.pane_read = pane_read
+    live.h.on_prompt["x1"] = lambda a, t: Path(t.rsplit(": ", 1)[1].strip()).write_text("진행") and None
+    assert collect_handoff(live, "x1", timeout_s=10).read_text() == "진행"
+
+
+def test_a_draft_that_stays_still_refuses_the_handoff_and_stays(live, monkeypatch):  # noqa: F811
+    from herdr_ctl.watch import collect_handoff
+    _quick_recheck(monkeypatch)
+    show(live, "x1", DRAFT)
+    before = prompts(live, "x1")
+    with pytest.raises(RuntimeError, match="보내지 않은 글이 있어 인수인계를 요청하지 않았습니다"):
+        collect_handoff(live, "x1", timeout_s=10)
+    assert prompts(live, "x1") == before and live.h._pane(live.h.agents["x1"].pane_id).output == DRAFT
+    assert not any(c[0] == "pane_send_text" for c in live.h.calls)
+
+
+def test_a_draft_gone_while_the_agent_works_waits_until_it_is_ready(live, monkeypatch):  # noqa: F811
+    from pathlib import Path
+
+    from herdr_ctl.watch import collect_handoff
+    _quick_recheck(monkeypatch)
+    show(live, "x1", DRAFT)
+    a = live.h.agents["x1"]
+    real = live.h.pane_read
+    n = []
+
+    def pane_read(pane, **k):
+        n.append(1)
+        if len(n) == 2:
+            show(live, "x1", EMPTY)
+            a.status = "working"  # the sent notice started its turn
+        return real(pane, **k)
+    live.h.pane_read = pane_read
+    live.h.on_prompt["x1"] = lambda a_, t: Path(t.rsplit(": ", 1)[1].strip()).write_text("ok") and None
+    assert collect_handoff(live, "x1", timeout_s=10).read_text() == "ok"
+    assert a.status in ("idle", "done")
+
+
+def test_a_draft_gone_then_the_agent_blocks_for_approval_refuses_the_handoff(live, monkeypatch):  # noqa: F811
+    from herdr_ctl.watch import collect_handoff
+    _quick_recheck(monkeypatch)
+    show(live, "x1", DRAFT)
+    a = live.h.agents["x1"]
+    real = live.h.pane_read
+    n = []
+
+    def pane_read(pane, **k):
+        n.append(1)
+        if len(n) == 2:
+            show(live, "x1", EMPTY)
+            a.status = "working"
+        return real(pane, **k)
+
+    def agent_wait(target, until=None, timeout_ms=None):
+        a.status = "blocked"  # the sent notice turned into a turn that asks for approval
+        return {"agent": {"agent_status": "blocked"}}
+    live.h.pane_read = pane_read
+    live.h.agent_wait = agent_wait
+    before = prompts(live, "x1")
+    with pytest.raises(RuntimeError, match="승인 대기 중"):
+        collect_handoff(live, "x1", timeout_s=10)
+    assert prompts(live, "x1") == before  # no handoff request was typed
+
+
+def test_a_new_draft_appearing_while_the_agent_works_refuses_the_handoff(live, monkeypatch):  # noqa: F811
+    from herdr_ctl.watch import collect_handoff
+    _quick_recheck(monkeypatch)
+    show(live, "x1", DRAFT)
+    a = live.h.agents["x1"]
+    real = live.h.pane_read
+    n = []
+
+    def pane_read(pane, **k):
+        n.append(1)
+        if len(n) == 2:
+            show(live, "x1", EMPTY)
+            a.status = "working"
+        return real(pane, **k)
+
+    def agent_wait(target, until=None, timeout_ms=None):
+        show(live, "x1", DRAFT)  # the user typed something new while the turn ran
+        return {"agent": {"agent_status": "idle"}}
+    live.h.pane_read = pane_read
+    live.h.agent_wait = agent_wait
+    before = prompts(live, "x1")
+    with pytest.raises(RuntimeError, match="보내지 않은 글이 있어 인수인계를 요청하지 않았습니다"):
+        collect_handoff(live, "x1", timeout_s=10)
+    assert prompts(live, "x1") == before

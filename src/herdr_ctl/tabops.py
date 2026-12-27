@@ -434,20 +434,34 @@ def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
 def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True, tell: bool = True) -> list[str]:
     """Restart every agent of a tab: work agents first, the orchestrator last."""
     from .state import LockBusy
-    from .watch import busy_message, restart
+    from .watch import _tell_orchestrator, busy_message, restart
     tab = _tab(ctx, name)
     order = [m for m in tab.agents] + ([tab.orchestrator] if tab.orchestrator else [])
+    # The orchestrator restarts too (it has a window): it is not told one by one -- a notice left unsent in its input box
+    # would make its own handoff request refuse. Only if its restart fails are the notices sent, bundled.
+    orch_turn = bool(tab.orchestrator and ctx.state.member(tab.orchestrator.name) is not None)
+    notices: list[str] | None = [] if tell and orch_turn else None
+    orch_failed = False
     out = []
     for m in order:
         if ctx.state.member(m.name) is None:
             out.append(f"{m.name}: 창 없음 (건너뜀)")
             continue
         try:
-            out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell))
+            if m is tab.orchestrator:
+                out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell))
+            else:
+                out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell and notices is None,
+                                   notices=notices))
         except LockBusy as e:
+            orch_failed = orch_failed or m is tab.orchestrator
             out.append(f"{m.name}: ✘ {busy_message(e)}")
         except (RuntimeError, KeyError, HerdrError) as e:
+            orch_failed = orch_failed or m is tab.orchestrator
             out.append(f"{m.name}: ✘ {e}")
+    if notices and orch_failed:
+        first = notices[0] if len(notices) == 1 else "[hctrl] 탭 재시작: " + " / ".join(n.removeprefix("[hctrl] ") for n in notices)
+        _tell_orchestrator(ctx, tab.agents[0], first)
     return out
 
 

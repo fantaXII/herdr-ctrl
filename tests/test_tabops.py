@@ -107,6 +107,80 @@ def test_restart_tab_orders_orchestrator_last(live):
     assert [ln.split(":")[0] for ln in lines] == ["x1", "x2", "x-orch"]
 
 
+# ------------------------------------------- whole-tab restart vs. the orchestrator's input box
+BOX = "─" * 30
+DRAFT = f"{BOX}\n❯ hctrl이 보낸 알림\n{BOX}\n"
+
+
+def _wire_notice_stays_in_box(ctx):
+    """Agents quit on /exit and write a handoff on request; a "[hctrl] ..." notice the orchestrator receives stays
+    unsent in its input box (the race seen in hc.log: the next agent's turn comes while it is still there)."""
+    def on(a, t):
+        if t == "/exit":
+            ctx.h.kill_agent(a.name)
+        elif "파일을 새로 만드세요" in t:
+            from pathlib import Path
+            Path(t.rsplit(": ", 1)[1].strip()).write_text("진행: 로그인")
+        elif a.name == "x-orch" and t.startswith("[hctrl]"):
+            ctx.h._pane(a.pane_id).output = DRAFT
+        return None
+    for name in list(ctx.h.agents):
+        ctx.h.on_prompt[name] = on
+
+
+def _prompts(ctx, name):
+    return [c[2] for c in ctx.h.calls if c[0] == "agent_prompt" and c[1] == name]
+
+
+def test_fresh_tab_restart_does_not_leave_its_own_notice_in_the_orchestrators_box(live, monkeypatch):
+    from herdr_ctl import watch as W
+    monkeypatch.setattr(W, "_sleep", lambda s: None)
+    _wire_notice_stays_in_box(live)
+    lines = T.restart_tab(live, "X", resume=False, handoff=True)
+    assert [ln.split(":")[0] for ln in lines] == ["x1", "x2", "x-orch"]
+    assert all("재시작 완료" in ln and "✘" not in ln for ln in lines), lines
+    assert not any(t.startswith("[hctrl] '") for t in _prompts(live, "x-orch"))  # nobody was told: it restarts itself
+
+
+def test_tab_restart_tells_the_orchestrator_once_when_its_own_restart_failed(live, monkeypatch):
+    from herdr_ctl import watch as W
+    told = []
+    monkeypatch.setattr(W, "_tell_orchestrator", lambda ctx, m, text: told.append((m.name, text)))
+    live.h.agents["x-orch"].status = "blocked"  # waiting for an approval: not restarted
+    lines = T.restart_tab(live, "X", resume=False, handoff=False)
+    assert "재시작 완료" in lines[0] and "재시작 완료" in lines[1] and "✘" in lines[2]
+    assert len(told) == 1 and "x1" in told[0][1] and "x2" in told[0][1]
+
+
+def test_tab_restart_tells_only_about_agents_that_restarted(live, monkeypatch):
+    from herdr_ctl import watch as W
+    told = []
+    monkeypatch.setattr(W, "_tell_orchestrator", lambda ctx, m, text: told.append(text))
+    live.h.agents["x-orch"].status = "blocked"
+    live.h.agents["x2"].status = "blocked"
+    T.restart_tab(live, "X", resume=False, handoff=False)
+    assert len(told) == 1 and "x1" in told[0] and "x2" not in told[0]
+
+
+def test_tab_restart_tell_false_sends_nothing_even_when_the_orchestrator_fails(live, monkeypatch):
+    from herdr_ctl import watch as W
+    told = []
+    monkeypatch.setattr(W, "_tell_orchestrator", lambda ctx, m, text: told.append(text))
+    live.h.agents["x-orch"].status = "blocked"
+    T.restart_tab(live, "X", resume=False, handoff=False, tell=False)
+    assert told == []
+
+
+def test_tab_without_an_orchestrator_restarts_as_before(live):
+    lines = T.restart_tab(live, "Y", resume=False, handoff=False)
+    assert len(lines) == 1 and "재시작 완료" in lines[0]
+
+
+def test_restarting_one_agent_still_tells_the_orchestrator(live):
+    restart(live, "x1", handoff=False)
+    assert "x1" in _prompts(live, "x-orch")[-1]
+
+
 # ---------------------------------------------------------------- worktree
 def git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],

@@ -594,7 +594,7 @@ opencode agent가 `blocked`여도 **열린 권한·질문이 확실히 없으면
 hctrl restart x1               # 같은 대화로 이어서 (기본)
 hctrl restart x1 --fresh       # 인수인계 파일을 남기고 새 대화로
 hctrl restart x1 --no-handoff  # 복구: 인수인계 없이 새 대화로 (기존 작업 기록 유지, LLM 오류·context 한도로 대화가 망가졌을 때)
-hctrl restart --tab X          # 탭 X 전체 (작업 agent 먼저, orchestrator 마지막)
+hctrl restart --tab X          # 탭 X 전체 (작업 agent 먼저, orchestrator 마지막. orchestrator도 같이 다시 시작하면 작업 agent별 재시작 알림은 보내지 않고, orchestrator 재시작이 실패했을 때만 한 번에 묶어 보냅니다)
 hctrl restart --tab X --reset  # 다른 주제로 새로 시작: 탭 X의 이전 히스토리 초기화 후 새 대화 (창·worktree·설정·prompt·LLM 원본 유지)
 hctrl restart x1 --stop-holder # x1을 잡고 있는 작업(run/job)을 중단한 뒤 재시작
 ```
