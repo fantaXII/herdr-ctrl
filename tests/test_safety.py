@@ -33,6 +33,11 @@ def write(root, name, text="x\n"):
     return p
 
 
+@pytest.fixture(autouse=True)
+def patient_git(monkeypatch):
+    monkeypatch.setattr(safety, "GIT_TIMEOUT_S", 30.0)  # a loaded machine must not turn a git call into "unsure"
+
+
 @pytest.fixture
 def repo(tmp_path):
     r = tmp_path / "work"

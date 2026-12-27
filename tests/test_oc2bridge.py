@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from herdr_ctl import explicit, safety
 from herdr_ctl import ocadapter as oa
 from herdr_ctl import oc2, oc2bridge
 from herdr_ctl import unattended as ua
@@ -34,9 +35,20 @@ tabs:
 """
 
 
+WAIT_S = 30  # the longest a test waits for something that must happen: ample on a loaded machine
+
+
+def wait_until(cond):
+    end = time.monotonic() + WAIT_S
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert cond()
+
+
 class FakeStream:
-    """The 2.x service's event stream and reply endpoints. `script[k]` is what connection k sends (events, or seconds to
-    wait); the connection closes afterwards. Replies are recorded and answered with `reply_status`."""
+    """The 2.x service's event stream and reply endpoints. `script[k]` is what connection k sends (events, seconds to
+    wait, or a condition: heartbeats until it holds, like the real service); the connection closes afterwards. Replies
+    are recorded and answered with `reply_status`."""
 
     def __init__(self):
         self.script: list[list] = [[]]
@@ -79,6 +91,12 @@ class FakeStream:
                     for item in (me.script[k] if k < len(me.script) else []):
                         if isinstance(item, (int, float)):
                             time.sleep(item)
+                        elif callable(item):
+                            end = time.monotonic() + WAIT_S
+                            while not item() and time.monotonic() < end:
+                                self.wfile.write(b'data: {"type":"server.heartbeat","data":{}}\n\n')
+                                self.wfile.flush()
+                                time.sleep(0.05)
                         else:
                             self.wfile.write(b"data: " + json.dumps(item).encode() + b"\n\n")
                             self.wfile.flush()
@@ -151,7 +169,7 @@ class FakeHook:
                 hook.started.set()
                 gate = hook.gate.get(rid)
                 if gate is not None:
-                    gate.wait(5)
+                    gate.wait(WAIT_S)
                 with hook._lock:
                     hook.running -= 1
                 return hook.out.get(rid, "{}"), None
@@ -212,7 +230,7 @@ def drive(env, events):
     cfg = env.bridge.load()
     env.bridge.stream(env.bridge.svc, cfg)
     for t in list(env.bridge.threads):
-        t.join(30)  # judging runs git: seconds on a loaded machine
+        t.join(WAIT_S)  # judging runs git: seconds on a loaded machine
 
 
 def replies(env):
@@ -287,8 +305,9 @@ def test_human_first_is_recorded_not_an_error(env):
 def test_a_screen_answer_stops_the_waiting_hook(env):
     gate = env.hook.gate["per_a"] = threading.Event()
     env.hook.out["per_a"] = json.dumps({"decision": "once"})
-    drive(env, [asked(perm("a")), 0.4, {"type": "permission.replied", "data": {"sessionID": "ses_w1", "requestID": "per_a",
-                                                                               "reply": "once"}}])
+    # the person answers once the hook is waiting
+    drive(env, [asked(perm("a")), lambda: env.hook.seen,
+                {"type": "permission.replied", "data": {"sessionID": "ses_w1", "requestID": "per_a", "reply": "once"}}])
     assert env.hook.killed == ["per_a"] and env.replies == []  # nothing sent after the person's answer
     gate.set()
 
@@ -307,15 +326,13 @@ def test_two_requests_are_decided_at_the_same_time(env):
     env.script = [[asked(perm("a")), asked(perm("b", sid="ses_w2"))]]
     t = threading.Thread(target=lambda: env.bridge.stream(env.bridge.svc, env.bridge.load()))
     t.start()
-    deadline = time.time() + 5
-    while env.hook.running < 2 and time.time() < deadline:
-        time.sleep(0.02)
+    wait_until(lambda: env.hook.running == 2)
     assert env.hook.running == 2  # neither waits for the other (run_hook may wait minutes for the orchestrator)
     for g in env.hook.gate.values():
         g.set()
-    t.join(5)
+    t.join(WAIT_S)
     for th in env.bridge.threads:
-        th.join(5)
+        th.join(WAIT_S)
     assert len(env.replies) == 2
 
 
@@ -363,7 +380,7 @@ def test_the_stream_is_reconnected_and_a_service_restart_is_followed(env, monkey
     env.script = [[asked(perm("a"))], [asked(perm("b"))]]  # each connection ends: the bridge connects again
     env.bridge.run(max_rounds=2)
     for t in list(env.bridge.threads):
-        t.join(5)
+        t.join(WAIT_S)
     assert env.connections == 2 and sorted(p for m, p, b in replies(env)) == [
         "ses_w1/permission/per_a/reply", "ses_w1/permission/per_b/reply"]
     # the service restarted on another port: service.json is read again at the next connection
@@ -373,7 +390,7 @@ def test_the_stream_is_reconnected_and_a_service_restart_is_followed(env, monkey
     (tmp_path / "xdg-state" / "opencode" / "service.json").write_text(json.dumps({"url": s2.url, "password": PASSWORD}))
     env.bridge.run(max_rounds=1)
     for t in list(env.bridge.threads):
-        t.join(5)
+        t.join(WAIT_S)
     assert [p for m, p, b in replies(s2)] == ["ses_w1/permission/per_c/reply"]
     s2.httpd.shutdown()
 
@@ -692,9 +709,13 @@ AUTO = "ses_y2"  # auto permission, a tab without an orchestrator (mode off)
 
 
 @pytest.fixture
-def safe(env):
+def safe(env, monkeypatch):
     """`env` with a git work tree as the project and the fake herdr behind the bridge (notices are recorded there)."""
     import subprocess
+
+    monkeypatch.setattr(safety, "GIT_TIMEOUT_S", WAIT_S)
+    monkeypatch.setattr(explicit, "READ_LIMIT_S", WAIT_S)
+    monkeypatch.setattr(oc2bridge, "PARENT_TIMEOUT_S", WAIT_S)
 
     def git(*args):
         subprocess.run(["git", "-C", str(env.project.root), *args], check=True, capture_output=True)
@@ -842,18 +863,18 @@ def test_a_slow_judgement_does_not_hold_up_others_and_is_answered_once(safe, mon
 
     def slow(props):
         if props["id"] == "per_a":
-            gate.wait(5)
+            gate.wait(WAIT_S * 2)  # longer than the wait for b: a must still be held then
         return real(props)
     monkeypatch.setattr(safe.bridge, "_tool_input", slow)
     a, b = call(safe, "a", "git push"), call(safe, "b", "echo hi")
     cfg = safe.bridge.load()
     for event in (a, a, b):
         safe.bridge.feed(event, cfg)
-    safe.bridge.threads[-1].join(5)
+    wait_until(lambda: "b" in answered(safe))
     assert set(answered(safe)) == {"b"}
     gate.set()
     for t in safe.bridge.threads:
-        t.join(5)
+        t.join(WAIT_S)
     safe.bridge.feed(a, cfg)
     assert [p for _, p, _ in replies(safe)].count("ses_y2/permission/per_a/reply") == 1
     assert len(held(safe)) == 1 and held(safe)[0]["count"] == 1
@@ -863,13 +884,13 @@ def test_a_screen_answer_during_the_judgement_records_nothing(safe, monkeypatch)
     gate, real = threading.Event(), safe.bridge._tool_input
 
     def slow(props):
-        gate.wait(5)
+        gate.wait(WAIT_S)
         return real(props)
     monkeypatch.setattr(safe.bridge, "_tool_input", slow)
     safe.bridge.feed(call(safe, "a", "git push"), safe.bridge.load())
     safe.bridge.feed({"type": "permission.replied", "data": {"requestID": "per_a"}})
     gate.set()
-    safe.bridge.threads[-1].join(5)
+    safe.bridge.threads[-1].join(WAIT_S)
     assert replies(safe) == [] and held(safe) == []
 
 
@@ -934,12 +955,12 @@ def test_a_bridge_that_does_not_come_up_is_told_once(safe, monkeypatch):
 
 def test_a_newer_hctrl_is_noticed_while_the_stream_stays_open(env, monkeypatch):
     monkeypatch.setattr(oc2bridge, "VERSION_CHECK_S", 0.0)
-    env.script = [[0.3, {"type": "server.heartbeat", "data": {}}, 30]]  # the connection stays open
+    env.script = [[0.3, {"type": "server.heartbeat", "data": {}}, 90]]  # the connection stays open
     seen = iter([oc2bridge._own_version()])
     monkeypatch.setattr(oc2bridge, "installed_version", lambda: next(seen, "99.0.0"))
     started = time.monotonic()
     env.bridge.run(max_rounds=3)
-    assert env.bridge.replaced_by == "99.0.0" and time.monotonic() - started < 10
+    assert env.bridge.replaced_by == "99.0.0" and time.monotonic() - started < 60  # well before the stream's own end
 
 
 def test_an_ask_agents_requests_are_the_users(safe):
@@ -983,16 +1004,17 @@ def test_a_reply_that_could_not_be_sent_is_sent_again_while_connected(safe, monk
     def request(method, path, *a, **k):
         if path.endswith("/reply") and failing:
             failing.pop()
+            # still open in the service (it was not there when connecting)
+            safe.pending["permission"][AUTO] = [item["data"]]
             raise oc2.OcError("down")
         return real(method, path, *a, **k)
     monkeypatch.setattr(safe.bridge.svc, "request", request)
-    # the request is still open in the service (not there yet when connecting); heartbeats keep the connection going
-    threading.Timer(0.3, lambda: safe.pending["permission"].update({AUTO: [item["data"]]})).start()
-    safe.script = [[]] * safe.connections + [[item, 0.6, {"type": "server.heartbeat", "data": {}}, 0.6]]
+    # heartbeats keep the connection going until the reply sent again arrives
+    safe.script = [[]] * safe.connections + [[item, lambda: replies(safe)]]
     safe.bridge.stream(safe.bridge.svc, safe.bridge.load())
-    for t in safe.bridge.threads:
-        t.join(5)
-    assert [p for _, p, _ in replies(safe)] == ["ses_y2/permission/per_a/reply"]
+    for t in list(safe.bridge.threads):
+        t.join(WAIT_S)
+    assert not failing and [p for _, p, _ in replies(safe)] == ["ses_y2/permission/per_a/reply"]
     [entry] = held(safe)
     assert entry["count"] == 2  # judged again: the same entry, no second notice
     assert sum(f"보류 {entry['id']}" in str(n) for n in safe.ctx.h.notifications) == 1
@@ -1003,7 +1025,7 @@ def test_a_screen_answer_leaves_nothing_behind(safe, monkeypatch, outcome):
     gate = threading.Event()
 
     def judge(*a, **k):
-        gate.wait(5)
+        gate.wait(WAIT_S)
         if outcome == "broken":
             raise RuntimeError("x")
         return None if outcome == "left" else {"decision": "reject"}
@@ -1011,5 +1033,5 @@ def test_a_screen_answer_leaves_nothing_behind(safe, monkeypatch, outcome):
     safe.bridge.feed(call(safe, "a", "git push", sid="ses_w1"), safe.bridge.load())
     safe.bridge.feed({"type": "permission.replied", "data": {"requestID": "per_a"}})
     gate.set()
-    safe.bridge.threads[-1].join(5)
+    safe.bridge.threads[-1].join(WAIT_S)
     assert not safe.bridge.cancelled and not safe.bridge.judging and replies(safe) == [] and safe.hook.seen == []

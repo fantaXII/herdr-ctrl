@@ -161,7 +161,7 @@ def test_two_runs_at_once_execute_once_and_records_are_not_blocked(ctx):
     first = threading.Thread(target=lambda: hold.run(p, "h0001", yes, say=lambda s: None))
     first.start()
     try:
-        for _ in range(200):
+        for _ in range(600):  # up to 30s: ample on a loaded machine
             if ran(p):
                 break
             threading.Event().wait(0.05)
@@ -173,7 +173,7 @@ def test_two_runs_at_once_execute_once_and_records_are_not_blocked(ctx):
         assert put(p, command="meanwhile").id == "h0002"  # no lock is held while it runs
     finally:
         (p.root / "go").touch()
-        first.join(timeout=20)
+        first.join(timeout=30)
     assert ran(p) == "ran\n" and hold.load(p, "h0001")["state"] == "done"
 
 

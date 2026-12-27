@@ -3,6 +3,7 @@ from, the scope the hook and the bridge judge with, and `deploy_commands`."""
 import json
 import os
 import textwrap
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -131,7 +132,8 @@ def started(ctx):
 
 
 @pytest.fixture
-def live(ctx):
+def live(ctx, monkeypatch):
+    monkeypatch.setattr(explicit, "READ_LIMIT_S", 30)  # a loaded machine must not turn a read into "not asked"
     started(ctx)
     typed(ctx, "x-orch", [])
     typed(ctx, "x1", [])
@@ -215,8 +217,12 @@ def test_unreadable_is_not_asked(live, monkeypatch):
 def test_a_slow_read_is_not_asked(live, monkeypatch):
     say(live, "ask", "push해줘")
     monkeypatch.setattr(explicit, "READ_LIMIT_S", 0.05)
-    monkeypatch.setattr(ctxlimit, "human_messages", lambda *a, **k: time.sleep(1) or [])
-    assert not ex(live)
+    release = threading.Event()  # the read does not return until the answer is in, however late this thread runs
+    monkeypatch.setattr(ctxlimit, "human_messages", lambda *a, **k: (release.wait(30), [])[1])
+    try:
+        assert not ex(live)
+    finally:
+        release.set()
 
 
 def test_text_from_before_the_judgement_began_is_not_trusted(live):

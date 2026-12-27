@@ -36,7 +36,9 @@ tabs:
 
 
 @pytest.fixture
-def ctx(tmp_path):
+def ctx(tmp_path, monkeypatch):
+    monkeypatch.setattr(safety, "GIT_TIMEOUT_S", 30.0)  # a loaded machine must not turn a git call into "unsure"
+    monkeypatch.setattr(explicit, "READ_LIMIT_S", 30.0)
     ctx = make_ctx(make_project(tmp_path, CFG, name="projH"))
     root = ctx.project.root
 
