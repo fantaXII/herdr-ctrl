@@ -235,15 +235,16 @@ def test_agent_args_primary_agent_and_auto():
 
 
 def test_opencode_other_permissions_warn_without_args():
-    for perm in ("edit", "readonly", "bypass"):
+    for perm in ("readonly", "bypass"):
         cfg, issues = oc(f"permission: {perm}")
         assert "tabs.X.agents.x2.permission" in paths(issues, "warning"), perm
         assert agent_args(cfg.member("x2")) == []
     cfg, issues = oc("permission: ask")  # left to the opencode config file: no warning, no args
     assert "tabs.X.agents.x2.permission" not in paths(issues, "warning")
     assert agent_args(cfg.member("x2")) == []
-    cfg, issues = oc("permission: auto")
-    assert "tabs.X.agents.x2.permission" not in paths(issues, "warning")
+    for perm in ("auto", "edit"):  # edit is what leaving it out means, and what a new tab writes where auto does not fit
+        cfg, issues = oc(f"permission: {perm}")
+        assert "tabs.X.agents.x2.permission" not in paths(issues, "warning"), perm
 
 
 def test_opencode_auto_refused_in_unattended_tabs():

@@ -478,7 +478,19 @@
 
 ### R3: 새 탭 작업 agent `auto` 기본값 (R1 뒤, R2와 독립)
 
+**상태: 구현 완료(2026-12-28, 릴리스 전).**
+
 고칠 곳(M4): `init_cmd.ask_tab`(`hctrl init`, `hctrl tab add`), `init_cmd.run_init_template`, `templates.instantiate` + `builtin_templates/*.yaml` 5종(지금 `permission` 생략), `ui.default_config`(최초 config 생성), `ui_page.html`의 `newAutoDefault`(396행)와 `ui.py`가 내려주는 `opencode_major`. 새 탭의 작업 agent `permission`을 설정 파일에 **명시해 기록**한다(기존 탭의 기본 `edit`은 그대로, orchestrator는 `readonly` 그대로). 예외로 `edit`: opencode 무인 탭, opencode 1.x 또는 버전을 모르는 경우(`opencode_major() is None`), agy(시험 전까지), 이미 `permission`이 있는 agent. 한 곳(`config.py`의 helper)에서 결정하고 UI는 같은 규칙을 따르게 한다. 테스트: 기존 설정 파일이 바뀌지 않는지, 새 탭만 `auto`인지, 위 예외, 템플릿·UI 기본값. 완료 기준: R1이 이미 나간 버전에서만 낸다.
+
+**구현에서 정한 것 (R3)**
+- 결정은 `config.new_agent_permission` / `set_new_tab_permissions` 한 곳이다. `init_cmd.ask_tab`(init, tab add), `templates.instantiate`(`init --template`), `ui.default_config`가 부른다. 화면은 같은 규칙을 `ui_page.html`의 `autoFor`에 옮겨 쓴다. 내장 템플릿 YAML은 `permission`을 생략한 채 둔다(기계마다 값이 다르므로 만들 때 정한다).
+- 예외 대상에는 생략하지 않고 `edit`을 적는다. 기존 탭에 **agent를 새로 더할 때**(화면)도 같은 값을 적는다. 새 agent이고, 기존 값의 뜻은 바뀌지 않는다.
+- 화면은 자기가 채운 값만 표시해 두고(`autoPerm`), 종류·무인 모드가 바뀌면 다시 계산한다. 사용자가 고른 값과 저장된 agent(생략 포함)는 채우거나 다시 계산하지 않는다. 표시는 임시 저장에 `auto_perm`으로 남기고, 저장하면 지운다. 탭 복사는 표시를 이어받는다.
+- 종류를 바꿨을 때 새 종류에 없는 값과 무인 탭의 opencode `auto`를 지우는 동작은 전부터 있던 그대로다.
+- 템플릿 편집기의 [+ agent]는 `permission`을 적지 않는다. 템플릿에 적힌 값은 만들 때 그대로 쓰므로 고른 값만 남긴다.
+- opencode 작업 agent의 `edit` 명시는 1.x에서 경고하지 않는다(생략과 같은 뜻이고, 새 탭이 만들자마자 경고를 내지 않게).
+- 설정 화면 서버는 opencode 주 버전을 opencode member가 없어도 알려 준다.
+- 남는 것: 저장한 탭을 템플릿으로 내보내면 `permission`이 그대로 들어간다. 2.x에서 만든 opencode `auto` 템플릿을 1.x에서 쓰면 `auto`(`--auto`)로 시작하고 R1 거절이 없다(값이 있으면 바꾸지 않는 규칙).
 
 ---
 

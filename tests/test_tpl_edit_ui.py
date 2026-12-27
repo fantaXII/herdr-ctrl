@@ -14,7 +14,7 @@ needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="nodeê°€ ì—
 
 
 def piece(name):
-    m = re.search(rf"^(?:async )?function {name}\(.*?^}}\n", SRC, re.S | re.M) or re.search(rf"^const {name} = .*?;\n", SRC, re.M | re.S)
+    m = re.search(rf"^(?:async )?function {name}\(.*?^}}\n", SRC, re.S | re.M) or re.search(rf"^(?:const|let) {name} = .*?;\n", SRC, re.M | re.S)
     assert m, name
     return m.group(0)
 

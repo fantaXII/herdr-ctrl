@@ -9,7 +9,7 @@ import yaml
 
 from . import loopgen
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, NAME_RE, TAB_RE, check_data,
-                     format_issues, next_tab_id, str_keys, unique_name)
+                     format_issues, next_tab_id, set_new_tab_permissions, str_keys, unique_name)
 from .herdr import AGENT_KINDS
 from .project import Project, ensure_gitignore
 
@@ -90,6 +90,7 @@ def ask_tab(ask: Ask, existing: set[str], used_names: set[str], default: str | N
         used_names.add(sname)
         test = _q(ask, "  테스트 명령 (비우면 tester가 판정)")
         tab["shells"] = {sname: {}}
+    set_new_tab_permissions(tab)
     tab["_test"] = (list(tab.get("shells", {}) or [None])[0], test)
     return name, tab
 

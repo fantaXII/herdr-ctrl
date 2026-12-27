@@ -29,7 +29,7 @@ from pathlib import Path
 
 import yaml
 
-from .config import str_keys
+from .config import set_new_tab_permissions, str_keys
 from .project import Project, config_home
 
 VERSION = 1
@@ -624,4 +624,5 @@ def instantiate(t: dict, tab_id: str) -> tuple[dict, dict, dict[str, str]]:
     texts = {}
     for k, v in (t.get("roles") or {}).items():
         texts[f"{tab_id.lower()}-orch" if k == ORCH else k] = fix(v)
+    set_new_tab_permissions(tab)  # what the template leaves out is decided now, for this machine
     return tab, flows, texts

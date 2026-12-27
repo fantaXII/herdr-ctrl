@@ -967,3 +967,13 @@ def test_tab_restart_recover_and_reset_from_ui(client, tmp_path, herdr):
 
     page = (Path(ui_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
     assert "다른 주제로 새로 시작" in page and "대기 질문" in page and "초기화 후 재시작" in page
+
+
+def test_a_draft_keeps_which_permissions_the_page_filled_in(client, tmp_path):
+    make_project(tmp_path)
+    client.json("POST", "/api/projects", {"path": str(tmp_path / "projA")})
+    cfg = client.json("GET", "/api/project/projA")[1]
+    body = {"data": cfg["data"], "version": cfg["version"], "auto_perm": ["X/x1"]}
+    assert client.json("PUT", "/api/project/projA/draft", body)[0] == 200
+    assert client.json("GET", "/api/project/projA")[1]["draft"]["auto_perm"] == ["X/x1"]
+

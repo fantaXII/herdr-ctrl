@@ -84,6 +84,30 @@ def next_tab_id(existing: set[str]) -> str:
     return f"{DEFAULT_TAB_BASE}{k}"
 
 
+# ------------------------------------------------------------ the default of a NEW tab (docs/hctrl_nonstop.md §6 R3)
+def new_agent_permission(kind: str | None, unattended: bool, opencode_major) -> str:
+    """The `permission` written for a work agent of a tab being made: "auto" only where dangerous calls are refused
+    without a person (claude: PreToolUse hook; opencode 2.x: session rules + bridge), else "edit". An opencode agent in
+    an unattended tab cannot be "auto" (no prompt would reach hctrl). `opencode_major` is called only for opencode.
+    A permission left out of an EXISTING config still means "edit". ui_page.html's autoFor() mirrors this."""
+    if kind in (None, "claude"):
+        return "auto"
+    if kind == "opencode" and not unattended and opencode_major() == 2:
+        return "auto"
+    return "edit"
+
+
+def set_new_tab_permissions(tab: dict, opencode_major=None) -> dict:
+    """Write new_agent_permission() into the work agents of a new tab's raw config that have none. Returns `tab`."""
+    if opencode_major is None:
+        from .ocadapter import opencode_major
+    unattended = tab.get("unattended") not in (None, False, "off")
+    for spec in (tab.get("agents") or {}).values():
+        if isinstance(spec, dict) and "permission" not in spec:
+            spec["permission"] = new_agent_permission(spec.get("kind"), unattended, opencode_major)
+    return tab
+
+
 @dataclass
 class Issue:
     level: str  # "error" | "warning"
@@ -352,7 +376,7 @@ class _Checker:
                                             "위험한 명령도 묻지 않고 실행합니다. 처음 쓰는 PC라면 claude가 시작할 때 "
                                             "확인 창을 띄우니, claude --permission-mode bypassPermissions를 "
                                             "한 번 직접 실행해 수락해 두세요")
-        elif kind == "opencode" and "permission" in data and perm not in ("ask", "auto") \
+        elif kind == "opencode" and "permission" in data and perm not in ("ask", "auto", "edit") \
                 and self.opencode_major() != 2:  # 2.x: every permission is supported (session permissions, oc2.py)
             self.warn(f"{path}.permission", f"opencode는 auto(--auto)만 지원하고 '{perm}'은 적용되지 않습니다(ask는 설정 파일에 맡김). "
                                             "나머지는 opencode 설정 파일을 따릅니다")

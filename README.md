@@ -151,7 +151,7 @@ hctrl
 | └ 빠른 구성 | 탭 화면 맨 위 띠에서 agent 수 **[1] [2] [3] [4]**, orchestrator, 쉘 창을 켜고 끕니다. 늘리면 coder → tester → reviewer → helper 순으로 추가되고, 줄이면 뒤에서부터 지웁니다(고친 내용이 있을 때만 확인). 한 화면은 orchestrator 포함 4칸입니다. |
 | └ 기본 정보 | 탭 ID(명령용, 기본 `work1`, `work2`…, 영문 또는 숫자로 시작하므로 `1`, `2`도 됨), 표시 이름(herdr 탭에 보이는 이름, 예: `로그인 작업`), 작업 위치(프로젝트 폴더의 현재 브랜치 또는 별도 worktree). |
 | └ 🟣 orchestrator | 탭을 지휘할 LLM입니다. "사용"을 체크하면 켜지고(기본 claude/opus), 끄면 `hctrl run` / `send`로만 지시합니다. 권한과 (opencode면) 주 agent는 카드 위쪽 기본 칸에 있고, 역할 정책·무인 모드 시작값과 정책만 **고급 설정**에 접혀 있으며, 기본값이 아니면 접힌 줄에 요약이 보입니다. 실행 중 무인 모드를 켜고 끄는 것은 탭 화면의 **"무인 모드" 카드**에서 합니다([6장](#6-무인-모드-unattended)). |
-| └ 🔵 작업 agent | agent마다 카드 하나입니다. 기본 이름은 `coder`, `tester`, `reviewer`, `helper`이고(다른 탭과 겹치면 `coder2`…), 카드의 이름 칸에서 자유롭게 바꿀 수 있습니다(flow에도 자동 반영). 역할, 종류 → (opencode면 제공자 →) 모델, (opencode면) 주 agent, 권한을 고르고, 긴 지시는 **[상세]**에서 씁니다([상세]는 한 번 저장한 뒤 사용). 왼쪽 메뉴의 **"새 agent 기본 권한 auto"** 체크박스(기본 켜짐, 이 브라우저에만 저장, 켤 때 확인창)를 켜 두면, agent 추가·종류 변경·템플릿이나 탭 복사로 새 탭 추가·템플릿 편집기의 "+ agent"·새 프로젝트의 시작 탭에서 권한이 비어 있는 claude/agy/opencode 작업 agent가 auto로 시작합니다. orchestrator, 권한을 이미 정한 멤버, 무인 모드 탭의 opencode는 제외합니다. |
+| └ 🔵 작업 agent | agent마다 카드 하나입니다. 기본 이름은 `coder`, `tester`, `reviewer`, `helper`이고(다른 탭과 겹치면 `coder2`…), 카드의 이름 칸에서 자유롭게 바꿀 수 있습니다(flow에도 자동 반영). 역할, 종류 → (opencode면 제공자 →) 모델, (opencode면) 주 agent, 권한을 고르고, 긴 지시는 **[상세]**에서 씁니다([상세]는 한 번 저장한 뒤 사용). 왼쪽 메뉴의 **"새 agent 기본 권한 auto"** 체크박스(기본 켜짐, 이 브라우저에만 저장, 켤 때 확인창)를 켜 두면, agent 추가·템플릿이나 탭 복사로 새 탭 추가·새 프로젝트의 시작 탭에서 권한이 비어 있는 새 작업 agent에 [새 탭의 기본값](#권한-permission)을 적습니다(claude와 opencode 2.x는 `auto`, 그 밖은 `edit`). 화면이 적은 값은 종류나 무인 모드를 바꾸면 다시 정하고, 직접 고른 값·저장된 agent·orchestrator는 바꾸지 않습니다. |
 | └ 🟢 쉘 창 | 빌드나 테스트 명령을 돌릴 bash 창입니다(선택). flow의 쉘 단계가 여기서 실행됩니다. |
 | ③ flow | 여러 단계를 정해진 순서로 실행하는 작업 흐름입니다(선택, `hctrl run <이름>`). **예제로 시작하기** 카드에는 고른 탭의 agent 수에 맞춘 예제가 보입니다(예: agent 2개 → 구현→테스트, 구현→테스트→빌드). 각 agent는 한 번씩만 쓰이고, 쉘 창이 있으면 빌드 단계가 들어간 예제도 나옵니다. 추가된 flow는 단계 편집, 순서 변경(↑↓), 단계 삭제(✕), [flow 삭제]가 되고, 순서도의 단계를 누르면 편집 줄로 이동합니다. |
 
@@ -280,7 +280,7 @@ hctrl task X     # 탭 X의 task.md 보기 (4.2, 승인은 6장)
 - 내 템플릿은 프로젝트 밖(`~/.config/herdr_ctl/templates/`)에 저장됩니다. 담기는 것은 탭 구성(모델·역할·권한·limits 등), 그 탭의 flow, 멤버별 역할 상세(prompt) 전문이고, 작업 폴더(`cwd`)·`worktree`·표시 이름은 빠집니다. 저장된 설정으로 만들어지므로 먼저 [저장]하세요. 템플릿 화면의 **[편집]**(멤버·역할 상세·flow·이름 바꾸기)과 삭제로 고칩니다. 기본 템플릿은 [편집]을 누르면 내 템플릿이나 프로젝트 템플릿으로 복사한 사본을 편집합니다.
 - 내 템플릿이 생기면 목록에서 내 템플릿이 위에 펼쳐지고 기본 템플릿은 접힙니다(펼침 상태는 브라우저가 기억합니다).
 - 추가할 때 멤버 이름은 겹치지 않으면 그대로, 겹치면 탭 이름이 붙습니다. 추가 창의 **멤버 이름** 칸에서 직접 바꿀 수도 있고, 바꾼 이름은 flow 단계·flow prompt·역할 상세에 함께 반영됩니다. 추가한 뒤에는 프로젝트의 파일이라 템플릿을 고쳐도 바뀌지 않습니다.
-- 새 프로젝트(config.yaml이 없을 때)에서 추가하면 **기본 탭(work1) 대신 사용**이 켜져 있어 템플릿으로 시작합니다. 명령으로는 `hctrl init --template <이름>`(예: `hctrl init --template debug-team`, 탭 ID = 템플릿 이름).
+- 새 프로젝트(config.yaml이 없을 때)에서 추가하면 **기본 탭(work1) 대신 사용**이 켜져 있어 템플릿으로 시작합니다. 명령으로는 `hctrl init --template <이름>`(예: `hctrl init --template debug-team`, 탭 ID = 템플릿 이름). 템플릿에 `permission`이 없는 작업 agent에는 [새 탭의 기본값](#권한-permission)이 적힙니다.
 
 **탭 이름 바꾸기**: 탭에는 **ID**(`X`, 명령에서 사용: `hctrl ask X ...`)와 **표시 이름**(`title`, herdr 탭에 보이는 이름)이 있습니다. 둘 다 세션이 실행 중이어도 저장 즉시 바뀌고, 창과 agent는 그대로입니다. ID를 바꾸면 orchestrator 이름(`x-orch` → `login-orch`), flow의 `tab`과 orchestrator 단계, 상태 파일, orchestrator 역할 파일이 함께 옮겨지고, orchestrator에게 새 이름을 알립니다. 작업 폴더 `.herdr-flow/work/<탭>/`도 새 이름으로 옮기고(worktree 탭이면 그 worktree에서도), 그 탭의 flow 지시문·명령과 역할 상세에 적힌 경로를 함께 바꿉니다. 새 이름의 폴더가 이미 있으면 덮어쓰거나 합치지 않고 알려 줍니다. 탭의 agent가 실행 중인 작업(`hctrl send/run`)이나 답을 기다리는 질문이 있으면 끝난 뒤에 바꿀 수 있습니다. 명령으로는 `hctrl tab rename X login`입니다.
 
@@ -387,8 +387,8 @@ tabs:
     worktree: { branch: feat/x }   # 선택: 이 탭은 별도 폴더/브랜치에서 작업
     limits: { max_steps_per_ask: 20, max_minutes_per_ask: 120, max_retries_per_agent: 3 }
     agents:
-      x1: { kind: claude,   model: sonnet, role: "구현", permission: edit }
-      x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, role: "테스트" }
+      x1: { kind: claude,   model: sonnet, role: "구현", permission: auto }   # 새 탭에 hctrl이 적어 주는 값
+      x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, role: "테스트" }   # 생략 = edit
     shells:
       xbuild: {}           # 빌드용 bash 창
   Y:                       # 기능 Y 작업 탭 (orchestrator 없이 hctrl만 사용)
@@ -406,14 +406,23 @@ agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청�
 | 값 | 의미 |
 |---|---|
 | `ask` | 모든 작업에서 승인 요청 (계정 기본 모드가 auto여도 ask로 시작) |
-| `edit` (작업 agent 기본) | 파일 수정과 흔한 파일 명령(`echo > 파일` 등)은 자동, 그 밖의 명령 실행은 승인 요청 |
-| `auto` | 대부분 자동 |
+| `edit` (작업 agent에서 생략했을 때) | 파일 수정과 흔한 파일 명령(`echo > 파일` 등)은 자동, 그 밖의 명령 실행은 승인 요청 |
+| `auto` (새 탭의 작업 agent, 아래) | 대부분 자동 |
 | `readonly` (orchestrator 기본) | 읽기와 `hctrl` 명령만 자동, 그 밖은 사용자 승인 |
 | `bypass` | 모든 권한 확인을 건너뜀 (claude `--permission-mode bypassPermissions`). 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서는 오류입니다. orchestrator가 있는 탭에서 실행 중에 무인 모드를 켜면 이 agent의 승인은 처리되지 않습니다(경고). `hctrl check`가 항상 경고하고, orchestrator가 bypass이면 `hctrl auto on`이 거부됩니다. orchestrator에 쓰면 승인 없이 코드를 고치고, 프로젝트 밖 상태 폴더도 고칠 수 있어 작업 상한(`limits`)이 우회될 수 있습니다 |
 
+**새로 만드는 탭의 작업 agent**에는 hctrl이 `permission`을 설정 파일에 적어 둡니다(`hctrl init`, `hctrl tab add`, 템플릿, 설정 화면). [위험한 명령 거절](#51-위험한-명령-거절과-보류)이 동작하는 agent만 `auto`이고 나머지는 `edit`입니다.
+
+| 새 작업 agent | 적는 값 |
+|---|---|
+| claude, opencode 2.x | `auto` |
+| 무인 탭(`unattended: questions`/`approve`)의 opencode, opencode 1.x 또는 버전을 모를 때, agy, 그 밖의 kind | `edit` |
+
+이미 적힌 값과 orchestrator(`readonly`)는 바꾸지 않고, 기존 설정에서 `permission`을 생략한 agent는 계속 `edit`입니다. 설정 화면의 "새 agent 기본 권한 auto"를 끄면 화면은 적지 않습니다(`edit`). **기존 탭을 `auto`로 바꾸려면** 그 agent에 `permission: auto`를 적거나 화면에서 권한을 고른 뒤 재시작하세요(`hctrl changes`).
+
 `bypass`는 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행하므로, 격리된 환경(컨테이너, 전용 worktree 등)에서만 쓰세요. `args`에 우회 옵션(`--dangerously-skip-permissions`, `bypassPermissions` 등)을 직접 넣는 것은 여전히 `hctrl check`에서 오류입니다. `permission: bypass`로 명시하세요.
 
-opencode 1.x는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다(2.x는 아래). 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`는 설정 파일에 맡긴다는 뜻이라 경고하지 않고, `edit`/`readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서 opencode `auto`는 오류입니다(무인 모드의 opencode 지원은 [1.x만](#6-무인-모드-unattended)입니다). `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
+opencode 1.x는 시작 옵션으로 `auto`(`--auto`: 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인)만 지정할 수 있습니다(2.x는 아래). 나머지 값은 적용되지 않고 opencode 설정 파일을 따릅니다. `ask`(설정 파일에 맡김)와 `edit`(생략한 것과 같음)는 경고하지 않고, `readonly`/`bypass`는 `hctrl check`가 경고합니다. 승인 창이 뜨지 않으므로 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서 opencode `auto`는 오류입니다(무인 모드의 opencode 지원은 [1.x만](#6-무인-모드-unattended)입니다). `args`에 `--auto`나 `--agent`를 직접 넣으면 `permission`/`primary_agent`와 충돌하므로 `hctrl check`가 경고합니다.
 
 #### opencode 1.x와 2.x
 
@@ -422,7 +431,7 @@ hctrl은 PATH의 `opencode`(`opencode --version`)를 보고 1.x(1.19.4에서 확
 | | 1.x | 2.x |
 |---|---|---|
 | 시작 방식 | 창의 쉘에 `OPENCODE_CONFIG`를 걸어 역할(brief)과 plugin을 넣고 `opencode -m <모델> --agent <주 agent>` | hctrl이 서비스 API로 **대화(세션)를 먼저 만들고**(주 agent, 모델, 권한, 작업 폴더, brief) `opencode -s <세션 ID>`로 붙음 |
-| 권한 `permission` | `auto`(`--auto`)만 적용, 나머지는 opencode 설정 파일을 따름(`hctrl check`가 경고) | 모두 적용(세션 권한 규칙, 아래 표). `--auto` 플래그는 쓰지 않음 |
+| 권한 `permission` | `auto`(`--auto`)만 적용, 나머지는 opencode 설정 파일을 따름(`readonly`/`bypass`는 `hctrl check`가 경고) | 모두 적용(세션 권한 규칙, 아래 표). `--auto` 플래그는 쓰지 않음 |
 | 이어가기·재시작 | `--session <ID>` | 저장된 세션 ID로 같은 대화에 다시 붙고 권한·brief·agent·모델을 새 설정으로 바꿈 |
 | 무인 모드 통로 | agent별 plugin (`hctrl _oc-hook`) | 프로젝트별 bridge 프로세스 ([무인 모드](#opencode-2x에서의-차이)) |
 | orchestrator가 `hctrl auto on` 켜는 법 | `/hctrl:auto` 명령(확인창) | `hctrl auto on approve --for 6h`를 직접 한 번 실행(세션 ask 규칙이 확인창을 띄움) |

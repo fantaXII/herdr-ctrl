@@ -111,7 +111,7 @@ def test_copying_a_builtin_team_renames_what_its_texts_call(kind):
 
     def piece(name):
         m = re.search(rf"^function {name}\(.*?^}}\n", page, re.DOTALL | re.MULTILINE) or \
-            re.search(rf"^const {name} = .*?;\n", page, re.DOTALL | re.MULTILINE)
+            re.search(rf"^(?:const|let) {name} = .*?;\n", page, re.DOTALL | re.MULTILINE)
         assert m, name
         return m.group(0)
     tpl = T.load("debug-team")
@@ -123,7 +123,7 @@ def test_copying_a_builtin_team_renames_what_its_texts_call(kind):
     taken = {"investigator": {"kind": "claude"}, "fixer": {"kind": "claude"}}
     data = {"tabs": {"old": {"orchestrator": "none", "agents": taken}}, "flows": {}}
     names = ("copyName", "renameRefs", "hasOrch", "allMembers", "copyPlan", "copyTab", "tplSource", "tabSource", "clone",
-             "newAutoDefault", "tabUnattended")
+             "autoPerm", "autoFor", "newAutoDefault", "refillAuto", "tabUnattended")
     setup_stubs = "const newAutoOn = () => false;\n"
     setup = f"const data = {json.dumps(data)}; const tpl = {json.dumps(src)};\n"
     if kind == "tab":
@@ -148,3 +148,29 @@ console.log(JSON.stringify({{ flows: S.data.flows, roles: S.roleTexts, agents: O
     assert ".herdr-flow/work/bugs2/repro.md" in r["roles"][new]
     if kind == "tab":
         assert flow["steps"][2]["run"] == "run investigator .herdr-flow/work/bugs2/t"
+
+
+def test_a_copied_tab_can_still_recompute_what_the_page_filled_in():
+    """A tab just added and then copied: the copy's filled-in permission follows its unattended mode too, a picked one stays."""
+    page = PAGE.read_text()
+
+    def piece(name):
+        m = re.search(rf"^function {name}\(.*?^}}\n", page, re.DOTALL | re.MULTILINE) or \
+            re.search(rf"^(?:const|let) {name} = .*?;\n", page, re.DOTALL | re.MULTILINE)
+        assert m, name
+        return m.group(0)
+    names = ("copyName", "renameRefs", "hasOrch", "allMembers", "copyPlan", "copyTab", "tabSource", "clone",
+             "autoPerm", "autoFor", "newAutoDefault", "refillAuto", "tabUnattended")
+    js = (f"const NAME_RE = {NAME_RE};\n" + "".join(piece(n) for n in names) + """
+const newAutoOn = () => true; const changed = () => {}; const toast = () => {};
+const S = { ocMajor: 2, roleTexts: {}, copies: {}, data: { flows: {}, tabs: { a: { orchestrator: { kind: 'claude' }, agents: {
+  made: { kind: 'opencode' }, mine: { kind: 'opencode', permission: 'auto' } } } } } };
+newAutoDefault(S.data.tabs.a.agents.made, false);
+copyTab({ src: tabSource('a'), id: 'b' }, copyPlan(tabSource('a'), 'b'), true);
+const t = S.data.tabs.b; t.unattended = 'approve';
+for (const x of Object.values(t.agents)) refillAuto(x, true);
+console.log(JSON.stringify(Object.values(t.agents).map((x) => x.permission)));""")
+    out = subprocess.run(["node", "-e", js], capture_output=True, text=True, check=False)
+    assert out.returncode == 0, out.stderr[-600:]
+    assert json.loads(out.stdout) == ["edit", "auto"]
+

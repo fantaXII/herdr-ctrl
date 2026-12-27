@@ -386,18 +386,42 @@ function setHelp(on) {
   document.body.classList.toggle("nohelp", !on);
 }
 document.body.classList.toggle("nohelp", !helpOn());
-// per-viewer convenience only: new work agents start with permission auto. On unless switched off here (storage blocked = on).
-// Never for orchestrators, members that already have a permission, kinds without auto, or opencode in an unattended tab
-// (config.py refuses opencode auto there; claude / agy auto is fine).
+// per-viewer convenience only: a NEW work agent gets the permission of a new tab written out (config.new_agent_permission):
+// "auto" where dangerous calls are refused without a person, else "edit". On unless switched off here (storage blocked = on;
+// off = the permission is left out, i.e. edit). Never for orchestrators or members that already have a permission.
+// autoPerm: the agents whose permission the page filled in and may recompute; a value the user picked is never in it.
 function newAutoOn() { try { return localStorage.getItem("hctrl.newAuto") !== "off"; } catch (e) { return true; } }
 function setNewAuto(on) {
   try { localStorage.setItem("hctrl.newAuto", on ? "on" : "off"); } catch (e) { /* storage may be blocked */ }
 }
+let autoPerm = new WeakSet();
+function autoFor(spec, unattended) {
+  const k = spec.kind || "claude";
+  return k === "claude" || (k === "opencode" && S.ocMajor === 2 && !unattended) ? "auto" : "edit";
+}
 function newAutoDefault(spec, unattended) {
   if (!newAutoOn() || !spec || typeof spec !== "object" || spec.permission) return spec;
-  if (spec.kind === "opencode" && unattended) return spec;
-  if (permModes(spec).includes("auto")) spec.permission = "auto";
+  spec.permission = autoFor(spec, unattended);
+  autoPerm.add(spec);
   return spec;
+}
+// after the agent's kind or the tab's unattended mode changed
+function refillAuto(spec, unattended) {
+  if (!autoPerm.has(spec)) return;
+  delete spec.permission; autoPerm.delete(spec);
+  newAutoDefault(spec, unattended);
+}
+function refillTab(t) { for (const a of Object.values(t.agents || {})) refillAuto(a, tabUnattended(t)); }
+// the same marks as "tab/agent" names, to keep them with a draft
+function autoKeys(d) {
+  return Object.entries((d && d.tabs) || {}).flatMap(([tid, t]) => Object.entries((t && t.agents) || {})
+    .filter(([, a]) => a && typeof a === "object" && autoPerm.has(a)).map(([n]) => tid + "/" + n));
+}
+function restoreAuto(d, keys) {
+  for (const k of keys || []) {
+    const [tid, n] = k.split("/"), a = (((d.tabs || {})[tid] || {}).agents || {})[n];
+    if (a && typeof a === "object") autoPerm.add(a);
+  }
 }
 const tabUnattended = (t) => !!(t && t.unattended && t.unattended !== "off");
 
@@ -626,12 +650,14 @@ async function openProject(name) {
       S.data = cfg.draft.data; normalize(S.data);
       S.draftJson = JSON.stringify(S.data); S.draftAt = cfg.draft.saved_at;
       setPending(cfg.draft); S.draftPending = pendingKey();
+      S.draftAuto = cfg.draft.auto_perm || []; restoreAuto(S.data, S.draftAuto);
       toast("임시 저장본(" + (S.draftAt || "?") + ")을 불러왔습니다."
         + (cfg.draft.base !== cfg.version ? " 그 뒤에 config.yaml이 바뀌었으니 확인한 뒤 저장하세요." : ""));
     } else if (!cfg.exists) {  // starter config for a project without config.yaml: nothing to lose yet
       for (const t of Object.values(S.data.tabs)) for (const kind of ["agents", "shells"])
         for (const [n, spec] of Object.entries((t && t[kind]) || {})) if (spec && typeof spec === "object") {
-          if (kind === "agents") newAutoDefault(spec, tabUnattended(t));  // before birth: the default is part of the starting point
+          // before birth: the default is part of the starting point (the server wrote it; the page may be set not to)
+          if (kind === "agents") { delete spec.permission; newAutoDefault(spec, tabUnattended(t)); }
           birth(n, spec);
         }
     }
@@ -697,6 +723,7 @@ function renderHeader() {
     S.pending.length ? h("button", { onclick: () => refreshChanges(true) }, "변경 반영 (" + S.pending.length + ")") : null,
     // back to the last kept state: the draft when there is one, otherwise config.yaml
     h("button", { disabled: !unsaved(), onclick: () => { S.data = S.draftJson !== null ? JSON.parse(S.draftJson) : clone(S.saved); S.tabOrigin = {}; S.memberOrigin = {};
+      if (S.draftJson !== null) restoreAuto(S.data, S.draftAuto);
       if (S.draftJson !== null) { const p = JSON.parse(S.draftPending); setPending({ role_texts: p.r, copies: p.c }); } else setPending(null);
       changed(); } }, "되돌리기"),
     S.draftJson !== null ? h("button", { title: "임시 저장본을 지우고 config.yaml 내용으로 돌아갑니다", onclick: discardDraft }, "임시본 버리기") : null,
@@ -823,6 +850,7 @@ async function save() {
   try {
     const sent = clone(S.data);
     const res = await api("PUT", "/api/project/" + encodeURIComponent(S.project) + "/config", { data: forSave(sent), version: S.version, renames: tabRenames(), copies: S.copies || {}, role_texts: S.roleTexts || {}, member_renames: memberRenames() });
+    autoPerm = new WeakSet();  // saved: these are existing agents now, their permission is the config's
     S.version = res.version; S.saved = sent; if (!S.exists) S.created.add(S.project); S.exists = true; S.issues = res.issues; S.tabOrigin = {}; S.memberOrigin = {};
     followPaths(res.paths, sent, S.data);
     S.ackWarn = warningKey(res.issues);
@@ -908,7 +936,8 @@ function tabSteps(tname) {
 async function saveDraft() {
   try {
     const sent = clone(S.data);
-    const res = await api("PUT", "/api/project/" + encodeURIComponent(S.project) + "/draft", { data: sent, version: S.version, role_texts: S.roleTexts || {}, copies: S.copies || {} });
+    const res = await api("PUT", "/api/project/" + encodeURIComponent(S.project) + "/draft", { data: sent, version: S.version, role_texts: S.roleTexts || {}, copies: S.copies || {}, auto_perm: autoKeys(S.data) });
+    S.draftAuto = autoKeys(S.data);
     S.draftJson = JSON.stringify(sent); S.draftAt = res.saved_at; S.issues = res.issues; S.draftPending = pendingKey();
     toast("임시 저장했습니다. 오류를 모두 고치면 [저장]으로 바뀝니다.");
     render();
@@ -1104,7 +1133,9 @@ function copyTab(o, plan, quiet) {
   const rekey = (obj) => Object.fromEntries(Object.entries(obj || {}).map(([k, v]) => [map[k] || k, v]));
   t.agents = rekey(t.agents); t.shells = rekey(t.shells);
   for (const a of Object.values(t.agents)) if (a && typeof a === "object") delete a.role_file;  // own file, not a shared one
-  for (const a of Object.values(t.agents)) newAutoDefault(a, tabUnattended(t));
+  // what the page had filled in stays recomputable in the copy (this tab's unattended mode may differ later)
+  for (const [n, a] of Object.entries(src.tab.agents || {})) if (a && autoPerm.has(a)) autoPerm.add(t.agents[map[n] || n]);
+  for (const a of Object.values(t.agents)) { refillAuto(a, tabUnattended(t)); newAutoDefault(a, tabUnattended(t)); }
   delete t.title; delete t.worktree; delete t.cwd;
   if (o.wt) t.worktree = { branch: o.branch };
   d.tabs[o.id] = t;
@@ -1426,7 +1457,7 @@ function editTplMembersView(o, cx) {
   return [orchBlock,
     h("div", { class: "card k agent" }, h("h3", {}, h("span", { class: "dot agent" }), h("span", { class: "kname" }, "작업 agent"),
         h("span", { class: "muted small" }, cards.length + "개"), h("span", { class: "grow" }),
-        h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = newAutoDefault({ kind: "claude", model: "sonnet", role: "" }, tabUnattended(o.tab)); editTplBody(o); } }, "+ agent")),
+        h("button", { onclick: () => { o.tab.agents[editTplFreeName(o, "agent")] = { kind: "claude", model: "sonnet", role: "" }; editTplBody(o); } }, "+ agent")),
       cards.length ? h("div", { class: "agrid" }, cards) : h("p", { class: "muted small" }, "agent가 없습니다.")),
     h("div", { class: "card k shell" }, h("h3", {}, h("span", { class: "dot shell" }), h("span", { class: "kname" }, "쉘 창"), h("span", { class: "muted small" }, "(선택)"),
         h("span", { class: "grow" }), h("button", { onclick: () => { o.tab.shells[editTplFreeName(o, "shell")] = {}; editTplBody(o); } }, "+ 쉘")),
@@ -2252,7 +2283,7 @@ function kindSelect(spec, cx = TAB_CX, orch = false) {
         const unatt = cx.unattended || (cx.tabUnattended && cx.tabUnattended());
         // config.py refuses opencode auto in an unattended tab: an auto carried over from claude / agy must not stay
         if (spec.kind === "opencode" && unatt && spec.permission === "auto") delete spec.permission;
-        newAutoDefault(spec, unatt);
+        refillAuto(spec, unatt);
       }
       cx.changed(); } },
     S.models.kinds.map((k) => h("option", { value: k, selected: k === (spec.kind || "claude") }, k)));
@@ -2403,10 +2434,11 @@ function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX, unattended = !!(cx &
           if (v === "auto" && !confirm("--auto는 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인합니다. 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행할 수 있습니다. 설정할까요?")) {
             e.target.value = spec.permission || ""; return;
           }
-          if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
+          autoPerm.delete(spec); if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
       h("option", { value: "" }, "(" + (spec.kind || "claude") + " 설정 파일)"),
       oc ? h("option", { value: "auto", selected: spec.permission === "auto" }, "auto") : null,
-      left ? h("option", { value: spec.permission, selected: true }, spec.permission + " (적용 안 됨)") : null);
+      left ? h("option", { value: spec.permission, selected: true },
+        spec.permission + (spec.permission === "edit" ? " (opencode 설정을 따름)" : " (적용 안 됨)")) : null);
   }
   const opts = [...new Set([...perms.filter((p) => modes.includes(p)), ...(spec.permission ? [spec.permission] : [])])];
   return h("select", { "aria-label": "권한", onchange: (e) => {
@@ -2414,7 +2446,7 @@ function permSelect(spec, dflt, perms = PERMS, cx = TAB_CX, unattended = !!(cx &
       if (v === "bypass" && !confirm("bypass는 모든 권한 확인을 건너뜁니다. 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행합니다. 설정할까요?")) {
         e.target.value = spec.permission || ""; return;
       }
-      if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
+      autoPerm.delete(spec); if (v) spec.permission = v; else delete spec.permission; cx.changed(); } },
     h("option", { value: "" }, "(기본 " + dflt + ")"),
     // keep an unsupported current value visible so the check error can point at it
     opts.map((p) => {
@@ -2512,9 +2544,9 @@ function renderNav() {
       h("span", {}, h("span", { class: "dot shell" }), " 쉘 창"), h("span", {}, h("span", { class: "dot flow" }), " flow"),
       h("button", { class: "link small", style: "justify-self:start;margin-top:4px", onclick: () => { setHelp(!helpOn()); render(); } },
         helpOn() ? "? 설명 숨기기" : "? 설명 보이기"),
-      h("label", { class: "row small", style: "margin-top:4px", title: "이 PC의 이 브라우저에만 적용됩니다. orchestrator·권한을 이미 정한 멤버는 제외하고, 무인 모드 탭의 opencode도 제외합니다." },
+      h("label", { class: "row small", style: "margin-top:4px", title: "이 PC의 이 브라우저에만 적용됩니다. 새 작업 agent에 권한을 적어 둡니다: claude와 opencode 2.x는 auto, 무인 모드 탭의 opencode·opencode 1.x·agy는 edit. 끄면 적지 않습니다(edit). 이미 정한 값과 orchestrator는 바꾸지 않습니다." },
         h("input", { type: "checkbox", checked: newAutoOn(), "aria-label": "새 agent 기본 권한 auto", onchange: (e) => {
-          if (e.target.checked && !confirm("auto는 대부분의 작업을 승인 없이 진행합니다 (opencode는 명시적으로 거부되지 않은 모든 권한 요청을 자동 승인합니다). 작업 폴더 밖 파일 수정이나 위험한 명령도 묻지 않고 실행할 수 있습니다. 앞으로 새로 만드는 agent의 권한을 auto로 시작할까요?")) {
+          if (e.target.checked && !confirm("auto는 대부분의 작업을 승인 없이 진행합니다 (위험한 명령·보호 대상은 hctrl이 거절하지만, 작업 폴더 밖 파일 수정 등은 묻지 않고 실행할 수 있습니다). 앞으로 새로 만드는 agent의 권한을 auto로 시작할까요?")) {
             e.target.checked = false; return;
           }
           setNewAuto(e.target.checked); } }), "새 agent 기본 권한 auto")));
@@ -2633,7 +2665,7 @@ function setOrch(tname, t, on) {
   if (on) t.orchestrator = { kind: "claude", model: "opus" };
   else {
     if (!dropSteps([tname.toLowerCase() + "-orch"])) return false;
-    t.orchestrator = "none"; delete t.unattended; delete t.unattended_policy;
+    t.orchestrator = "none"; delete t.unattended; delete t.unattended_policy; refillTab(t);
   }
   changed();
   return true;
@@ -2796,7 +2828,7 @@ function renderOrch(tname, t) {
           ["confirm", "auto", "off"].map((v) => h("option", { value: v, selected: v === role }, v))),
         ROLE_HELP[role]),
       frow(["무인 모드", markFor("tabs." + tname + ".unattended")],
-        h("select", { "aria-label": "무인 모드", onchange: (e) => { if (e.target.value === "off") delete t.unattended; else t.unattended = e.target.value; changed(); } },
+        h("select", { "aria-label": "무인 모드", onchange: (e) => { if (e.target.value === "off") delete t.unattended; else t.unattended = e.target.value; refillTab(t); changed(); } },
           [["off", "off (모두 사용자)"], ["questions", "questions (질문만 대신 답)"], ["approve", "approve (승인도 대신)"]]
             .map(([v, l]) => h("option", { value: v, selected: v === unatt }, l))),
         UNATTENDED_HELP[unatt] + " 여기서 고르는 값은 시작 기본 모드입니다. 실행 중에는 탭 화면의 [무인 모드]나 hctrl auto로 켜고 끕니다."),

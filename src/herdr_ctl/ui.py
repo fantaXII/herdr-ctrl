@@ -29,7 +29,8 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from . import explicit, hold, roles as roles_mod
 from . import loopgen, progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
-                     load_yaml, orch_name, parse_agent_list, parse_yaml)
+                     load_yaml, orch_name, parse_agent_list, parse_yaml,
+                     set_new_tab_permissions)
 from .herdr import AGENT_KINDS, Herdr, HerdrError
 from .project import Project, _expand, find_project, load_registry, register
 from .state import LockBusy, State, config_lock, digest
@@ -62,12 +63,14 @@ def session_name(name: str) -> str:
 
 def default_config(project: Project) -> dict:
     """Starting point for a project without config.yaml (same defaults as `hctrl init`)."""
-    return {"session": session_name(project.name),
+    data = {"session": session_name(project.name),
             "tabs": {f"{DEFAULT_TAB_BASE}1": {
                 "orchestrator": {"kind": "claude", "model": "opus"},
                 "agents": {DEFAULT_AGENT_NAMES[0]: {"kind": "claude", "model": "sonnet", "role": DEFAULT_ROLES[0]},
                            DEFAULT_AGENT_NAMES[1]: {"kind": "opencode", "role": DEFAULT_ROLES[1]}},
                 "shells": {DEFAULT_SHELL_NAME: {}}}}}
+    set_new_tab_permissions(data["tabs"][f"{DEFAULT_TAB_BASE}1"])
+    return data
 
 
 def opencode_models(run: Callable[..., Any] = subprocess.run) -> dict[str, list[str]]:
@@ -681,19 +684,13 @@ class UIServer:
                 "issues": self._check_fresh(project, data) if data is not None else [],
                 "draft": self.load_draft(project), "roles": self.role_summary(project),
                 "git": git, "branch": git_branch(project.root) if git else None,  # worktree needs a git repository
-                "opencode_major": self._opencode_major(data)}
+                "opencode_major": self._opencode_major()}
 
     @staticmethod
-    def _opencode_major(data) -> int | None:
-        """The installed opencode's major version, only when the config has an opencode member (the page offers
-        every permission for 2.x, only `auto` for 1.x). Cached by ocadapter; None when unknown."""
-        try:
-            agents = [a for t in (data.get("tabs") or {}).values() if isinstance(t, dict)
-                      for a in list((t.get("agents") or {}).values()) + [t.get("orchestrator")] if isinstance(a, dict)]
-        except AttributeError:
-            return None
-        if not any(a.get("kind") == "opencode" for a in agents):
-            return None
+    def _opencode_major() -> int | None:
+        """The installed opencode's major version: what permissions an opencode agent can be given, also one the page is
+        about to add (2.x: every one, and "auto" as a new tab's default; 1.x: `auto` only). Cached by ocadapter; None
+        when unknown."""
         from .ocadapter import opencode_major
         return opencode_major()
 
@@ -730,6 +727,8 @@ class UIServer:
         for key in ("role_texts", "copies"):  # members' role details waiting for the first save
             v = d.get(key)
             out[key] = v if _str_map(v) else {}
+        v = d.get("auto_perm")  # agents whose permission the page filled in itself ("tab/agent")
+        out["auto_perm"] = [x for x in v if isinstance(x, str)] if isinstance(v, list) else []
         return out
 
     def save_draft(self, project: Project, body: dict) -> dict:
@@ -741,7 +740,8 @@ class UIServer:
             raise ApiError(400, "role_texts, copies는 {멤버: 문자열} 객체여야 합니다")
         path = self.draft_path(project)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        rec = {"data": data, "base": body.get("version"), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), **pending}
+        rec = {"data": data, "base": body.get("version"), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"), **pending,
+               "auto_perm": body.get("auto_perm") or []}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
         os.replace(tmp, path)

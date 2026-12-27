@@ -524,15 +524,11 @@ def test_support_line_for_2x(tmp_path, monkeypatch):
     assert ocadapter.support_notes(cfg, Project("p", tmp_path)) == []  # 1.x: only orchestrator tabs, as before
 
 
-def test_ui_tells_the_page_the_opencode_major_only_when_a_member_uses_it(monkeypatch):
+def test_ui_tells_the_page_the_opencode_major_also_before_any_member_uses_it(monkeypatch):
     from herdr_ctl.ui import UIServer
     monkeypatch.setattr(ocadapter, "opencode_major", lambda *a, **k: 2)
-    with_oc = {"tabs": {"T": {"agents": {"a": {"kind": "opencode"}}, "orchestrator": {"kind": "claude"}}}}
-    only_claude = {"tabs": {"T": {"agents": {"a": {"kind": "claude"}}}}}
-    assert UIServer._opencode_major(with_oc) == 2
-    assert UIServer._opencode_major({"tabs": {"T": {"orchestrator": {"kind": "opencode"}}}}) == 2
-    assert UIServer._opencode_major(only_claude) is None and UIServer._opencode_major("garbage") is None
-    page = (Path(config_mod.__file__).parent / "ui_page.html").read_text(encoding="utf-8")
+    assert UIServer._opencode_major() == 2  # a claude-only project may get an opencode agent in the page
+    page = (Path(ocadapter.__file__).parent / "ui_page.html").read_text()
     assert 'S.ocMajor === 2' in page and "opencode_major" in page
 
 
