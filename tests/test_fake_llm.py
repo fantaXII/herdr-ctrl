@@ -21,11 +21,16 @@ def srv():
     s.server_close()
 
 
-def ask(srv, marker, timeout=5):
+def ask(srv, marker, timeout=30, quiet=None):
+    """`timeout`: to connect and get the response headers. `quiet`: then the read timeout for what follows."""
     conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=timeout)
     conn.request("POST", "/v1/chat/completions", json.dumps({"model": "m", "stream": True,
                  "messages": [{"role": "user", "content": f"hello {marker}"}]}), {"content-type": "application/json"})
-    return conn.getresponse()
+    sock = conn.sock  # getresponse() may let go of it; the response reads from the same socket
+    res = conn.getresponse()
+    if quiet is not None:
+        sock.settimeout(quiet)
+    return res
 
 
 def deltas(raw: bytes):
@@ -52,7 +57,7 @@ def test_s1b_cuts_the_response(srv):
 
 
 def test_s3_stays_open_and_silent(srv):
-    res = ask(srv, "[S3]", timeout=0.5)
+    res = ask(srv, "[S3]", quiet=0.5)
     with pytest.raises((socket.timeout, TimeoutError)):
         res.read()
 

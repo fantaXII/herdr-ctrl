@@ -363,8 +363,11 @@ def test_rename_then_continue(env):
 def test_review_time_is_the_orchestrators_own(env):
     rid = env.start()
     env.waiting(1)
-    spans = read_json(_ledger_path(env.ctx.project))[rid]["spans"]
-    assert spans and all("end" in s for s in spans)  # nothing open: the orchestrator is not "waiting"
+
+    def spans():
+        return read_json(_ledger_path(env.ctx.project))[rid]["spans"]
+    # nothing stays open, so the orchestrator is not "waiting" (the worker closes the span right after it asks for the review)
+    env.until(lambda: spans() and all("end" in s for s in spans()), "the job's span to close for the review")
     assert _orch_minutes(env.ctx, ORCH, time.time() - 60) > 0.5
     env.ok("stop", rid)
     env.ended()

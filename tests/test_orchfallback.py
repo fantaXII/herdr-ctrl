@@ -24,10 +24,14 @@ def screen(line):
 
 
 def failed(ctx, line=E429, request=ASKED, at=None, marker="●"):
-    """The orchestrator stopped on `line`: its screen and its transcript (the user's `request`, then the API error)."""
+    """The orchestrator stopped on `line`: its screen and its transcript (the user's `request`, then the API error).
+    A request keeps the time it was first typed, as a real transcript does: written anew after a slow switch it would
+    look newer than the switch, i.e. like a new request of the user."""
     t = at or time.time()
     ctx.h._pane(ctx.h.agents[ORCH].pane_id).output = screen(line).replace("●", marker, 1)
-    transcript(ctx, [row("user", t - 5, request), row("assistant", t, line, isApiErrorMessage=True)])
+    ctx.asked = getattr(ctx, "asked", {})
+    typed = ctx.asked.setdefault(request, t - 5)
+    transcript(ctx, [row("user", typed, request), row("assistant", t, line, isApiErrorMessage=True)])
     ctx.h.agents[ORCH].status = "idle"
 
 
