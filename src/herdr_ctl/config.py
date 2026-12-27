@@ -18,7 +18,7 @@ DURATION_RE = re.compile(r"^(\d+)\s*(ms|s|m|h)?$")
 MAX_PANES_PER_TAB = 4
 CONTROL_TAB = "_hc"
 
-TOP_KEYS = {"session", "tabs", "flows"}
+TOP_KEYS = {"session", "tabs", "flows", "deploy_commands"}
 TAB_KEYS = {"title", "cwd", "orchestrator", "role_update", "worktree", "limits", "agents", "shells", "closed",
             "unattended", "unattended_policy"}
 AGENT_KEYS = {"kind", "model", "fallback_model", "effort", "primary_agent", "role", "role_file", "permission", "args"}
@@ -115,6 +115,7 @@ class Member:
     hooked: bool = False  # work agent of a tab with an orchestrator: gets the always-on PermissionRequest hook
     tab_cwd: str | None = None  # the tab's cwd (layout input: moving it needs a re-layout)
     worktree: dict | None = None  # the tab's worktree {branch, base} (layout input)
+    deploy: tuple = ()  # the config's deploy_commands (opencode 2.x puts them into the session's ask rules)
 
     @property
     def is_agent(self) -> bool:
@@ -202,6 +203,7 @@ class Config:
     tabs: list[TabCfg]
     flows: dict[str, Flow]
     raw: dict
+    deploy_commands: list = field(default_factory=list)  # the user's own, besides safety.BUILTIN_DEPLOY
 
     @property
     def open_tabs(self) -> list[TabCfg]:
@@ -687,6 +689,16 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
             c.warn(f"{tpath}.cwd", f"경로가 없습니다: {tab.cwd}")
         tabs.append(tab)
 
+    deploy = data.get("deploy_commands")
+    if deploy is None:
+        deploy = []
+    elif not isinstance(deploy, list) or not all(isinstance(x, str) and x.split() for x in deploy):
+        c.err("deploy_commands", "비어 있지 않은 문자열 목록이어야 합니다 (예: [\"make deploy\"])")
+        deploy = []
+    for t in tabs:
+        for m in t.members:
+            m.deploy = tuple(deploy)
+
     flows: dict[str, Flow] = {}
     flows_raw = data.get("flows") or {}
     if not isinstance(flows_raw, dict):
@@ -781,7 +793,7 @@ def check_data(data: Any, root: Path | None = None, which: Callable[[str], str |
         flows[str(fname)] = Flow(str(fname), steps, ftab.name if ftab else None, rounds)
 
     has_error = any(i.level == "error" for i in c.issues)
-    cfg = None if has_error else Config(session=session, tabs=tabs, flows=flows, raw=data)
+    cfg = None if has_error else Config(session=session, tabs=tabs, flows=flows, raw=data, deploy_commands=deploy)
     return cfg, c.issues
 
 

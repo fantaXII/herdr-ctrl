@@ -13,7 +13,7 @@ from test_ocadapter import fake_opencode, live  # noqa: F401
 def test_claude_hook_keeps_the_inherited_pythonpath(tmp_path, fake_opencode):  # noqa: F811
     ctx = live(tmp_path)
     m = ctx.cfg.member("c1")
-    cmd = json.loads(ua.hook_settings(ctx, ctx.cfg.tab_of("c1"), m).read_text())["hooks"][ua.HOOK_EVENT][0]["hooks"][0]["command"]
+    cmd = json.loads(ua.build_claude_settings(ctx, ctx.cfg.tab_of("c1"), m).read_text())["hooks"][ua.HOOK_EVENT][0]["hooks"][0]["command"]
     head = re.match(r"(PYTHONPATH=\S+) ", cmd).group(1)
     run = lambda inherited: subprocess.run(["sh", "-c", f"{head} printenv PYTHONPATH"], capture_output=True, text=True,  # noqa: E731
                                            env={**{k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, **inherited}).stdout.strip()

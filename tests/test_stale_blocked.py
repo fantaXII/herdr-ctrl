@@ -52,7 +52,7 @@ def test_step_start_on_a_stale_blocked_agent_types_the_whole_prompt(tmp_path, mo
     assert rec["status"] == "done", rec
     assert len(typed(ctx)) == 1 and not [c for c in ctx.h.calls if c[0] == "agent_prompt"]
     text = typed(ctx)[0][2]
-    assert text.startswith("첫 줄\n둘째 줄\n\n넷째 줄 ") and "[hctrl] 작업이 끝나면 결과 요약을 이 파일에" in text  # multi-line, intact
+    assert text.startswith("[hctrl] 지시:\n첫 줄\n둘째 줄\n\n넷째 줄 ") and "[hctrl] 작업이 끝나면 결과 요약을 이 파일에" in text  # multi-line, intact
     assert any(r["event"] == "stuck_start" and r["kind"] == "stale" for r in audit(ctx))
 
 
@@ -61,7 +61,7 @@ def test_a_job_from_hctrl_send_takes_the_same_path(tmp_path, monkeypatch, fake_o
     stale(ctx, svc)
     writes_result(ctx)
     rec = execute(ctx, create_job(ctx.project, "o1", "do it\nplease", None))
-    assert rec["status"] == "done" and typed(ctx)[0][2].startswith("do it\nplease")
+    assert rec["status"] == "done" and typed(ctx)[0][2].startswith("[hctrl] 지시:\ndo it\nplease")
 
 
 @pytest.mark.parametrize("major", [1, 2])

@@ -182,14 +182,40 @@ def _rules(**kw):
 def test_permission_mapping_per_value():
     ask = [{"action": "shell", "resource": "*", "effect": "ask"}, {"action": "edit", "resource": "*", "effect": "ask"}]
     assert _rules(permission="ask") == ask
+    # edit: settings and state are asked about too (and refused by the bridge)
+    protected = [{"action": "edit", "resource": p, "effect": "ask"}
+                 for p in ("*.herdr-flow/config.yaml", "*.claude/settings*", "*herdr_ctl/*")]
     assert _rules(permission="edit") == [{"action": "edit", "resource": "*", "effect": "allow"},
-                                         {"action": "shell", "resource": "*", "effect": "ask"}]
+                                         {"action": "shell", "resource": "*", "effect": "ask"}, *protected]
     assert _rules(permission="readonly") == [{"action": "edit", "resource": "*", "effect": "ask"},
                                              {"action": "shell", "resource": "*", "effect": "ask"},
                                              {"action": "shell", "resource": "hctrl *", "effect": "allow"}]
     for p in ("auto", "bypass"):  # `*` allow (never --auto), with the 2.x defaults it would override put back
-        assert _rules(permission=p) == [{"action": "*", "resource": "*", "effect": "allow"}] + PROTECTED
+        rules = _rules(permission=p)
+        assert rules[:1 + len(PROTECTED)] == [{"action": "*", "resource": "*", "effect": "allow"}] + PROTECTED
+        asks = rules[1 + len(PROTECTED):]  # then the dangerous calls of a work agent ask (the bridge answers)
+        assert asks and all(r["effect"] == "ask" for r in asks)
+        assert {"*push*", "*rm *", "*.env*", "*npm*publish*"} <= {r["resource"] for r in asks if r["action"] == "shell"}
+        assert "*.herdr-flow/config.yaml" in {r["resource"] for r in asks if r["action"] == "edit"}
     assert {"action": "read", "resource": "*.env", "effect": "ask"} in PROTECTED
+
+
+def test_an_orchestrator_is_never_asked_about_dangerous_calls():
+    from dataclasses import replace
+    # nothing answers its requests: a rule of its own would leave it waiting forever
+    for p in ("auto", "bypass"):
+        rules = oc2.permissions_for(replace(_member(permission=p), type="orch"))
+        assert [r for r in rules if r["effect"] == "ask" and r["action"] == "shell"] == [
+            {"action": "shell", "resource": pat, "effect": "ask"} for pat in oc2.ASK_PATTERNS]
+        assert not [r for r in rules if r["action"] == "edit" and r["effect"] == "ask"]
+
+
+def test_the_users_deploy_commands_and_state_folder_are_in_the_rules(tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    ctx = SimpleNamespace(project=SimpleNamespace(secure_dir=tmp_path / "secure"))
+    got = {(r["action"], r["resource"]) for r in oc2.permissions_for(replace(_member(permission="auto"), deploy=("make ship",)), ctx)}
+    assert ("shell", "*make*ship*") in got and ("edit", f"{tmp_path}/secure/*") in got
 
 
 def test_permission_default_follows_config_defaults():
@@ -314,7 +340,7 @@ def test_up_starts_a_2x_agent_with_a_pre_made_session(v2, svc):
     body = svc.sessions["ses_fake0001"]
     assert body["title"] == "hctrl x2" and body["model"] == {"id": "claude-sonnet-5-5", "providerID": "anthropic"}
     assert body["location"] == {"directory": str(v2.state.member("x2")["cwd"])}
-    assert body["permissions"] == oc2.permissions_for(v2.cfg.member("x2"))  # the default `edit`
+    assert body["permissions"] == oc2.permissions_for(v2.cfg.member("x2"), v2)  # the default `edit`
     brief = svc.entries["ses_fake0001"]["hctrl-brief"]
     assert "x2" in brief and "역할" in brief
     assert load_sessions(v2.project)["x2"]["id"] == "ses_fake0001"
@@ -350,7 +376,7 @@ def test_restart_continues_the_same_session_and_brings_it_up_to_date(v2, svc, mo
     msg = restart(c2, "x2", handoff=True, resume=True)
     assert "(대화 유지)" in msg
     assert len(svc.sessions) == 1  # no new session
-    assert svc.sessions["ses_fake0001"]["permissions"] == oc2.permissions_for(c2.cfg.member("x2"))
+    assert svc.sessions["ses_fake0001"]["permissions"] == oc2.permissions_for(c2.cfg.member("x2"), c2)
     assert _starts(c2, "x2")[-1][4] == ("-s", "ses_fake0001")
     assert load_sessions(c2.project)["x2"]["id"] == "ses_fake0001"
 

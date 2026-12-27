@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Callable
 
-from . import approval, review
+from . import approval, explicit, hold, review
 from .config import TAB_RE, CONTROL_TAB, check_file, orch_name
 from .herdr import READY_STATES, HerdrError, agent_status
 from .project import FLOW_DIR
@@ -176,6 +176,8 @@ def _migrate(ctx: Ctx, old: str, new: str) -> None:
     _move(p.secure_dir / f"unattended-{old}.json", p.secure_dir / f"unattended-{new}.json")  # runtime mode follows the tab
     (p.secure_dir / f"unattended-{old}.lock").unlink(missing_ok=True)
     _move_approval(p, old, new)
+    hold.rename_tab(p, old, new, {o_old: o_new})  # held commands stay with the tab
+    explicit.rename_tab(p, old, new, {o_old: o_new})
     if o_old != o_new:
         tab = ctx.cfg.tab(old)
         if tab.orchestrator and not tab.orchestrator.role_file:

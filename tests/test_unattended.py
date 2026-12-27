@@ -162,8 +162,8 @@ def test_hook_injected_only_for_claude_workers(tmp_path):
     ctx = make(tmp_path, "questions")
     starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
     assert "--plugin-dir" not in starts["x1"]
-    y = starts["y1"]  # a claude agent with no hook still gets a settings file: only the statusLine wrapper (hctrl statusline)
-    assert list(json.loads(Path(y[y.index("--settings") + 1]).read_text())) == ["statusLine"]
+    y = starts["y1"]  # no orchestrator: no unattended hook, only the PreToolUse one (test_safety_hook.py) and statusLine
+    assert set(json.loads(Path(y[y.index("--settings") + 1]).read_text())["hooks"]) == {"PreToolUse"}
     i = starts["x1"].index("--settings")
     path = Path(starts["x1"][i + 1])
     assert ctx.project.root not in path.parents  # outside every agent cwd
@@ -182,7 +182,8 @@ def test_hook_matcher_approve_and_off(tmp_path):
     ctx = make(tmp_path / "o", "off")  # installed even when off: `hctrl auto on` needs no restart
     starts = {c[1]: c[4] for c in ctx.h.calls if c[0] == "agent_start"}
     y = starts["y1"]
-    assert "--settings" in starts["x1"] and list(json.loads(Path(y[y.index("--settings") + 1]).read_text())) == ["statusLine"]  # no hook
+    assert "--settings" in starts["x1"]
+    assert "PermissionRequest" not in json.loads(Path(y[y.index("--settings") + 1]).read_text())["hooks"]
 
 
 def test_fingerprint_has_hook_marker_not_mode(tmp_path):

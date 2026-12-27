@@ -26,6 +26,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from . import safety
+
 BRIEF_KEY = "hctrl-brief"
 BRIEF_MAX_BYTES = 262144  # the service refuses a larger instruction entry (413)
 HTTP_TIMEOUT_S = 15.0
@@ -164,12 +166,16 @@ def ensure_service(binary: str | None = None, run=subprocess.run, sleep=time.sle
 
 
 # ----------------------------------------------------------------- mapping
-def permissions_for(m) -> list[dict]:
+def permissions_for(m, ctx=None) -> list[dict]:
     """hctrl `permission` -> session permission rules {action, resource, effect}. They are added after opencode's own
     defaults (the `.env` ask rules, browser deny, ...). 2.x allows everything by default, so ask/edit/readonly must
     say what asks. Later rules win: the orchestrator's `hctrl auto on` ask is last.
     `auto` and `bypass` are `*` allow (not the --auto flag: it breaks `prompt --wait`, probe E6) followed by the
-    defaults a `*` allow would otherwise override (PROTECTED_DEFAULTS)."""
+    defaults a `*` allow would otherwise override (PROTECTED_DEFAULTS).
+
+    An auto/bypass WORK agent also asks for what may be dangerous (coarse patterns; the project's bridge judges each
+    request and answers, docs/hctrl_nonstop.md §3.4.2). ask/edit already ask for every shell command. Never an
+    orchestrator: nothing answers its requests, so it would wait forever. `ctx` adds the state folder to protect."""
     perm = m.permission or ("readonly" if m.type == "orch" else "edit")
 
     def rule(action, resource, effect):
@@ -180,11 +186,20 @@ def permissions_for(m) -> list[dict]:
         rules = [rule("edit", "*", "ask"), rule("shell", "*", "ask"), rule("shell", "hctrl *", "allow")]
     elif perm in ("auto", "bypass"):
         rules = [rule("*", "*", "allow")] + [rule(*r) for r in PROTECTED_DEFAULTS]
+        if m.type == "agent":
+            rules += [rule("shell", pat, "ask") for pat in safety.opencode_shell_patterns(m.deploy)]
+            rules += [rule("edit", pat, "ask") for pat in _protected_edits(ctx)]
     else:  # edit
         rules = [rule("edit", "*", "allow"), rule("shell", "*", "ask")]
+        if m.type == "agent":  # hctrl's and claude's settings and state are asked about, and refused (§3.4.7)
+            rules += [rule("edit", pat, "ask") for pat in _protected_edits(ctx)]
     if m.type == "orch":
         rules += [rule("shell", pat, "ask") for pat in ASK_PATTERNS]
     return rules
+
+
+def _protected_edits(ctx) -> list[str]:
+    return safety.opencode_edit_patterns(str(ctx.project.secure_dir) if ctx is not None else "")
 
 
 def model_object(model: str | None) -> dict | None:
@@ -214,10 +229,10 @@ def put_brief(svc: Service, session_id: str, text: str) -> None:
     svc.request("PUT", f"/api/experimental/session/{session_id}/instructions/entries/{BRIEF_KEY}", {"value": text})
 
 
-def create_session(svc: Service, m, directory: str, title: str, brief_text: str, warn=lambda s: None) -> str:
+def create_session(svc: Service, m, directory: str, title: str, brief_text: str, warn=lambda s: None, ctx=None) -> str:
     """A new conversation for member `m`: agent, model, permissions and the brief. Returns its id.
     An unknown primary agent is dropped with a warning (1.x also fell back to its default agent)."""
-    body: dict = {"title": title, "location": {"directory": directory}, "permissions": permissions_for(m)}
+    body: dict = {"title": title, "location": {"directory": directory}, "permissions": permissions_for(m, ctx)}
     model = model_object(m.model)
     if model:
         body["model"] = model
@@ -248,10 +263,10 @@ def session_exists(svc: Service, session_id: str) -> bool:
         raise
 
 
-def sync_session(svc: Service, session_id: str, m, brief_text: str, warn=lambda s: None) -> None:
+def sync_session(svc: Service, session_id: str, m, brief_text: str, warn=lambda s: None, ctx=None) -> None:
     """Continuing a conversation after a config change: bring its permissions, brief, agent and model up to date.
     Each step is best effort (a failing one is a warning: the conversation still continues)."""
-    steps = [("권한", lambda: svc.request("PATCH", f"/api/session/{session_id}", {"permissions": permissions_for(m)})),
+    steps = [("권한", lambda: svc.request("PATCH", f"/api/session/{session_id}", {"permissions": permissions_for(m, ctx)})),
              ("brief", lambda: put_brief(svc, session_id, brief_text))]
     if m.primary_agent:
         steps.append(("agent", lambda: svc.request("POST", f"/api/session/{session_id}/agent", {"agent": m.primary_agent})))

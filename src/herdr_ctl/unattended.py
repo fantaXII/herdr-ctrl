@@ -16,9 +16,11 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 from pathlib import Path
 
+from . import prefilter, safety
 from .config import UNATTENDED, orch_name
 from .project import Project, state_home
 from .selfcmd import self_cmd
@@ -28,6 +30,10 @@ KINDS = ("text", "choice", "permission")
 OPEN = ("pending", "answered")
 QUESTION_HEAD_RE = re.compile(r"^\s*#{1,6}\s*QUESTION\b", re.IGNORECASE)
 HOOK_EVENT = "PermissionRequest"
+PRE_VERSION = 1  # the PreToolUse hook's part of a claude fingerprint
+# the pre-filter's own limit < the `timeout` around it < claude's hook timeout: a hook claude gives up on lets the call
+# run, so the judgement must end in a refusal before that (measured times: docs/hctrl_nonstop.md §9.10)
+PRE_LIMIT_S, PRE_OUTER_S, PRE_HOOK_TIMEOUT_S = 45, 50, 60
 MAX_TEXT = 4000
 SAFETY_ANSWER = "(답은 orchestrator 또는 사용자가 보낸 것입니다)"
 FILE_TOOLS = {"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path",
@@ -491,8 +497,8 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
         pass
     refresh_title(ctx)
     try:  # opencode 2.x answers through the project's bridge process: make sure it runs now
-        from .oc2bridge import ensure_bridge
-        ensure_bridge(ctx)
+        from .oc2bridge import ensure_or_alert
+        ensure_or_alert(ctx)
     except Exception:  # noqa: BLE001 - the mode is on either way; the watch round starts it again
         pass
     return st
@@ -952,15 +958,6 @@ disable-model-invocation: true
 """
 
 
-def orch_settings(ctx, tab, m) -> Path | None:
-    """Settings file for a claude orchestrator: the ask rule that puts `hctrl auto on` behind the confirmation dialog."""
-    if m.type != "orch" or m.kind != "claude":
-        return None
-    path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
-    write_json(path, {"permissions": {"ask": list(ASK_RULES)}})
-    return path
-
-
 def plugin_dir(ctx) -> Path:
     """<secure_dir>/plugin: plugin `hctrl` with the user-only command /hctrl:auto (disable-model-invocation)."""
     d = ctx.project.secure_dir / "plugin"
@@ -979,22 +976,82 @@ def hook_wanted(tab, m) -> bool:
     return m.type == "agent" and m.kind == "claude" and tab is not None and tab.orchestrator is not None
 
 
-def hook_settings(ctx, tab, m) -> Path | None:
-    """Write the PermissionRequest hook settings for claude work agent `m` (None when not needed).
-    Installed whatever the mode is: `hctrl auto on` switches the mode later without a restart, and
-    run_hook decides per request from the runtime mode file."""
-    if not hook_wanted(tab, m):
-        return None
+def _perm_hook(ctx, m) -> dict:
+    """The PermissionRequest hook of claude work agent `m`. Installed whatever the mode is: `hctrl auto on` switches the
+    mode later without a restart, and run_hook decides per request from the runtime mode file."""
+    env, hctrl = _hctrl_sh(ctx, "_perm-hook", m.name)
+    timeout = int(MAX_INTERVAL_S + 3600)  # the longest interval + margin: a late answer must still find the hook alive
+    return {"type": "command", "command": f"{env} {hctrl}", "timeout": timeout}
+
+
+def pre_wanted(m) -> bool:
+    """The PreToolUse hook (dangerous and protected calls, §3.4.3): every claude orchestrator, and every claude work agent
+    with or without one. Not `ask`: those approvals are the user's (§3.4.5)."""
+    return m.kind == "claude" and (m.type == "orch" or (m.type == "agent" and m.permission != "ask"))
+
+
+def _hctrl_sh(ctx, *words) -> tuple[str, str]:
+    """(PYTHONPATH assignment, hctrl command line) for a shell hook."""
     src = str(Path(__file__).resolve().parent.parent)
     # in front of, not instead of, the PYTHONPATH the agent inherited (a guard/sitecustomize there must stay)
-    cmd = (f"PYTHONPATH={shlex.quote(src)}${{PYTHONPATH:+:$PYTHONPATH}} {shlex.join(self_cmd())} "
-           f"--project {shlex.quote(str(ctx.project.root))} _perm-hook {shlex.quote(m.name)}")
-    timeout = int(MAX_INTERVAL_S + 3600)  # the longest interval + margin: a late answer must still find the hook alive
-    data = {"hooks": {HOOK_EVENT: [{"matcher": "*",
-                                    "hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}]}}
+    return (f"PYTHONPATH={shlex.quote(src)}${{PYTHONPATH:+:$PYTHONPATH}}",
+            shlex.join([*self_cmd(), "--project", str(ctx.project.root), *words]))
+
+
+def pre_hook_command(ctx, m) -> str:
+    """One `sh` line that does not depend on the pre-filter being there: a filter that is missing, breaks or hangs leaves
+    the shell to block what holds a built-in candidate word; everything else passes (a failing hook lets a call run)."""
+    from .explicit import prefilter_path
+    env, hctrl = _hctrl_sh(ctx, "_safety-hook", m.name)
+    python = shlex.quote(sys.executable)
+    run = f"{python} {shlex.quote(str(prefilter_path(ctx.project)))} {PRE_LIMIT_S} {hctrl}"
+    message = ("[hctrl 거절] 명령 판정기를 실행하지 못해 위험할 수 있는 명령은 실행하지 않았습니다. "
+               "결과 파일에 적고 다른 일을 계속하세요.")
+    return (f'i=$(cat); T=; command -v timeout >/dev/null && T="timeout {PRE_OUTER_S}"; '
+            f'printf %s "$i" | {env} $T {run}; r=$?; [ $r = 0 ] && exit 0; [ $r = {prefilter.BLOCKED} ] && exit 2; '
+            f'printf %s "${{i#*\\"tool_name\\":}}" | grep -qE {shlex.quote(safety.candidate_regex())} || exit 0; '
+            f'echo {shlex.quote(message)} >&2; exit 2')
+
+
+def build_claude_settings(ctx, tab, m) -> Path | None:
+    """The one writer of claude agent `m`'s `--settings` file (hooks/<name>.json): every key hctrl needs, side by side.
+    None when it needs none. statusline.claude_settings adds statusLine / fallbackModel to it."""
+    data: dict = {}
+    if hook_wanted(tab, m):
+        data["hooks"] = {HOOK_EVENT: [{"matcher": "*", "hooks": [_perm_hook(ctx, m)]}]}
+    if pre_wanted(m):
+        from .explicit import write_deploy_commands
+        write_deploy_commands(ctx.project, ctx.cfg.deploy_commands)
+        data.setdefault("hooks", {})["PreToolUse"] = [{"matcher": safety.CLAUDE_TOOLS, "hooks": [
+            {"type": "command", "command": pre_hook_command(ctx, m), "timeout": PRE_HOOK_TIMEOUT_S}]}]
+    if m.type == "orch" and m.kind == "claude":
+        data["permissions"] = {"ask": list(ASK_RULES)}
+    if not data:
+        return None
     path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
     write_json(path, data)
     return path
+
+
+def safety_hook(ctx, agent: str, payload: str) -> str:
+    """claude PreToolUse body (`hctrl _safety-hook`): the deny to print, or "" (never an "allow": that would skip the
+    user's own permission settings). Raises when it cannot judge; the pre-filter then blocks the call."""
+    from . import explicit
+    from .up import member_cwd
+    data = json.loads(payload)
+    tool, given = data["tool_name"], data["tool_input"]
+    m = ctx.cfg.member(agent)
+    tab = ctx.cfg.tab(m.tab)
+    cwd = data.get("cwd") or member_cwd(ctx, tab, m)
+    scope = explicit.scope_for(ctx, tab, m, cwd)
+    verdict = safety.judge_tool(tool, given, scope)
+    command = given.get("command") if tool == "Bash" else None
+    what = command or str(given.get("file_path") or given.get("notebook_path") or given.get("path") or "")
+    message = explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, shell=command is not None)
+    if message is None:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                              "permissionDecisionReason": message}}, ensure_ascii=False)
 
 
 def _output(q: dict) -> str:

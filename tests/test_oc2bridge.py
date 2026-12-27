@@ -1,5 +1,7 @@
 """opencode 2.x unattended mode: the bridge (oc2bridge.py), the 2.x adapter and the shared judgement path."""
+import fcntl
 import json
+import signal
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +30,7 @@ tabs:
     orchestrator: none
     agents:
       y1: { kind: opencode, model: zai/glm-4.7 }
+      y2: { kind: opencode, model: zai/glm-4.7, permission: auto }
 """
 
 
@@ -43,6 +46,8 @@ class FakeStream:
         self.pending = {"permission": {}, "form": {}}  # session -> [items] for the (re)connect hydration
         self.sessions: dict = {}  # session -> info (its last turn's outcome)
         self.messages: dict = {}  # session -> [messages]
+        self.folder_pending: list = []  # open requests of every session of the folder
+        self.tool_messages: dict = {}  # message id -> one message (the tool call of a permission request)
         me = self
 
         class H(BaseHTTPRequestHandler):
@@ -80,7 +85,11 @@ class FakeStream:
                     return
                 parts = path.split("/")[3:]
                 found = None
-                if parts and parts[1:] == ["message"]:
+                if path == "/api/permission/request":
+                    parts, found = [], me.folder_pending
+                if len(parts) == 3 and parts[1] == "message":
+                    found = me.tool_messages.get(parts[2])
+                elif parts and parts[1:] == ["message"]:
                     found = me.messages.get(parts[0], [])
                 elif len(parts) == 1 and parts[0] in me.sessions:
                     found = me.sessions[parts[0]]
@@ -169,7 +178,8 @@ def env(tmp_path, monkeypatch):
     update_sessions(project, lambda r: r.update({"w1": {"agent": "opencode", "id": "ses_w1"},
                                                   "w2": {"agent": "opencode", "id": "ses_w2"},
                                                   "x-orch": {"agent": "claude", "id": "ses_orch0"},
-                                                  "y1": {"agent": "opencode", "id": "ses_y1"}}))
+                                                  "y1": {"agent": "opencode", "id": "ses_y1"},
+                                                  "y2": {"agent": "opencode", "id": "ses_y2"}}))
     hook = FakeHook()
     bridge = Bridge(project, spawn_hook=hook, sleep=lambda s: None)
     bridge.svc = oc2.Service(s.url, PASSWORD)
@@ -202,7 +212,7 @@ def drive(env, events):
     cfg = env.bridge.load()
     env.bridge.stream(env.bridge.svc, cfg)
     for t in list(env.bridge.threads):
-        t.join(5)
+        t.join(30)  # judging runs git: seconds on a loaded machine
 
 
 def replies(env):
@@ -212,12 +222,12 @@ def replies(env):
 # --------------------------------------------------------------- permissions
 def test_permission_once_and_reject_with_message(env):
     env.hook.out["per_a"] = json.dumps({"decision": "once"})
-    env.hook.out["per_b"] = json.dumps({"decision": "reject", "message": "git push는 허용되지 않습니다"})
-    drive(env, [asked(perm("a")), asked(perm("b", resources=("git push",)))])
+    env.hook.out["per_b"] = json.dumps({"decision": "reject", "message": "lint는 허용되지 않습니다"})
+    drive(env, [asked(perm("a")), asked(perm("b", resources=("make lint",)))])
     got = {p: b for m, p, b in replies(env)}
     assert got["ses_w1/permission/per_a/reply"] == {"decision": "once"}
-    assert got["ses_w1/permission/per_b/reply"] == {"decision": "reject", "message": "git push는 허용되지 않습니다"}
-    name, data = env.hook.seen[0]
+    assert got["ses_w1/permission/per_b/reply"] == {"decision": "reject", "message": "lint는 허용되지 않습니다"}
+    name, data = next(x for x in env.hook.seen if x[1]["properties"]["id"] == "per_a")  # judged in any order
     assert name == "w1" and data["kind"] == "permission" and data["directory"] == "/work"
     assert data["properties"]["resources"] == ["echo hi"]
     assert "types=permission.asked" in env.last_query and env.last_query.count("types=") == len(oc2bridge.EVENT_TYPES)
@@ -675,3 +685,331 @@ def test_bridge_is_wanted_for_an_opencode_orchestrator_with_claude_workers(tmp_p
         "orchestrator: { kind: claude, model: opus }", "orchestrator: { kind: opencode, model: zai/glm-4.7 }")
     ctx = make_ctx(make_project(tmp_path, text, name="projF"))
     assert oc2bridge.wanted(ctx.project, ctx.cfg) and not oc2bridge.work_agents(ctx.cfg)
+
+
+# ------------------------------------------- dangerous and protected calls (docs/hctrl_nonstop.md §3.4.2)
+AUTO = "ses_y2"  # auto permission, a tab without an orchestrator (mode off)
+
+
+@pytest.fixture
+def safe(env):
+    """`env` with a git work tree as the project and the fake herdr behind the bridge (notices are recorded there)."""
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(env.project.root), *args], check=True, capture_output=True)
+    git("init", "-q")
+    (env.project.root / "a.txt").write_text("a\n")
+    (env.project.root / "sub").mkdir()
+    (env.project.root / "sub" / "b.txt").write_text("b\n")
+    git("add", "a.txt", "sub")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    env.bridge.ctx = lambda cfg: env.ctx
+    return env
+
+
+def call(env, rid, command, sid=AUTO, workdir=None, resources=None):
+    """A shell request whose whole command is in its message, as on 2.4.3."""
+    given = {"command": command} if workdir is None else {"command": command, "workdir": workdir}
+    env.tool_messages[f"msg_{rid}"] = {"id": f"msg_{rid}", "content": [{"type": "tool", "id": f"call_{rid}",
+                                                                       "state": {"input": given}}]}
+    p = perm(rid, sid, resources=resources or (command,))
+    p["source"] = {"type": "tool", "messageID": f"msg_{rid}", "id": f"call_{rid}"}
+    return asked(p, str(env.project.root))
+
+
+def answered(env):
+    return {p.split("/")[2].removeprefix("per_"): b for m, p, b in replies(env)}
+
+
+def held(env, tab="Y"):
+    from herdr_ctl import hold
+    return hold.items(env.project, tab)
+
+
+def test_a_push_nobody_asked_for_is_held_in_mode_off_without_an_orchestrator(safe):
+    drive(safe, [call(safe, "a", "git push origin main")])
+    body = answered(safe)["a"]
+    assert body["decision"] == "reject" and "h0001" in body["message"] and "[hctrl 보류]" in body["message"]
+    [item] = held(safe)
+    assert (item["agent"], item["command"], item["cwd"], item["cwd_exact"]) == (
+        "y2", "git push origin main", str(safe.project.root), True)
+    assert any("h0001" in str(n) for n in safe.ctx.h.notifications)
+    assert safe.hook.seen == []  # no hctrl process per request, and nothing left on the screen
+
+
+def test_an_orchestrated_tabs_edit_agent_is_refused_too_but_nothing_else_is_approved(safe):
+    drive(safe, [call(safe, "a", "git push", sid="ses_w1"), call(safe, "b", "git log --grep=push", sid="ses_w2")])
+    got = answered(safe)
+    assert got["a"]["decision"] == "reject" and held(safe, "X")
+    assert set(got) == {"a"}  # the harmless one is not approved by the judgement
+    assert [d["properties"]["id"] for _, d in safe.hook.seen] == ["per_b"]  # approve mode: the old way
+
+
+def test_edit_agent_harmless_call_stays_on_screen_when_the_mode_is_off(safe):
+    drive(safe, [call(safe, "a", "rm a.txt", sid="ses_y1"), call(safe, "b", "git push", sid="ses_y1")])
+    assert set(answered(safe)) == {"b"} and safe.hook.seen == []
+    assert "per_a" not in safe.bridge.handled  # read again (and judged again) on the next connection
+
+
+def test_harmless_calls_of_an_auto_agent_are_approved(safe):
+    drive(safe, [call(safe, "a", "rm a.txt"), call(safe, "b", "git log --grep=push"),
+                 call(safe, "c", "echo confirm x"),  # caught by the `*rm *` glob only
+                 call(safe, "d", "cat .env.example")])
+    assert {k: v["decision"] for k, v in answered(safe).items()} == dict.fromkeys("abcd", "once")
+    assert held(safe) == []
+
+
+@pytest.mark.parametrize("workdir, decision", [(None, "once"), ("sub", "once"), ("@ROOT@/sub", "once"), ("/", "reject")])
+def test_the_command_runs_in_its_workdir(safe, workdir, decision):
+    if workdir:
+        workdir = workdir.replace("@ROOT@", str(safe.project.root))
+    target = "a.txt" if workdir is None else "b.txt"
+    drive(safe, [call(safe, "a", f"rm {target}", workdir=workdir)])
+    assert answered(safe)["a"]["decision"] == decision
+
+
+def test_a_relative_delete_after_cd_is_refused_though_resources_lose_the_cd(safe):
+    drive(safe, [call(safe, "a", "cd sub && rm a.txt", resources=("rm a.txt",))])
+    body = answered(safe)["a"]
+    assert body["decision"] == "reject" and "cd" in body["message"]
+    assert held(safe) == []  # a plain refusal
+
+
+def test_without_the_message_relative_deletes_are_refused_and_the_rest_is_judged(safe):
+    absolute = f"rm {safe.project.root}/a.txt"
+    events = [asked(perm(rid, AUTO, resources=(cmd,)), str(safe.project.root))
+              for rid, cmd in (("a", "rm a.txt"), ("b", absolute), ("c", "git push"))]
+    events[0]["data"]["source"] = {"type": "tool", "messageID": "msg_gone", "id": "x"}  # the read fails
+    drive(safe, events)
+    got = answered(safe)
+    assert got["a"]["decision"] == "reject" and "절대 경로" in got["a"]["message"]
+    assert got["b"] == {"decision": "once"}
+    [item] = held(safe)
+    assert item["command"] == "git push" and item["cwd_exact"] is False
+
+
+def test_every_resource_is_judged(safe):
+    drive(safe, [asked(perm("a", AUTO, resources=("echo x", "git push origin main")), str(safe.project.root))])
+    assert answered(safe)["a"]["decision"] == "reject" and held(safe)
+
+
+def test_reading_env_and_writing_settings_is_refused(safe):
+    d = str(safe.project.root)
+    drive(safe, [asked(perm("a", AUTO, action="read", resources=(".env",)), d),
+                 asked(perm("b", "ses_y1", action="read", resources=(".env",)), d),
+                 asked(perm("c", AUTO, action="edit", resources=(".herdr-flow/config.yaml",)), d),
+                 asked(perm("d", AUTO, action="edit", resources=("src/herdr_ctl/x.py",)), d),
+                 call(safe, "e", "cat .env")])
+    got = answered(safe)
+    assert [got[k]["decision"] for k in "abcde"] == ["reject", "reject", "reject", "once", "reject"]
+    assert "`.env`" in got["a"]["message"] and held(safe) == []
+
+
+def test_an_unknown_action_is_refused_for_auto_and_left_for_edit(safe):
+    d = str(safe.project.root)
+    drive(safe, [asked(perm("a", AUTO, action="webfetch", resources=("http://x",)), d),
+                 asked(perm("b", "ses_y1", action="webfetch", resources=("http://x",)), d)])
+    got = answered(safe)
+    assert set(got) == {"a"} and got["a"]["decision"] == "reject" and "webfetch" in got["a"]["message"]
+
+
+def test_a_push_the_user_asked_for_passes_and_closes_its_hold(safe, monkeypatch):
+    from herdr_ctl import explicit
+    monkeypatch.setattr(explicit, "latest", lambda *a: None)
+    drive(safe, [call(safe, "a", "git push")])
+    assert held(safe)[0]["state"] == "open"
+    monkeypatch.setattr(explicit, "latest", lambda *a: "push해줘")
+    safe.sessions.clear()
+    drive(safe, [call(safe, "b", "git push")])
+    assert answered(safe)["b"] == {"decision": "once"}
+    assert held(safe)[0]["state"] != "open"
+
+
+def test_a_judgement_that_breaks_refuses_an_auto_agent_and_leaves_an_edit_agent(safe, monkeypatch):
+    from herdr_ctl import safety
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(safety, "judge", boom)
+    drive(safe, [call(safe, "a", "git push"), call(safe, "b", "git push", sid="ses_y1")])
+    assert answered(safe) == {"a": {"decision": "reject", "message": oc2bridge.MSG_UNJUDGED}}
+
+
+def test_a_slow_judgement_does_not_hold_up_others_and_is_answered_once(safe, monkeypatch):
+    gate = threading.Event()
+    real = safe.bridge._tool_input
+
+    def slow(props):
+        if props["id"] == "per_a":
+            gate.wait(5)
+        return real(props)
+    monkeypatch.setattr(safe.bridge, "_tool_input", slow)
+    a, b = call(safe, "a", "git push"), call(safe, "b", "echo hi")
+    cfg = safe.bridge.load()
+    for event in (a, a, b):
+        safe.bridge.feed(event, cfg)
+    safe.bridge.threads[-1].join(5)
+    assert set(answered(safe)) == {"b"}
+    gate.set()
+    for t in safe.bridge.threads:
+        t.join(5)
+    safe.bridge.feed(a, cfg)
+    assert [p for _, p, _ in replies(safe)].count("ses_y2/permission/per_a/reply") == 1
+    assert len(held(safe)) == 1 and held(safe)[0]["count"] == 1
+
+
+def test_a_screen_answer_during_the_judgement_records_nothing(safe, monkeypatch):
+    gate, real = threading.Event(), safe.bridge._tool_input
+
+    def slow(props):
+        gate.wait(5)
+        return real(props)
+    monkeypatch.setattr(safe.bridge, "_tool_input", slow)
+    safe.bridge.feed(call(safe, "a", "git push"), safe.bridge.load())
+    safe.bridge.feed({"type": "permission.replied", "data": {"requestID": "per_a"}})
+    gate.set()
+    safe.bridge.threads[-1].join(5)
+    assert replies(safe) == [] and held(safe) == []
+
+
+def test_requests_left_open_are_judged_on_connect_in_mode_off(safe):
+    item = call(safe, "a", "git push")["data"]
+    safe.pending["permission"][AUTO] = [item]
+    drive(safe, [])
+    assert answered(safe)["a"]["decision"] == "reject"
+
+
+# ------------------------------------------------------------- the bridge's own life (R1-6)
+def test_three_failed_connections_are_told_once_and_again_after_a_recovery(safe, monkeypatch):
+    told = lambda: sum("연결하지 못합니다" in str(n) for n in safe.ctx.h.notifications)
+    real = oc2bridge.Bridge.stream
+
+    def refused(svc, cfg):
+        raise oc2.OcError("이벤트 스트림에 연결하지 못했습니다")
+    monkeypatch.setattr(safe.bridge, "stream", refused)
+    safe.bridge.run(max_rounds=2)
+    assert told() == 0
+    safe.bridge.run(max_rounds=4)
+    assert told() == 1
+    monkeypatch.setattr(safe.bridge, "stream", real.__get__(safe.bridge))
+    safe.script = [[]] * (safe.connections + 1)
+    safe.bridge.run(max_rounds=1)  # connects: the count starts again
+    assert safe.bridge.failures == 0
+    monkeypatch.setattr(oc2, "read_service", lambda: None)  # no service at all counts too
+    safe.bridge.run(max_rounds=3)
+    assert told() == 2
+
+
+def test_a_replaced_bridge_starts_the_new_one_after_releasing_its_lock(env, monkeypatch):
+    spawned = []
+
+    def spawn(project):
+        with open(oc2bridge.lock_path(project), "a") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # would raise while the old one holds it
+        spawned.append(project)
+    monkeypatch.setattr(oc2bridge, "installed_version", lambda: "99.0.0")
+    monkeypatch.setattr(oc2bridge, "_spawn_bridge", spawn)
+    monkeypatch.setattr(signal, "signal", lambda *a: None)  # run_bridge installs a SIGTERM handler
+    assert oc2bridge.run_bridge(env.project) == 0 and len(spawned) == 1
+    # the replacement still sees "99.0.0" as newer (it runs from an older copy): it keeps running instead of looping
+    monkeypatch.setattr(oc2bridge.Bridge, "stream", lambda self, svc, cfg: self.stop.set())
+    assert oc2bridge.run_bridge(env.project) == 0 and len(spawned) == 1
+
+
+def test_a_bridge_that_does_not_come_up_is_told_once(safe, monkeypatch):
+    class Dead:
+        def poll(self):
+            return 1
+    monkeypatch.setattr(oc2bridge, "_spawn_bridge", lambda project: Dead())
+    monkeypatch.setattr(oc2bridge, "wanted", lambda project, cfg: True)
+    told = lambda: sum("bridge를 시작하지 못했습니다" in str(n) for n in safe.ctx.h.notifications)
+    assert oc2bridge.ensure_or_alert(safe.ctx) and oc2bridge.ensure_or_alert(safe.ctx)
+    assert told() == 1
+    monkeypatch.setattr(oc2bridge, "_spawn_bridge", lambda project: None)
+    assert oc2bridge.ensure_or_alert(safe.ctx) is None
+    monkeypatch.setattr(oc2bridge, "_spawn_bridge", lambda project: Dead())
+    assert oc2bridge.ensure_or_alert(safe.ctx) and told() == 2
+
+
+def test_a_newer_hctrl_is_noticed_while_the_stream_stays_open(env, monkeypatch):
+    monkeypatch.setattr(oc2bridge, "VERSION_CHECK_S", 0.0)
+    env.script = [[0.3, {"type": "server.heartbeat", "data": {}}, 30]]  # the connection stays open
+    seen = iter([oc2bridge._own_version()])
+    monkeypatch.setattr(oc2bridge, "installed_version", lambda: next(seen, "99.0.0"))
+    started = time.monotonic()
+    env.bridge.run(max_rounds=3)
+    assert env.bridge.replaced_by == "99.0.0" and time.monotonic() - started < 10
+
+
+def test_an_ask_agents_requests_are_the_users(safe):
+    cfg = safe.bridge.load()
+    cfg.member("y1").permission = "ask"
+    safe.bridge.load = lambda: cfg
+    drive(safe, [call(safe, "a", "git push", sid="ses_y1"), asked(perm("b", "ses_y1", action="read", resources=(".env",)))])
+    assert replies(safe) == [] and held(safe) == [] and safe.hook.seen == []
+
+
+def test_an_edit_agents_protected_edits_are_refused_and_the_rest_approved(safe):
+    d = str(safe.project.root)
+    drive(safe, [asked(perm("a", "ses_y1", action="edit", resources=(".herdr-flow/config.yaml",)), d),
+                 asked(perm("b", "ses_y1", action="edit", resources=("src/herdr_ctl/x.py",)), d)])
+    got = answered(safe)  # its session allows every other edit: nobody else would be asked about `b`
+    assert got["a"]["decision"] == "reject" and got["b"] == {"decision": "once"}
+
+
+def test_a_subagents_requests_are_judged_as_its_parents(safe):
+    safe.sessions.update({"ses_child": {"parentID": "ses_grand"}, "ses_grand": {"parentID": AUTO},
+                          "ses_other": {}, "ses_otherchild": {"parentID": "ses_other"}})
+    drive(safe, [call(safe, "a", "git push", sid="ses_child"), call(safe, "b", "git push", sid="ses_otherchild"),
+                 call(safe, "c", "git push", sid="ses_unknown")])
+    assert set(answered(safe)) == {"a"} and held(safe)[0]["agent"] == "y2"
+    assert safe.bridge.roots == {"ses_child": AUTO, "ses_grand": AUTO, "ses_otherchild": "ses_other",
+                                 "ses_other": "ses_other"}
+
+
+def test_a_subagents_open_request_is_found_on_connect(safe):
+    safe.sessions["ses_child"] = {"parentID": AUTO}
+    safe.folder_pending = [call(safe, "a", "git push", sid="ses_child")["data"]]
+    drive(safe, [])
+    assert answered(safe)["a"]["decision"] == "reject" and len(held(safe)) == 1
+
+
+def test_a_reply_that_could_not_be_sent_is_sent_again_while_connected(safe, monkeypatch):
+    monkeypatch.setattr(oc2bridge, "PENDING_RETRY_S", 0.0)
+    item = call(safe, "a", "git push")
+    real, failing = safe.bridge.svc.request, [True, True]  # the reply and its one retry
+
+    def request(method, path, *a, **k):
+        if path.endswith("/reply") and failing:
+            failing.pop()
+            raise oc2.OcError("down")
+        return real(method, path, *a, **k)
+    monkeypatch.setattr(safe.bridge.svc, "request", request)
+    # the request is still open in the service (not there yet when connecting); heartbeats keep the connection going
+    threading.Timer(0.3, lambda: safe.pending["permission"].update({AUTO: [item["data"]]})).start()
+    safe.script = [[]] * safe.connections + [[item, 0.6, {"type": "server.heartbeat", "data": {}}, 0.6]]
+    safe.bridge.stream(safe.bridge.svc, safe.bridge.load())
+    for t in safe.bridge.threads:
+        t.join(5)
+    assert [p for _, p, _ in replies(safe)] == ["ses_y2/permission/per_a/reply"]
+    [entry] = held(safe)
+    assert entry["count"] == 2  # judged again: the same entry, no second notice
+    assert sum(f"보류 {entry['id']}" in str(n) for n in safe.ctx.h.notifications) == 1
+
+
+@pytest.mark.parametrize("outcome", ["left", "broken", "refused"])
+def test_a_screen_answer_leaves_nothing_behind(safe, monkeypatch, outcome):
+    gate = threading.Event()
+
+    def judge(*a, **k):
+        gate.wait(5)
+        if outcome == "broken":
+            raise RuntimeError("x")
+        return None if outcome == "left" else {"decision": "reject"}
+    monkeypatch.setattr(safe.bridge, "_judge", judge)
+    safe.bridge.feed(call(safe, "a", "git push", sid="ses_w1"), safe.bridge.load())
+    safe.bridge.feed({"type": "permission.replied", "data": {"requestID": "per_a"}})
+    gate.set()
+    safe.bridge.threads[-1].join(5)
+    assert not safe.bridge.cancelled and not safe.bridge.judging and replies(safe) == [] and safe.hook.seen == []

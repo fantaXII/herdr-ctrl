@@ -213,7 +213,7 @@ def test_pass_goes_on_in_round_folders(lx):
     assert [rel(lx, rec, s["out"]) for s in rec["steps"]] == [f"round-1/step-{n}.md" for n in (1, 2, 3)]
     assert rec["round"] == 1 and history(rec) == [(1, 1, "PASS")] and rec["end_reason"] is None
     first, judge, last = lx.h.agents["x1"].prompts[0], lx.h.agents["x2"].prompts[0], lx.h.agents["x1"].prompts[1]
-    assert first.startswith("구현 1 [] [] ") and "판정" not in first and "회차" not in first
+    assert first.startswith("[hctrl] 지시:\n구현 1 [] [] ") and "판정" not in first and "회차" not in first
     assert judge.endswith(loops.VERDICT_NOTE) and f"이전 단계 결과: {rec['steps'][0]['out']}" in judge
     assert "판정" not in last and f"이전 단계 결과: {rec['steps'][1]['out']}" in last
     assert "round-1/step-1.md" in "\n".join(R.summary(rec))
@@ -229,7 +229,7 @@ def test_fail_goes_back_and_passes_the_failure(lx):
     assert rec["verdicts"][0]["out"] == failed
     assert [rel(lx, rec, s["out"]) for s in rec["steps"]] == [f"round-2/step-{n}.md" for n in (1, 2, 3)]
     again = lx.h.agents["x1"].prompts[1]
-    assert again.startswith(f"구현 2 [{failed}] [{failed}] ")
+    assert again.startswith(f"[hctrl] 지시:\n구현 2 [{failed}] [{failed}] ")
     assert f"[hctrl] 2회차입니다. 이전 판정 실패 결과: {failed} — {R.SAFETY_NOTE}" in again
     assert "이전 단계 결과" not in again and "바로 앞 단계" not in again  # it went back to the first step
     assert "회차입니다" not in lx.h.agents["x2"].prompts[1]
@@ -331,7 +331,7 @@ def test_shell_fail_goes_back_without_retries(lx):
     first_step = rec["steps"][0]["out"]
     assert rel(lx, rec, first_step) == "round-1/step-1.md"
     again = seen[1]
-    assert again.startswith(f"테스트 작성 {rec['feedback']}")
+    assert again.startswith(f"[hctrl] 지시:\n테스트 작성 {rec['feedback']}")
     assert f"2회차입니다. 이전 판정 실패 결과: {rec['feedback']}" in again
     assert f"바로 앞 단계가 마지막으로 낸 결과: {first_step}" in again
     assert len(lx.h.agents["x1"].prompts) == 1 and rec["steps"][0]["status"] == "ok"

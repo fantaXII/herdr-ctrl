@@ -480,6 +480,7 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
     data = json.loads(open(settings).read())
     assert data.pop("statusLine")["type"] == "command"  # the statusLine wrapper (hctrl statusline) rides in the same file
+    assert set(data.pop("hooks")) == {"PreToolUse"}  # dangerous and protected calls (test_safety_hook.py)
     assert data == {"permissions": {"ask": ua.ASK_RULES}}
     assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and len(ua.ASK_RULES) == 2  # one prefix per command name
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
@@ -489,7 +490,8 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     assert "disable-model-invocation: true" in cmd and "hctrl auto on" in cmd and "AskUserQuestion" in cmd
     assert "approve 6h" in cmd and "--answers" in cmd and "확인창" in cmd and "hctrl auto`를 실행" in cmd
     y = starts["y1"]
-    assert list(json.loads(open(y[y.index("--settings") + 1]).read())) == ["statusLine"]  # a worker: no ask rule, only the wrapper
+    y_data = json.loads(open(y[y.index("--settings") + 1]).read())
+    assert set(y_data) == {"hooks", "statusLine"} and set(y_data["hooks"]) == {"PreToolUse"}  # a worker: no ask rule
     assert "--plugin-dir" not in starts["x1"]  # only the orchestrator, and only claude
 
 
@@ -562,11 +564,11 @@ def test_agent_restart_paths_do_not_copy_config_into_the_runtime_mode(tmp_path, 
     c2 = fresh(ctx)
     assert c2.cfg.tab("X").unattended == "approve"
     exit_on_cmd(c2)
-    assert "재시작" in restart(c2, "x1", handoff=False, resume=False)  # the watch.restart -> start_agent -> hook_settings path
+    assert "재시작" in restart(c2, "x1", handoff=False, resume=False)  # the watch.restart -> start_agent -> build_claude_settings path
     assert ua.effective_mode(c2, tab(c2)) == "off" and ua.read_mode(ctx.project, "X")["mode"] == "off"
     ctx.h.agents["x1"].status = "blocked"
     assert ua.run_hook(c2, "x1", payload_bash()) == "" and ua.all_questions(ctx.project) == []
-    assert ua.hook_settings(c2, c2.cfg.tab("X"), c2.cfg.member("x1")).exists()  # still installed, still no sync
+    assert ua.build_claude_settings(c2, c2.cfg.tab("X"), c2.cfg.member("x1")).exists()  # still installed, still no sync
     assert ua.read_mode(ctx.project, "X")["mode"] == "off"
 
 

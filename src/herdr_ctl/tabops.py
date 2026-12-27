@@ -17,14 +17,15 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from . import explicit, hold
 from .config import TabCfg, check_data, drop_fail_to, load_yaml
 from .herdr import HerdrError
 from .state import config_lock
 from .up import Ctx, down, git_branch, load_sessions, up, update_sessions
 
-SESSION_ITEMS = ("work", "handoff", "runs", "briefs", "sessions", "questions")  # what "end" / "reset" removes
+SESSION_ITEMS = ("work", "handoff", "runs", "briefs", "sessions", "questions", "hold")  # what "end" / "reset" removes
 CLEAN_LABELS = {"work": "작업 폴더", "handoff": "인수인계", "runs": "실행 기록", "briefs": "agent 안내문(brief)",
-                "sessions": "대화 기록", "questions": "대기 질문", "worktree": "worktree 폴더"}
+                "sessions": "대화 기록", "questions": "대기 질문", "hold": "끝난 보류 기록", "worktree": "worktree 폴더"}
 MODES = ("close", "end", "delete")
 
 
@@ -178,6 +179,8 @@ def clean_plan(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS) -> list[dict]:
         if tab.orchestrator:
             from .roles import orchestrator_rules_path
             paths.append(("briefs", orchestrator_rules_path(p, tab)))
+    if "hold" in items:  # open ones stay for the user
+        paths += [("hold", f) for f in hold.finished_files(p, tab.name)]
     out = [{"item": it, "path": str(path), "bytes": _size(path)} for it, path in paths if path.exists()]
     if "sessions" in items:
         known = load_sessions(ctx.project)
@@ -227,6 +230,9 @@ def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> l
     """Remove the session files. verbose=False reports one line per kind ('삭제: 실행 기록 12개')."""
     plan = [r for r in clean_plan(ctx, tab, items) if r["item"] not in ("sessions", "questions")]
     done = []
+    kept = hold.note(ctx.project, tab.name) if "hold" in items else ""
+    if kept:
+        done.append(f"남김: {kept}")
     for row in plan:
         path = Path(row["path"])
         if path.is_dir():
@@ -239,6 +245,7 @@ def clean(ctx: Ctx, tab: TabCfg, items=SESSION_ITEMS, verbose: bool = True) -> l
         else:
             done.append(f"삭제: {CLEAN_LABELS[item]} {len(rows)}개")
     if "sessions" in items:
+        explicit.remove_tab(ctx.project, tab.name)  # what the user asked for ends with the conversation
         from . import llmwait, orchestrator as orch_mod
         from .state import file_lock, read_json, write_json
         names = {m.name for m in tab.members}
@@ -371,6 +378,9 @@ def delete_plan(ctx: Ctx, tab: TabCfg) -> list[str]:
     own = set(tab_flows(data, tab.name))
     names = {m.name for m in tab.members}
     out = []
+    held = hold.items(ctx.project, tab.name, hold.UNRESOLVED)
+    if held:
+        out.append(f"열린 보류 {len(held)}건 ({', '.join(i['id'] for i in held)})")
     for fname, f in (data.get("flows") or {}).items():
         steps = f.get("steps") if isinstance(f, dict) else None
         hit = [s for s in steps or [] if isinstance(s, dict) and (s.get("agent") or s.get("shell")) in names]
@@ -410,6 +420,8 @@ def finish(ctx: Ctx, name: str, mode: str, worktree: str = "keep", delete_branch
         save_pending(ctx.project, detect(ctx))  # the ended tab's members no longer show as "new"
     elif mode == "delete":
         out += remove_from_config(ctx, tab)
+        hold.remove_tab(ctx.project, tab.name)
+        explicit.remove_tab(ctx.project, tab.name)
         out.append(f"설정에서 탭 '{tab.name}' 삭제 — prompt·작업 파일은 남음")
     if mode == "delete" and worktree == "keep" and ctx.state["worktrees"].get(tab.name):
         rec = ctx.state["worktrees"][tab.name]

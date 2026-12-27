@@ -1,18 +1,24 @@
 """opencode 2.x unattended mode: one resident bridge process per project (docs/opencode2-probe.md B, E5).
 
 opencode 1.x asks hctrl through a plugin it loads. 2.x has one shared service and no per-agent plugin, so this
-process sits outside: it subscribes to the service's event stream (`GET /api/event`, Basic auth from service.json),
-and for a permission or question request of one of THIS project's opencode work agents it asks
-`hctrl _oc-hook <agent>` (the same common judgement as 1.x: unattended.run_hook, via ocadapter.OpenCodeV2) and answers
-over REST:
+process sits outside: it subscribes to the service's event stream (`GET /api/event`, Basic auth from service.json)
+and answers the requests of THIS project's opencode work agents over REST.
+
+A permission request of an auto/bypass/edit/readonly agent (not `ask`: those are the user's to approve, §3.4.5) is
+first judged here, in every mode and also in a tab without an orchestrator (safety.py, docs/hctrl_nonstop.md §3.4.2): a
+dangerous or protected call is rejected with what to do instead (a held one is put on the hold list); in an auto/bypass
+agent everything else is answered "once" (nobody else would be asked). A subagent's session inherits its parent's rules,
+so its requests are judged as the agent's it descends from. What is left of the requests of the other agents, and every
+question, goes the old way: in an unattended tab `hctrl _oc-hook <agent>` (the
+same common judgement as 1.x: unattended.run_hook, via ocadapter.OpenCodeV2) decides.
 
     POST /api/session/<sid>/permission/<id>/reply   {"decision": "once" | "reject"[, "message"]}   never "always"
     POST /api/session/<sid>/form/<id>/reply         {"answer": {"q0": "x", "q1": ["a", "b"]}}      (questions)
     DELETE /api/session/<sid>/form/<id>                                                            (reject a question)
 
-Everything it is not sure about is left alone, and the dialog on the screen stays for the user: another project's or the
-user's own sessions, an orchestrator's session, an action hctrl does not decide, a form that is not a question, a tab whose
-mode is off, a "the user decides" verdict. 404/409 on a reply mean a person answered first.
+Left alone, with the dialog on the screen for the user: another project's or the user's own sessions, an orchestrator's
+session, a form that is not a question, and (edit/readonly/ask agents) whatever the judgement does not answer while the
+mode is off, or a "the user decides" verdict. 404/409 on a reply mean a person answered first.
 """
 from __future__ import annotations
 
@@ -39,6 +45,17 @@ STREAM_TIMEOUT_S = 45.0   # no event and no heartbeat for this long: reconnect (
 IDLE_EXIT_S = 60.0        # nothing left to look after (no opencode work agent in an orchestrated tab) for this long: exit
 HANDLED_KEEP = 2000       # request ids remembered, so a re-read of the pending list never decides one twice
 FAILED_SLACK_S = 5.0      # the same failure recorded from the stream may carry an earlier time (a clock that stepped back)
+START_WAIT_S = 5.0        # how long a new bridge has to record itself before it counts as not started
+STREAM_FAIL_ALERT = 3     # consecutive failed connections before the user is told
+REPLY_RETRY_S = 1.0
+PENDING_RETRY_S = 10.0    # after a reply that could not be sent: read the open requests again this much later
+PARENT_DEPTH = 10         # how far up a subagent's session is followed
+PARENT_TIMEOUT_S = 5.0    # read in the stream thread: keep it short
+VERSION_CHECK_S = 10.0    # while connected: how often to look for a newer hctrl on disk
+MSG_UNJUDGED = ("[hctrl 거절] hctrl이 이 요청을 판정하지 못해 실행하지 않았습니다. 같은 요청을 되풀이하지 말고 "
+                "결과 파일에 적은 뒤 다른 일을 계속하세요.")
+MSG_ACTION = ("[hctrl 거절] 무인으로 승인할 수 없는 요청입니다: {action}. 되풀이하지 말고 다른 방법으로 하거나 "
+              "결과 파일에 적고 다른 일을 계속하세요.")
 
 
 # ------------------------------------------------------------------- files
@@ -48,6 +65,16 @@ def _dir(project: Project) -> Path:
 
 def lock_path(project: Project) -> Path:
     return _dir(project) / "oc2-bridge.lock"
+
+
+def replaced_path(project: Project) -> Path:
+    """The version a bridge last started its own replacement for."""
+    return _dir(project) / "oc2-bridge.replaced"
+
+
+def alert_path(project: Project) -> Path:
+    """Present while the user has been told that the bridge does not start."""
+    return _dir(project) / "oc2-bridge.failed"
 
 
 def info_path(project: Project) -> Path:
@@ -80,7 +107,7 @@ def bridge_info(project: Project) -> dict | None:
 
 # ----------------------------------------------------------------- scope
 def work_agents(cfg) -> list:
-    """The opencode work agents of tabs that have an orchestrator: the only sessions the bridge answers for."""
+    """The opencode work agents of tabs that have an orchestrator: their questions and unattended approvals."""
     return [m for t in cfg.open_tabs if t.orchestrator is not None for m in t.agents if m.kind == "opencode"]
 
 
@@ -91,7 +118,7 @@ def orch_agents(cfg) -> list:
 
 
 def plain_agents(cfg) -> list:
-    """The opencode work agents of tabs without an orchestrator: recorded like the orchestrators, never answered."""
+    """The opencode work agents of tabs without an orchestrator: only dangerous or protected calls are judged."""
     return [m for t in cfg.open_tabs if t.orchestrator is None for m in t.agents if m.kind == "opencode"]
 
 
@@ -101,9 +128,10 @@ def wanted(project: Project, cfg) -> bool:
 
 
 def session_map(project: Project, cfg) -> dict[str, str]:
-    """{session id: agent name} of this project's opencode work agents (sessions.json, written when oc2 starts them)."""
+    """{session id: agent name} of every opencode work agent of this project (sessions.json, written when oc2 starts
+    them): the sessions whose requests are judged."""
     from .up import load_sessions
-    names = {m.name for m in work_agents(cfg)}
+    names = {m.name for m in [*work_agents(cfg), *plain_agents(cfg)]}
     return {rec["id"]: name for name, rec in load_sessions(project).items() if name in names}
 
 
@@ -121,11 +149,11 @@ def _clean_env() -> dict:
     return env
 
 
-def _spawn_bridge(project: Project) -> None:
+def _spawn_bridge(project: Project) -> subprocess.Popen:
     _dir(project).mkdir(parents=True, exist_ok=True, mode=0o700)
-    out = open(log_path(project), "ab")
-    subprocess.Popen([*self_cmd(), "--project", str(project.root), "_oc2-bridge"], stdin=subprocess.DEVNULL, stdout=out,
-                     stderr=out, start_new_session=True, env=_clean_env(), close_fds=True)
+    with open(log_path(project), "ab") as out:
+        return subprocess.Popen([*self_cmd(), "--project", str(project.root), "_oc2-bridge"], stdin=subprocess.DEVNULL,
+                                stdout=out, stderr=out, start_new_session=True, env=_clean_env(), close_fds=True)
 
 
 def installed_version() -> str:
@@ -134,9 +162,10 @@ def installed_version() -> str:
 
 
 def ensure_bridge(ctx, spawn=None, terminate=None) -> str:
-    """Make sure this project's bridge runs: "none" (nothing to look after), "running", or "started". Idempotent and cheap
-    (called at agent start, `hctrl auto on` and every watch round). A bridge of an older hctrl is replaced; the lock the
-    bridge holds for its whole life keeps a second one from staying up, so a race here is harmless."""
+    """Make sure this project's bridge runs: "none" (nothing to look after), "running", "started", or "failed" (it was
+    started but never came up). Idempotent and cheap (called at agent start, `hctrl auto on` and every watch round). A
+    bridge of an older hctrl is replaced; the lock the bridge holds for its whole life keeps a second one from staying up,
+    so a race here is harmless."""
     if not wanted(ctx.project, ctx.cfg):
         return "none"
     with file_lock(lock_path(ctx.project).with_suffix(".start")):
@@ -145,8 +174,44 @@ def ensure_bridge(ctx, spawn=None, terminate=None) -> str:
             if info.get("version") in (None, installed_version()):
                 return "running"
             (terminate or _terminate)(info)
-        (spawn or _spawn_bridge)(ctx.project)  # looked up now, so a test can replace it
+        proc = (spawn or _spawn_bridge)(ctx.project)  # looked up now, so a test can replace it
+        if proc is not None and not _came_up(ctx.project, proc):
+            return "failed"
     return "started"
+
+
+def _came_up(project: Project, proc) -> bool:
+    deadline = time.monotonic() + START_WAIT_S
+    while time.monotonic() < deadline:
+        if bridge_info(project) is not None:
+            return True
+        if proc.poll() not in (None, 0):  # 0: another bridge holds the lock and is about to record itself
+            break
+        time.sleep(0.05)
+    return bridge_info(project) is not None
+
+
+def ensure_or_alert(ctx) -> str | None:
+    """ensure_bridge for agent start and the watch round: None when fine, else why not. The user is told once per
+    outage: without a bridge an approval request of an opencode 2.x agent waits forever."""
+    try:
+        why = "bridge 프로세스가 올라오지 않았습니다" if ensure_bridge(ctx) == "failed" else None
+    except Exception as e:  # noqa: BLE001 - whatever it was, the caller goes on
+        why = str(e) or type(e).__name__
+    flag = alert_path(ctx.project)
+    try:
+        if why is None:
+            flag.unlink(missing_ok=True)
+        elif not flag.exists():
+            flag.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flag.write_text(why, encoding="utf-8")
+            log(ctx.project, f"bridge를 시작하지 못했습니다: {why}")
+            ctx.h.notify("hctrl: opencode 승인 bridge를 시작하지 못했습니다",
+                         f"{why}. 위험 명령 승인 요청에 답할 곳이 없어 agent가 멈출 수 있습니다. "
+                         f"로그: {log_path(ctx.project)}")
+    except Exception as e:  # noqa: BLE001 - a lost notice does not stop the caller
+        log(ctx.project, f"bridge 알림 실패: {e}")
+    return why
 
 
 def _terminate(info: dict) -> None:
@@ -174,6 +239,13 @@ class Bridge:
         self.handled: set[str] = set()
         self._order: deque[str] = deque()
         self.threads: list[threading.Thread] = []
+        self.judging: set[str] = set()    # permission requests being judged in a thread
+        self.cancelled: set[str] = set()  # of those, the ones a person answered meanwhile
+        self.connected = False            # the last connection attempt reached the event stream
+        self.failures = 0                 # consecutive failed connections of the event stream
+        self.unsent = False               # a request is still open because answering it failed
+        self.roots: dict[str, str] = {}   # session id -> the session it descends from (itself: not a subagent's)
+        self.replaced_by: str | None = None  # the newer hctrl this bridge ends for
 
     # ---- configuration (read fresh: the user edits config.yaml while this runs)
     def load(self):
@@ -215,21 +287,58 @@ class Bridge:
             self._record_turn_end(data.get("sessionID"), cfg)
 
     def _agent_of(self, props: dict, cfg) -> str | None:
+        """The agent whose session this is, or (permission requests of a subagent) descends from."""
         sid = props.get("sessionID")
-        return session_map(self.project, cfg).get(sid) if isinstance(sid, str) else None
+        if not isinstance(sid, str):
+            return None
+        ours = session_map(self.project, cfg)
+        if sid in ours:
+            return ours[sid]
+        if "action" not in props:  # a subagent's question stays with the user
+            return None
+        root = self._root(sid, ours)
+        return ours.get(root) if root else None
+
+    def _root(self, sid: str, ours: dict) -> str | None:
+        """The session `sid` descends from: the first of ours going up, else the top one. None when it cannot be read
+        now (nothing is remembered then, and the open requests are read again later)."""
+        chain, cur = [], sid
+        for _ in range(PARENT_DEPTH):
+            if cur in ours:
+                break
+            if cur in self.roots:
+                cur = self.roots[cur]
+                break
+            if self.svc is None:
+                return None
+            try:
+                res = self.svc.request("GET", f"/api/session/{cur}", timeout=PARENT_TIMEOUT_S)
+            except OcError as e:
+                if e.status != 404:
+                    log(self.project, f"세션 {cur} 조회 실패: {e}")
+                    self.unsent = True
+                return None
+            info = res.get("data", res) if isinstance(res, dict) else None
+            parent = info.get("parentID") if isinstance(info, dict) else None
+            chain.append(cur)
+            if not isinstance(parent, str) or not parent:
+                break
+            cur = parent
+        for child in chain:
+            self.roots[child] = cur
+        return cur
 
     def _request(self, kind: str, props: dict, directory: str | None, cfg) -> None:
         rid, name = props.get("id"), self._agent_of(props, cfg)
         if not isinstance(rid, str) or name is None:
             return  # another project's, the user's own, or an orchestrator's session: not ours to answer
-        if kind == "question" and (props.get("metadata") or {}).get("kind") != "question":
-            return
         m = cfg.member(name)
         tab = cfg.tab(m.tab) if m else None
-        from . import unattended as ua
-        mode = ua.effective_mode(self.ctx(cfg), tab) if tab else "off"
-        if mode == "off" or (kind == "permission" and mode != "approve"):
-            return  # the dialog stays on the screen (the same rule run_hook applies; saves a process)
+        if tab is None:
+            return
+        if kind == "question":
+            if (props.get("metadata") or {}).get("kind") != "question" or self._mode(cfg, tab) == "off":
+                return  # the dialog stays on the screen (the same rule run_hook applies; saves a process)
         with self._lock:
             if rid in self.handled:
                 return
@@ -237,11 +346,111 @@ class Bridge:
             self._order.append(rid)
             while len(self._order) > HANDLED_KEEP:
                 self.handled.discard(self._order.popleft())
+            if kind == "permission":
+                self.judging.add(rid)
         if directory is None:
             directory = (self.ctx(cfg).state.member(name) or {}).get("cwd")
-        t = threading.Thread(target=self._decide, args=(kind, props, directory, name), daemon=True)
+        if kind == "question":
+            t = threading.Thread(target=self._decide, args=(kind, props, directory, name), daemon=True)
+        else:  # in its own thread: git and the message read must not hold up the other sessions
+            t = threading.Thread(target=self._permission, args=(props, directory, name, cfg), daemon=True)
+        self.threads = [x for x in self.threads if x.is_alive()]
         self.threads.append(t)
         t.start()
+
+    def _mode(self, cfg, tab) -> str:
+        from . import unattended as ua
+        return ua.effective_mode(self.ctx(cfg), tab)
+
+    def _forget(self, rid: str) -> None:
+        """Left unanswered on purpose: judge it again when it is read again (the mode may have changed by then)."""
+        with self._lock:
+            self.handled.discard(rid)
+
+    # ---- the judgement of a permission request (§3.4.2)
+    def _permission(self, props: dict, directory: str | None, name: str, cfg) -> None:
+        rid, auto, res, tab = props["id"], True, None, None
+        try:
+            m = cfg.member(name)
+            tab = cfg.tab(m.tab)
+            auto = m.permission in ("auto", "bypass")
+            if m.permission != "ask":  # an ask agent's approvals are not ours to judge (§3.4.5)
+                res = self._judge(props, directory, name, cfg, tab, m, auto)
+        except Exception as e:  # noqa: BLE001 - never leave an auto agent waiting for an answer nobody gives
+            log(self.project, f"{name} permission {rid}: 판정 실패 {type(e).__name__}: {e}")
+            res = {"decision": "reject", "message": MSG_UNJUDGED} if auto else None
+        finally:
+            with self._lock:
+                self.judging.discard(rid)
+                cancelled = rid in self.cancelled
+                self.cancelled.discard(rid)
+        if cancelled:
+            return  # a person answered on screen first
+        if res is not None:
+            self._reply("permission", props, name, res)
+        elif tab is not None and tab.orchestrator is not None and self._mode(cfg, tab) == "approve":
+            self._decide("permission", props, directory, name)  # someone else decides: the unattended way
+        else:
+            self._forget(rid)
+
+    def _tool_input(self, props: dict) -> tuple[str | None, str | None]:
+        """(the whole command, workdir) of a shell request, from the tool call in its message (`resources` are split
+        per sub command and lose `cd`, §9.9). (None, None) when it cannot be read."""
+        src = props.get("source")
+        if self.svc is None or not isinstance(src, dict) or not src.get("messageID"):
+            return None, None
+        try:
+            res = self.svc.request("GET", f"/api/session/{props['sessionID']}/message/{src['messageID']}")
+        except OcError as e:
+            log(self.project, f"permission {props.get('id')} 메시지 조회 실패: {e}")
+            return None, None
+        msg = res.get("data", res) if isinstance(res, dict) else None
+        for part in (msg.get("content") if isinstance(msg, dict) else None) or []:
+            if isinstance(part, dict) and part.get("id") == src.get("id"):
+                given = (part.get("state") or {}).get("input")
+                if isinstance(given, dict) and isinstance(given.get("command"), str):
+                    workdir = given.get("workdir")
+                    return given["command"], workdir if isinstance(workdir, str) else None
+        return None, None
+
+    def _judge(self, props: dict, directory: str | None, name: str, cfg, tab, m, auto: bool) -> dict | None:
+        """The reply to send, or None: nothing refuses it and it is not ours to approve."""
+        from . import explicit, hold, safety
+        from .up import member_cwd
+        ctx = self.ctx(cfg)
+        action = props.get("action")
+        resources = [r for r in props.get("resources") or [] if isinstance(r, str) and r]
+        session_dir = directory or member_cwd(ctx, tab, m)
+        if action == "shell":
+            command, workdir = self._tool_input(props)
+            cwd = os.path.normpath(os.path.join(session_dir, os.path.expanduser(workdir or "."))) if command else None
+            scope = explicit.scope_for(ctx, tab, m, cwd, cwd_exact=cwd is not None)
+            texts = ([command] if command else []) + resources
+            if not texts:
+                raise ValueError("명령을 알 수 없습니다")
+        elif action in ("read", "edit") and resources:
+            command, cwd, texts = None, session_dir, resources
+            scope = explicit.scope_for(ctx, tab, m, cwd)
+        elif auto:
+            return {"decision": "reject", "message": MSG_ACTION.format(action=action)}
+        else:
+            return None
+        verdicts = [(safety.judge(t, scope) if action == "shell" else
+                     safety.judge_tool(action, {"file_path": t}, scope), t) for t in texts]
+        # the whole command's verdict first; among the parts a plain refusal before a hold (as within one command)
+        blocked = [x for x in verdicts if x[0].kind in (safety.REFUSE, safety.HOLD)]
+        if blocked and not (command and blocked[0][1] == command):
+            blocked.sort(key=lambda x: x[0].kind != safety.REFUSE)
+        with self._lock:
+            if props["id"] in self.cancelled:
+                return {}
+        verdict, text = blocked[0] if blocked else verdicts[0]
+        # an edit agent's session allows every other edit, so nobody else would be asked about one
+        if not (blocked or auto or (action == "edit" and (m.permission or "edit") == "edit")):
+            return None
+        message = explicit.conclude(ctx, tab, m, verdict, command or text, cwd or member_cwd(ctx, tab, m), scope,
+                                    cwd_exact=cwd is not None, shell=action == "shell")
+        return {"decision": "once"} if message is None else {"decision": "reject", "message": message}
 
     def _spawn_hook(self, name: str, payload: str) -> subprocess.Popen:
         cmd = [*self_cmd(), "--project", str(self.project.root), "_oc-hook", name]
@@ -272,6 +481,8 @@ class Bridge:
 
     def _cancel(self, rid) -> None:
         with self._lock:
+            if isinstance(rid, str) and rid in self.judging:
+                self.cancelled.add(rid)
             proc = self.inflight.pop(rid, None) if isinstance(rid, str) else None
         if proc is not None:
             try:
@@ -291,7 +502,13 @@ class Bridge:
                 body = {"decision": decision}
                 if decision == "reject" and res.get("message"):
                     body["message"] = res["message"]
-                svc.request("POST", f"/api/session/{sid}/permission/{rid}/reply", body)
+                try:
+                    svc.request("POST", f"/api/session/{sid}/permission/{rid}/reply", body)
+                except OcError as e:
+                    if e.status in (404, 409):
+                        raise
+                    self.sleep(REPLY_RETRY_S)
+                    svc.request("POST", f"/api/session/{sid}/permission/{rid}/reply", body)
             elif isinstance(res.get("answer"), dict):
                 svc.request("POST", f"/api/session/{sid}/form/{rid}/reply", {"answer": res["answer"]})
             elif res.get("cancel"):
@@ -304,6 +521,8 @@ class Bridge:
                 log(self.project, f"{name} {kind} {rid}: 사람이 먼저 처리했습니다 ({e.status})")
             else:
                 log(self.project, f"{name} {kind} {rid}: 응답 실패 {e}")
+                self._forget(rid)  # still open: read and answered again shortly
+                self.unsent = True
 
     def _record_llm(self, typ: str, data: dict, cfg) -> None:
         """What an LLM failure looked like (hctrl's auto-resume reads it through OpenCodeV2.llm_status)."""
@@ -401,6 +620,28 @@ class Bridge:
                 for item in (res.get("data") if isinstance(res, dict) else None) or []:
                     if isinstance(item, dict):
                         self._request(kind, item, None, cfg)
+        # a subagent's requests belong to a session we do not know: the list per folder has them
+        for directory in self._folders(cfg):
+            try:
+                res = svc.request("GET", "/api/permission/request", query={"location[directory]": directory})
+            except OcError:
+                continue
+            for item in (res.get("data") if isinstance(res, dict) else None) or []:
+                if isinstance(item, dict):
+                    self._request("permission", item, directory, cfg)
+
+    def _folders(self, cfg) -> list[str]:
+        """The folders our agents' sessions work in (a subagent's session is created in its parent's)."""
+        from .up import member_cwd
+        names = set(session_map(self.project, cfg).values())
+        if not names:
+            return []
+        ctx, out = self.ctx(cfg), []
+        for name in sorted(names):
+            m = cfg.member(name)
+            rec = ctx.state.member(name) or {}
+            out.append(rec.get("cwd") or member_cwd(ctx, cfg.tab(m.tab), m))
+        return list(dict.fromkeys(out))
 
     def stream(self, svc: Service, cfg) -> None:
         """Connect, handle what is open, then read events until the stream ends or goes quiet."""
@@ -415,11 +656,20 @@ class Bridge:
         except OSError as e:
             raise OcError(f"이벤트 스트림에 연결하지 못했습니다: {e}") from e
         with resp:
+            self.connected, self.failures = True, 0
             self.pending(svc, cfg)
             self.missed_failures(svc, cfg)
+            checked, retried = time.monotonic(), time.monotonic()
             for raw in resp:
                 if self.stop.is_set():
                     return
+                if self.unsent and time.monotonic() - retried >= PENDING_RETRY_S:
+                    retried, self.unsent = time.monotonic(), False
+                    self.pending(svc, self.load() or cfg)
+                if time.monotonic() - checked >= VERSION_CHECK_S:  # heartbeats keep this loop going
+                    checked = time.monotonic()
+                    if self._newer() is not None:
+                        return  # run() ends for the new version; the new bridge reads what is open
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"):
                     continue  # heartbeats (": heartbeat") and blank separators
@@ -444,22 +694,47 @@ class Bridge:
                 self.sleep(5.0)
                 continue
             idle_since = None
-            if installed_version() != own:
-                log(self.project, f"hctrl가 {own} → {installed_version()}로 바뀌어 새 버전으로 교체되도록 끝냅니다")
+            installed = self._newer()
+            if installed is not None:
+                log(self.project, f"hctrl가 {own} → {installed}로 바뀌어 새 버전으로 교체합니다")
+                self.replaced_by = installed
                 return
             rec = oc2.read_service()
             if rec is None:
+                self._stream_failed(cfg)
                 self.sleep(min(backoff, 30.0))
                 backoff = min(backoff * 2, 30.0)
                 continue
             self.svc = Service(rec["url"], rec.get("password"))
+            self.connected = False
             try:
                 self.stream(self.svc, cfg)
                 backoff = 1.0
             except (OcError, OSError) as e:
                 log(self.project, f"스트림 끊김: {e}")
+                if not self.connected:
+                    self._stream_failed(cfg)
                 self.sleep(min(backoff, 30.0))
                 backoff = min(backoff * 2, 30.0)
+
+    def _newer(self) -> str | None:
+        """The hctrl version on disk when this bridge should make way for it."""
+        installed = installed_version()
+        if installed == _own_version():
+            return None
+        tried = read_json(replaced_path(self.project))
+        # a replacement for this very version already ran and still sees it as newer: keep answering, do not loop
+        return None if isinstance(tried, dict) and tried.get("to") == installed else installed
+
+    def _stream_failed(self, cfg) -> None:
+        self.failures += 1
+        if self.failures != STREAM_FAIL_ALERT:
+            return  # once per outage: a connection resets the count
+        try:
+            self.ctx(cfg).h.notify("hctrl: opencode 서비스에 연결하지 못합니다. 위험 명령 승인이 멈출 수 있습니다",
+                                   f"{self.project.name} · 로그: {log_path(self.project)}")
+        except Exception as e:  # noqa: BLE001
+            log(self.project, f"연결 실패 알림 실패: {e}")
 
 
 def _own_version() -> str:
@@ -497,4 +772,11 @@ def run_bridge(project: Project) -> int:
         except OSError:
             pass
         log(project, "bridge 끝")
+    if bridge.replaced_by is not None:
+        lockf.close()  # the lock must be free before the new one tries it
+        try:
+            write_json(replaced_path(project), {"to": bridge.replaced_by, "at": time.time()})
+            _spawn_bridge(project)
+        except OSError as e:
+            log(project, f"새 bridge를 띄우지 못했습니다: {e}")
     return 0

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from . import roles as roles_mod
+from . import explicit, hold, roles as roles_mod
 from . import loopgen, progress
 from .config import (DEFAULT_AGENT_NAMES, DEFAULT_ROLES, DEFAULT_SHELL_NAME, DEFAULT_TAB_BASE, agents_cache_path, check_data, check_file,
                      load_yaml, orch_name, parse_agent_list, parse_yaml)
@@ -930,6 +930,7 @@ class UIServer:
         cfg, _ = check_file(project.config_path, which=self.which)
         if cfg is None:
             return
+        explicit.write_deploy_commands(project, cfg.deploy_commands)
         for t in cfg.tabs:
             if t.orchestrator is not None and not t.closed:
                 ua.sync_baseline(SimpleNamespace(project=project), t)
@@ -1080,6 +1081,7 @@ class UIServer:
                         "status": (live.get(m.name) or ("창 있음" if st.member(m.name) else None)) if m.is_agent
                         else ("창 있음" if st.member(m.name) else None)} for m in t.members]
             tabs[t.name] = {"closed": t.closed, "open": any(st.member(m.name) for m in t.members),
+                            "holds": len(hold.items(project, t.name, hold.UNRESOLVED)),
                             "auto": self.auto_data(project, cfg, st, t) if t.orchestrator is not None and not t.closed else None,
                             "worktree": (st["worktrees"].get(t.name) or {}).get("branch"),
                             "sessions": sorted(n for n in sessions if n in {m.name for m in t.members}),

@@ -184,6 +184,8 @@ def run_init(project: Project, ask: Ask = input, add_tab: str | None = None, whi
             break
     while True:
         data = build_config(session, tabs, flows)
+        if add_tab is not None and existing.get("deploy_commands"):
+            data["deploy_commands"] = existing["deploy_commands"]
         kw = {"which": which} if which else {}
         cfg, issues = check_data(data, root=project.root, **kw)
         write_config(project, data)

@@ -18,7 +18,7 @@ from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status,
 from .project import Project
 from .selfcmd import self_cmd
 from .state import LockBusy, State, acquire, proc_start, read_json, release, same_process_alive, write_json
-from . import llmwait, review, snapshot
+from . import explicit, llmwait, review, snapshot
 from . import loop as loops
 from . import unattended as ua
 
@@ -450,7 +450,9 @@ class Runner:
         save_run(self.project, self.rec)
 
     def _notify(self, title: str, body: str) -> None:
-        self.h.notify(f"hctrl {self.rec['id']}: {title}", body)
+        from . import hold
+        note = hold.note(self.project, run_id=self.rec["id"])  # held work of this run is easy to miss otherwise
+        self.h.notify(f"hctrl {self.rec['id']}: {title}", f"{body}\n{note}" if note else body)
 
     def _lock(self, name: str) -> None:
         acquire(self.project, name, self.rec["id"])
@@ -723,8 +725,11 @@ class Runner:
             text = self._text(step["prompt"], out, prev)
             parts = [text, "", f"[hctrl] 작업이 끝나면 결과 요약을 이 파일에 쓰세요: {out}"]
             pb = pending_brief_path(self.ctx, name)
+            slash = text.lstrip().startswith("/")  # a slash command must stay first, or it is not one
             if pb:
                 parts.insert(0, f"[hctrl] 먼저 {pb} 파일을 읽고 그 역할과 규칙을 따르세요.")
+            elif not slash:
+                parts.insert(0, "[hctrl] 지시:")  # not the user's typing (explicit.py)
             if self._prev_line(step, prev):
                 parts.append(f"[hctrl] 이전 단계 결과: {prev} — {SAFETY_NOTE}")
             if last_error:
@@ -737,6 +742,8 @@ class Runner:
                 ua.audit(self.project, "stuck_start", {"agent": name, "tab": tab.name if tab else "?"},
                          kind=unstick[0], reason=unstick[1][:200])
             self._prev = prev  # for the first instruction of a new conversation (_ctx_restart)
+            if slash and not pb:
+                explicit.record_sent(self.project, name, "\n".join(parts))
             blocked, err = self._prompt(name, "\n".join(parts), out, timeout_ms, step=step, typed=unstick is not None)
             if pb and (err is None or err[0] == "timeout"):
                 clear_pending_brief(self.ctx, name)
@@ -2446,6 +2453,10 @@ def write_summary(project: Project, rec: dict) -> None:
         outs = [s["out"] for s in rec["steps"] if s.get("out") and Path(s["out"]).exists()]
         lines += ["", f"- 마지막 결과: {outs[-1] if outs else '없음'}", f"- 마지막 실패 결과: {rec.get('feedback') or '없음'}"]
         lines += [f"- {o['round']}회차 의견 ({o['by']}): {o['file']}" for o in rec.get("opinions") or []]
+        from . import hold
+        note = hold.note(project, run_id=rec["id"])
+        if note:
+            lines.append(f"- {note}")
         (run_dir(project, rec["id"]) / "summary.md").write_text("\n".join(lines) + "\n")
     except Exception as e:  # noqa: BLE001 - the run's result must not depend on this file
         print(f"[hctrl] summary.md를 쓰지 못했습니다: {e}", file=sys.stderr)

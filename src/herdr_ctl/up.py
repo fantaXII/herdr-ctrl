@@ -69,9 +69,17 @@ def fingerprint(project: Project, m: Member) -> dict:
         ad = adapter_for(project)
         if ad is not None and ad.uses_plugin:  # 2.x has no plugin: the bridge needs no restart of the agent
             fp["oc"] = ADAPTER_VERSION  # hctrl's plugin (opencode with an adapter); absent otherwise
+        elif ad is not None and m.type == "agent":
+            # 2.x session rules (1: ask for dangerous calls; a restart PATCHes them in). The user's deploy commands are
+            # part of the rules.
+            fp["ocperm"] = [1, *m.deploy]
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
+    if m.is_agent and m.kind == "claude":
+        from .unattended import PRE_VERSION, pre_wanted
+        if pre_wanted(m):
+            fp["pre"] = PRE_VERSION  # the PreToolUse hook (absent in older state: one restart)
     if m.type == "orch" and m.kind == "claude":
         fp["auto"] = 4  # the `hctrl auto on` ask rules (4: one prefix, no --project form; 3 had --project * rules, 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
     if m.type == "orch" and m.kind == "opencode":
@@ -530,18 +538,18 @@ def _prepare_session_v2(ctx: Ctx, m: Member, brief: Path, resume: str | None) ->
         warn(f"brief가 {oc2.BRIEF_MAX_BYTES}바이트를 넘어 파일로 두고 읽으라고 지시합니다: {path}")
         text = f"[hctrl] 역할과 규칙이 길어 파일에 있습니다. 먼저 이 파일을 읽고 그대로 따르세요: {path}"
     if resume:
-        oc2.sync_session(svc, resume, m, text, warn)
+        oc2.sync_session(svc, resume, m, text, warn, ctx=ctx)
         sid = resume
     else:
         rec = ctx.state.member(m.name) or {}
         directory = rec.get("cwd") or member_cwd(ctx, ctx.cfg.tab(m.tab), m)
-        sid = oc2.create_session(svc, m, directory, f"hctrl {m.name}", text, warn)
+        sid = oc2.create_session(svc, m, directory, f"hctrl {m.name}", text, warn, ctx=ctx)
     update_sessions(ctx.project, lambda r: r.update({m.name: {"agent": "opencode", "id": sid, "at": time.time()}}))
-    try:  # unattended mode: the bridge answers this agent's requests (idempotent; none when there is nothing to look after)
-        from .oc2bridge import ensure_bridge
-        ensure_bridge(ctx)
-    except Exception as e:  # noqa: BLE001 - the agent starts either way; the watch round tries again
-        warn(f"무인 모드 bridge를 시작하지 못했습니다: {e}")
+    # the bridge answers this agent's requests, with or without hctrl watch (idempotent); the agent starts either way
+    from .oc2bridge import ensure_or_alert
+    why = ensure_or_alert(ctx)
+    if why is not None:
+        warn(f"승인 bridge를 시작하지 못했습니다: {why}")
     return sid
 
 
@@ -740,9 +748,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         armed = False
     else:
         armed = arm_pane_shell(ctx, m, pane_id, sealed)
-    from .unattended import hook_settings, orch_settings, plugin_dir
+    from .unattended import build_claude_settings, plugin_dir
     tab = ctx.cfg.tab(m.tab)
-    settings = (hook_settings(ctx, tab, m) or orch_settings(ctx, tab, m)) if tab else None
+    settings = build_claude_settings(ctx, tab, m) if tab else None
     sl_line = None
     if m.kind in ("claude", "agy") and m.type in ("agent", "orch"):  # the statusLine wrapper: how a 5-hour / weekly limit is learned
         from . import statusline
@@ -987,6 +995,9 @@ def up(ctx: Ctx, tab: str | None = None, start_watch: bool = True, resume: bool 
             pass
     wid = ensure_workspace(ctx)
     ensure_control(ctx, wid, start_watch)
+    from . import explicit
+    explicit.since(ctx.project)  # from here on every hctrl prompt carries its mark
+    explicit.write_deploy_commands(ctx.project, ctx.cfg.deploy_commands)
     from .unattended import sync_baseline
     for t in tabs:
         _note_sync(report, t, sync_baseline(ctx, t))  # config's start mode/policy -> runtime file (`hctrl up` is user-only)
@@ -1581,6 +1592,10 @@ def status(ctx: Ctx, tab: str | None = None) -> list[str]:
     tabs = [ctx.cfg.tab(tab)] if tab else ctx.cfg.tabs
     if tab and tabs[0] is None:
         raise KeyError(f"탭 '{tab}'이 설정에 없습니다")
+    from . import hold
+    held = hold.note(ctx.project, tabs[0].name if tab else None)
+    if held:
+        lines.append(held)
     for t in tabs:
         if t.closed:
             lines.append(f"[{t.name}] 종료됨 (다시 시작: hctrl tab reopen {t.name})")

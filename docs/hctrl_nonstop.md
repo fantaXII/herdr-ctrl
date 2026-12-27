@@ -26,7 +26,7 @@
 
 **핵심 구조 (확정(설계))**: 보류 대상 일과 보호 대상은 CLI의 `deny` 규칙에 맡기지 않고 **hctrl이 요청을 직접 받아 판단**한다. `deny`만 쓰면 hctrl이 거절을 몰라 보류 목록에 못 적고 안내 문구도 못 붙인다(opencode는 `deny`의 문구를 바꿀 수 없다, §9.3). 받는 방법은 CLI마다 다르다. opencode 2.x는 `* allow` 뒤에 거친 패턴의 `ask` 규칙을 두고 bridge가 받아 판정한다. claude는 `PreToolUse` 훅이 받는다. agy는 시험 전이라 지금 설정 그대로 둔다. 판정은 공통 모듈(`safety.py`) 하나가 한다(§3.4.1). `permissions.deny`는 늘 보류하는 명령(강제 push, `reset --hard`)에만 보조로 쓸 수 있고 1차 구현에서는 쓰지 않는다.
 
-**실측(§9)이 설계에 준 영향**: ① claude `PreToolUse` 훅은 auto에서 불리고 거절 문구가 모델에 전달되지만, 훅이 죽거나 시간 초과·잘못된 출력이면 **명령이 그대로 실행된다**(exit 2만 막는다). 그래서 CLI 훅 timeout보다 짧은 자체 제한 시간을 가진 독립 사전 필터가 필요하다(§3.4.3). ② opencode 2.x는 `ask`가 `permission.asked`로 오고 reject+message가 모델에 전달된다(작업 agent·orchestrator 세션 모두). 응답자가 없으면 요청이 쌓인 채 멈추고, 규칙 글롭은 `git -C`, `bash -c` 같은 변형을 놓친다. 그래서 패턴은 거칠게 두고 bridge가 명령을 직접 해석한다(§3.4.2). ③ claude는 읽기 허용 규칙을 더하면 오히려 `git diff --output=f`, `sort -o`, `sed w`가 열린다. ④ agy는 계정 한도·신뢰 창 때문에 문서만 읽었다.
+**실측(§9)이 설계에 준 영향**: ① claude `PreToolUse` 훅은 auto에서 불리고 거절 문구가 모델에 전달되지만, 훅이 죽거나 시간 초과·잘못된 출력이면 **명령이 그대로 실행된다**(exit 2만 막는다). 그래서 CLI 훅 timeout보다 짧은 자체 제한 시간을 가진 독립 사전 필터가 필요하다(§3.4.3). ② opencode 2.x는 `ask`가 `permission.asked`로 오고 reject+message가 모델에 전달된다(작업 agent·orchestrator 세션 모두). 응답자가 없으면 요청이 쌓인 채 멈추고, 규칙 글롭은 `git -C`, `bash -c` 같은 변형을 놓친다. 그래서 패턴은 거칠게 두고 bridge가 명령을 직접 해석한다(§3.4.2). ③ claude는 읽기 허용 규칙을 더하면 오히려 `git diff --output=f`, `sort -o`, `sed w`가 열린다. ④ agy는 계정 한도·신뢰 창 때문에 문서만 읽었다. ⑤ R1-0 추가 실측(§9.9)은 설계를 뒤집지 않았다: claude 훅은 `acceptEdits`·`bypass`에서도 동작하고, opencode bridge는 원래 명령 전문과 `workdir`를 읽을 수 있으며, 훅 래퍼는 `sh` 한 줄로 정해졌다.
 
 **릴리스 세 개 (§6)**: R1 = 위험 명령·보호 거절 + 보류 목록 + push 명시 판단 + bridge 수명·알림(한 릴리스: 거절만 먼저 내면 사용자가 명시한 push까지 보류된다). R2 = opencode 2.x 읽기 허용 + readonly orchestrator 거절 + 인수인계 예외. R3 = 새 탭 작업 agent `auto` 기본값. R1이 R3보다 먼저 나가야 한다(auto를 먼저 켜면 위험 명령이 거를 곳 없이 실행된다).
 
@@ -41,6 +41,8 @@
 ---
 
 ## 2. 현재 상태 (코드 근거)
+
+이 절과 요약 표의 "지금"은 **R1 구현 전** 코드 기준이다(줄 번호 포함).
 
 | 항목 | 지금 | 근거 |
 |---|---|---|
@@ -133,6 +135,8 @@
 
 **opencode 2.x** (readonly orchestrator에 R2에서 넣는다): 접두 글롭 허용 규칙만 두면 리다이렉션·`--output`·`--ext-diff`·`find -exec/-delete/-fprint`·`sort -o`·`sed w/-i`·`cat .env`가 샌다. 그래서 허용 규칙 **뒤에** 제외 ask 규칙을 둔다(시험한 형태가 모두 막혔다, §9.4): `*>*`, `*--output*`, `*--ext-diff*`, `*-exec*`, `*-ok*`, `*-delete*`, `*-fprint*`, `*-fls*`, `sort *-o*`, `sort *--output*`, `sed *`(허용 목록에 없으므로 ask), `*.env*`, `tail *-f*`, `tail *-F*`, `*--pre*`, `*--textconv*`. `$( )`·백틱·`;`·`&&`·`|`·줄바꿈은 opencode가 하위 명령으로 나눠 각각 판정하므로 새지 않는다. `git -C`, `git -c`는 접두 규칙에 걸리지 않아 ask가 된다.
 
+`env`·`FOO=1`·`./cat`처럼 경로로 부른 것·`bash -c`·`xargs`로 감싼 것은 읽기 전용으로 보지 않는다. 위험 후보에는 `find -exec`와 `.claude`도 넣는다(`safety.CANDIDATES`가 원본이다).
+
 **제외 규칙의 부작용과 bridge 해석 (확정(설계))**: 제외 패턴은 거칠어서 흔한 읽기까지 걸린다. `*>*`는 `2>/dev/null`, `2>&1`을, `*.env*`는 `.env.example`을, `sed`는 읽기 전용 `sed -n 1,5p`까지 묻게 한다(패턴 모양에서 알 수 있는 것이고 이 경우들을 직접 시험하지는 않았다). 사용자는 범위를 넓게 원하므로, 제외 규칙은 "bridge로 보내는 거친 걸름망"이고 **정밀 판정은 bridge가 한다**: 제외 패턴이나 허용 목록에 걸리지 않아 온 요청의 `resources`를 `safety.py`가 해석해, 모두 읽기 전용이면(쓰기 대상이 `/dev/null`·fd 복제뿐, `sed`가 `-i`·`w`·`W`·`e` 없이 출력만, `.env.example` 등) `once`, 하나라도 아니면 거절+안내로 답한다. 이 해석 경로(R1의 bridge)가 없는 채로 읽기 허용만 내보내면 무해한 명령이 승인 창으로 남으므로, 읽기 허용은 R1 뒤(R2)에 낸다.
 
 ### 3.4 거절 경로: hctrl이 요청을 받아 판단한다 (**확정(설계)**)
@@ -152,7 +156,7 @@
 
 새 모듈 `safety.py`가 CLI와 무관한 판정을 한다. 입력: 도구 이름(`Bash`, `Read`, `Edit`, …), 명령 문자열 또는 경로, `cwd`, agent·탭, 호출 경로(opencode bridge, claude 훅). 출력(`Verdict`): `allow`(무해), `refuse`(단순 거절 + 안내 문구 + 감사 기록), `hold`(거절 + 보류 목록 + 안내), `pass`(이 모듈이 판단하지 않음: 기존 경로에 맡김).
 
-**명령 해석 (R1-1)**: 셸 명령 문자열을 `;`, `&&`, `||`, `|`, 줄바꿈, `$( )`, 백틱, 괄호로 하위 명령으로 나누고, 각각에서 환경 변수 접두(`FOO=1`), 감싸는 명령(`env`, `command`, `sudo`, `time`, `nice`, `nohup`), 명령 경로(`/usr/bin/git` → `git`), `git`의 앞 옵션(`-C x`, `-c k=v`), 따옴표·공백 변형을 벗겨 argv를 만든다. `bash -c "…"`, `sh -c '…'`는 안쪽 문자열을 같은 규칙으로 다시 해석한다(깊이 제한). 리다이렉션 대상은 따로 뽑는다. 해석하지 못하는 것(따옴표가 안 닫힘, 명령 이름이 변수·치환으로 만들어짐, `eval`, 한도 초과)은 `unknown`이고, 원문에 위험 후보 단어(`push`, `reset`, `rm` …)가 있으면 `hold`(모를 때는 보류), 없으면 `pass`다. opencode 규칙 글롭이 놓치는 변형(`git -C x push`, `git 'push'`, 공백 둘, `bash -c`, `FOO=1 git push`, `/usr/bin/git push`, §9.3)을 이 해석이 잡는다. 변수로 만든 `p=push; git $p`와 `echo … | base64 -d | sh`는 해석할 수 없고(§5) 거친 패턴으로도 일부만 잡힌다.
+**명령 해석 (R1-1)**: 셸 명령 문자열을 `;`, `&&`, `||`, `|`, 줄바꿈, `$( )`, 백틱, 괄호로 하위 명령으로 나누고, 각각에서 환경 변수 접두(`FOO=1`), 감싸는 명령(`env`, `command`, `sudo`, `time`, `nice`, `nohup`), 명령 경로(`/usr/bin/git` → `git`), `git`의 앞 옵션(`-C x`, `-c k=v`), 따옴표·공백 변형을 벗겨 argv를 만든다. `bash -c "…"`, `sh -c '…'`는 안쪽 문자열을 같은 규칙으로 다시 해석한다(깊이 제한). 리다이렉션 대상은 따로 뽑는다. 해석하지 못하는 것(따옴표가 안 닫힘, 명령 이름이 변수·치환으로 만들어짐, `eval`, 한도 초과)은 `unknown`이고, **해석하지 못한 부분**(과 명령 안의 변수 대입 값)에 위험 후보가 **단어로** 있으면 `hold`(모를 때는 보류), 없으면 `pass`(거친 패턴에 걸렸으면 `allow`)다. `tests/test_branch.py`, `herdr-ctrl/…`처럼 경로 조각에 든 글자는 단어가 아니다(`.env`·설정 경로는 경로 그대로 본다). 명령 이름이 변수로 시작해도 마지막 경로 조각이 글자 그대로면(`$VENV/bin/python`) 그 이름으로 판정한다. opencode 규칙 글롭이 놓치는 변형(`git -C x push`, `git 'push'`, 공백 둘, `bash -c`, `FOO=1 git push`, `/usr/bin/git push`, §9.3)을 이 해석이 잡는다. 변수로 만든 `p=push; git $p`와 `echo … | base64 -d | sh`는 해석할 수 없고(§5) 거친 패턴으로도 일부만 잡힌다.
 
 **판정 우선순위 (M3)**: ① 보호(`.env`, 설정·상태 수정, `herdr`) → `refuse` ② 보류·push·배포 판정 → `hold` 또는 `allow` ③ 그 밖 → `pass`(기존 무인 판단: claude `PermissionRequest` 훅의 `policy_escalation`, opencode `_oc-hook`). 무인 모드 `approve`에서도 같다(새 규칙이 기존 승인 창 에스컬레이션보다 먼저). `unattended_policy.deny`(정책 deny 목록, 부분 문자열 일치)에만 걸리고 새 규칙에는 걸리지 않는 것은 지금 동작을 유지한다(`approve`에서 사용자에게 올림). 정책 deny 목록과 새 규칙(보류 대상·push·배포)에 **둘 다** 걸리면 보류로 기록하고, 사용자가 요청에서 push를 명시했어도 deny 목록이 이긴다(정책 deny는 사용자가 config에 직접 넣은 것이라 명시보다 앞선다). 이를 위해 새 경로는 모드와 상관없이 `unattended.runtime_policy(ctx, tab)`의 deny 목록을 읽는다(모드 `off`나 orchestrator 없는 탭은 `policy_snapshot(tab)`).
 
@@ -160,7 +164,7 @@
 
 #### 3.4.2 opencode 2.x: bridge (R1)
 
-**규칙 (작업 agent)**: `auto`/`bypass`: `* allow` + `PROTECTED_DEFAULTS` 뒤에 위험 후보 패턴의 `shell … ask`(`*push*`, `*reset*`, `*clean*`, `*restore*`, `*checkout*`, `*stash*`, `*branch*`, `*rm *`, `*unlink*`, `*shred*`, `*truncate*`, `*rmdir*`, `*switch*`, `*worktree*`, `*-delete*`, `*herdr*`, `*.env*`, 배포 명령별 `*단어*단어*`), 설정·상태 `edit … ask`(`*.herdr-flow/config.yaml`, `*.claude/settings*`, `*herdr_ctl/*`, `<secure_dir>/*`). `edit`: 이미 `shell * ask`라 별도 패턴이 필요 없다. `ask`: 바꾸지 않는다. 패턴은 거칠게 둔다: 정확한 접두 패턴 `git push *`는 `git -C`, `bash -c`, `FOO=1` 등을 놓쳤고 `*push*`는 변수로 만든 형태 외에는 모두 잡았다(§9.3).
+**규칙 (작업 agent)**: `edit`: 설정·상태 `edit … ask`(아래 `auto`의 것과 같음. §3.4.7은 적용 대상 모든 작업 agent의 규칙이고 bridge가 바로 거절하므로 멈추지 않는다). `auto`/`bypass`: `* allow` + `PROTECTED_DEFAULTS` 뒤에 위험 후보 패턴의 `shell … ask`(`*push*`, `*reset*`, `*clean*`, `*restore*`, `*checkout*`, `*stash*`, `*branch*`, `*rm *`, `*unlink*`, `*shred*`, `*truncate*`, `*rmdir*`, `*switch*`, `*worktree*`, `*-delete*`, `*herdr*`, `*.env*`, 배포 명령별 `*단어*단어*`), 설정·상태 `edit … ask`(`*.herdr-flow/config.yaml`, `*.claude/settings*`, `*herdr_ctl/*`, `<secure_dir>/*`). `edit`: 이미 `shell * ask`라 별도 패턴이 필요 없다. `ask`: 바꾸지 않는다. 패턴은 거칠게 둔다: 정확한 접두 패턴 `git push *`는 `git -C`, `bash -c`, `FOO=1` 등을 놓쳤고 `*push*`는 변수로 만든 형태 외에는 모두 잡았다(§9.3).
 
 **bridge가 요청을 처리하는 방법 (B2)**: `permission.asked`가 오면 bridge 프로세스 **안에서** 직접 판정한다(요청마다 새 Python을 띄우지 않는다). 기존 무인 판단(`_oc-hook` 하위 프로세스)은 아래 3번의 경우에만 쓴다.
 1. `resources`(복합 명령은 하위 명령별로 여러 개)를 **전부** 판정한다. 하나라도 `refuse`/`hold`면 전체를 reject(+message, hold면 기록), 모두 무해할 때만 `once`. (지금 `ocadapter.OpenCodeV2.to_common`은 `resources`가 둘 이상이면 `None`을 돌려주므로, 이 경로는 `to_common`을 거치지 않고 새 함수가 `props`를 직접 읽는다. 기존 무인 판단 경로는 그대로 둔다.)
@@ -168,27 +172,59 @@
 3. `pass`인 요청: 모드 `off`·`questions`면 답하지 않고 둔다(지금과 같음). `approve`면 기존 `_oc-hook` 하위 프로세스에 맡긴다. 이 경로는 orchestrator가 있는 탭의 작업 agent에만 해당한다(기존 범위).
 4. 모드(`off`/`questions`/`approve`)와 상관없이 1~2가 동작한다. orchestrator 없는 탭의 작업 agent(`plain_agents`)도 포함한다.
 
-**코드 변경 범위**: `oc2bridge`: `_request`의 무시 조건(`mode == "off"` 또는 permission인데 `mode != "approve"`)을 안전 판정 뒤로 옮긴다. 요청을 받을 세션 목록을 오직 `work_agents`에서 **모든 opencode 작업 agent**로 넓히고(`_agent_of`, `session_map`), **`pending()`**(재연결 때 열린 요청 회수)과 `wanted()`·`run()`의 idle 종료 조건이 같은 목록을 보게 한다(orchestrator 세션은 R2). 끝난 스레드를 `self.threads`에서 지운다. `oc2.permissions_for`는 새 규칙을 만들고, 새 규칙을 쓰려면 `directory`·인수인계 경로(R2)·`secure_dir` 경로를 알아야 하므로 시그니처를 `permissions_for(m, ctx=None, directory=None)` 형태로 넓히고(`create_session`·`sync_session`·`up.py` 호출부(533행 부근, 520~545행)를 같이 고친다), `up.fingerprint`에 opencode 2.x 작업 agent·orchestrator의 새 키(`ocperm`)를 둬 기존 세션이 한 번 갱신되게 한다(`PATCH`가 규칙을 실제로 교체하는지는 R1-0에서 확인한다, §8).
+**구현에서 정한 것 (R1-4·R1-6)**
+- `auto`/`bypass` 작업 agent의 `pass`는 모드와 상관없이 `once`로 답한다. 거친 glob(`*rm *` → `echo confirm x`)에만 걸린 요청을 두면 답할 사람이 없어 멈추고, 이 세션은 원래 전부 실행하던 세션이다. 3번(`_oc-hook`)은 `ask`/`edit`/`readonly` agent에만 해당한다.
+- `ask` agent는 새 판정을 하지 않는다(§3.4.5). 기존 경로(화면, 무인 `approve`면 `_oc-hook`)만 탄다.
+- `edit`/`readonly` agent는 `refuse`/`hold`만 답하고 `allow`도 대신 승인하지 않는다(권한이 넓어지므로). 예외: `edit` agent의 `edit` 요청은 거절이 아니면 `once`다. 세션이 `edit * allow`라 보호 패턴에만 걸린 것(`*herdr_ctl/*`)을 물을 사람이 없다.
+- 하위 세션(subagent, §9.10)은 부모 규칙을 물려받는다. bridge는 `parentID`를 따라 올라가 우리 작업 agent의 세션이면 그 agent로 판정하고(부모 관계는 캐시), 연결할 때는 폴더별 `GET /api/permission/request`로 열린 요청을 회수한다. 하위 세션의 질문(question)은 지금처럼 화면에 남는다.
+- 응답을 못 보낸 요청(1회 재시도 포함)이 있으면 연결이 살아 있어도 약 10초 뒤 열린 요청을 다시 읽는다. 보류는 같은 항목의 `count`만 늘고 알림은 다시 가지 않는다.
+- `permissions_for(m, ctx=None)`: `directory`는 R2에서 필요할 때 넣는다. `ocperm`은 2.x 작업 agent에만 두며 사용자 `deploy_commands`를 함께 넣어, 바뀌면 재시작 대상이 된다. orchestrator 키는 규칙이 바뀌는 R2에서 둔다.
+- 버전 교체는 연결이 살아 있는 동안에도 약 10초마다 확인한다(스트림이 안 끊기면 `run()`이 끝나지 않는다). 같은 버전으로 이미 교체했는데 또 새 버전이 보이면 교체하지 않고 계속 답한다(반복 방지).
+- 끝까지 확인: `scripts/e2e_oc2_bridge.py <opencode2 경로>` (가짜 LLM `scripts/fake_tool_llm.py`).
 
-**작업 폴더와 원래 명령 (opencode, R1-0에서 확인)**: opencode는 복합 명령을 하위 명령으로 나눠 `resources`에 넣고 `cd`는 뺀다(`cd sub && rm a.txt` → `["rm a.txt"]`, §9.3). 그대로 판정하면 엉뚱한 폴더의 `a.txt`로 판정해 허용할 수 있다. bridge가 요청의 `metadata`나 세션 메시지의 도구 호출(`shell` 도구의 명령 전문과 `workdir` 인자)에서 **원래 명령 전문과 작업 폴더**를 읽을 수 있는지를 R1-0에서 확인한다(§8 B 8). 읽을 수 있으면 그 전문·workdir로 판정한다(명령 안의 `cd`는 §3.4.6의 확정 불가 규칙). **확인 전이거나 읽지 못하면**: 상대 경로 대상의 `rm`·`unlink`·`shred`·`truncate`·`git rm`·`git restore`·`git checkout --`는 **단순 거절**하고 "절대 경로로 다시 실행하세요"라고 안내한다. 대상이 모두 절대 경로이거나 경로 대상이 없는 명령(`git push`, `git reset --hard`)은 영향이 없다. push·보류 기록의 `cwd`도 같은 문제가 있다: workdir를 읽었으면 그 값, 못 읽었으면 agent의 작업 폴더(`up.member_cwd`)를 쓰고 항목에 `cwd_exact: false`로 표시한다(§3.5).
+**코드 변경 범위**: `oc2bridge`: `_request`의 무시 조건(`mode == "off"` 또는 permission인데 `mode != "approve"`)을 안전 판정 뒤로 옮긴다. 요청을 받을 세션 목록을 오직 `work_agents`에서 **모든 opencode 작업 agent**로 넓히고(`_agent_of`, `session_map`), **`pending()`**(재연결 때 열린 요청 회수)과 `wanted()`·`run()`의 idle 종료 조건이 같은 목록을 보게 한다(orchestrator 세션은 R2). 끝난 스레드를 `self.threads`에서 지운다. `oc2.permissions_for`는 새 규칙을 만들고, 새 규칙을 쓰려면 `directory`·인수인계 경로(R2)·`secure_dir` 경로를 알아야 하므로 시그니처를 `permissions_for(m, ctx=None, directory=None)` 형태로 넓히고(`create_session`·`sync_session`·`up.py` 호출부(533행 부근, 520~545행)를 같이 고친다), `up.fingerprint`에 opencode 2.x 작업 agent·orchestrator의 새 키(`ocperm`)를 둬 기존 세션이 한 번 갱신되게 한다(`PATCH`는 규칙 목록을 통째로 교체하고 같은 세션의 다음 호출부터 적용된다, §9.9. 그러므로 새 세션은 필요 없고 `hctrl changes`의 재시작이 `PATCH`한다).
 
-**bridge 수명 (M3, R1-6)**: ① hctrl 버전이 바뀌어 `Bridge.run()`이 끝날 때, `run_bridge`가 lock을 놓은 **뒤** 새 bridge(`_spawn_bridge`)를 직접 띄운다(watch가 없어도 공백이 없다). ② 이벤트 스트림 연결이 3회 연속 실패하면 `ctx.h.notify`로 한 번 알리고("opencode 서비스에 연결하지 못합니다. 위험 명령 승인이 멈출 수 있습니다"), 연결이 복구되면 다시 셀 수 있게 한다. ③ watch의 `ensure_bridge` 점검이 실패(띄우지 못함)하면 로그만이 아니라 알림도 보낸다(중복 억제). 응답자가 없으면 요청이 쌓인 채 세션이 멈추는 것은 실측으로 확인했다(15초 관찰, §9.3). 거친 패턴이 무해한 명령도 bridge를 거치게 하므로 bridge 정지의 영향이 커진다. 수명 개선과 알림을 위험 명령 거절과 **같은 릴리스**에 낸다(C4).
+**작업 폴더와 원래 명령 (opencode, 실측 §9.9)**: `resources`는 하위 명령별로 나뉘고 `cd`가 빠지므로(`cd sub && cat a.txt` → `["cat a.txt"]`) **판정의 입력으로 `resources`만 쓰지 않는다.** 요청의 `source`(`{type: "tool", messageID, id}`)로 `GET /api/session/<sid>/message/<messageID>`를 읽으면, 대기 중인 상태에서 `content[]`의 `id`가 같은 도구 항목의 `state.input`에 **명령 전문(`command`)과 `workdir`**가 있다. bridge는 이 둘로 판정한다.
+- 실행 폴더 = `workdir`(상대 경로면 세션의 작업 폴더 기준, 없으면 세션의 작업 폴더). `cd`는 다음 호출로 이어지지 않는다(§9.9).
+- 명령 안의 `cd`·`pushd`는 §3.4.6의 확정 불가 규칙을 따른다. 전문을 읽으므로 이 규칙이 실제로 적용된다.
+- `resources`도 함께 판정한다(하나라도 `refuse`/`hold`면 전체 reject).
+- **읽지 못하면**(조회 실패, 항목 없음, `input.command`가 문자열이 아님): 상대 경로 대상의 `rm`·`unlink`·`shred`·`truncate`·`git rm`·`git restore`·`git checkout --`는 **단순 거절**하고 "절대 경로로 다시 실행하세요"라고 안내한다. 대상이 모두 절대 경로이거나 경로 대상이 없는 명령(`git push`, `git reset --hard`)은 `resources`로 판정한다. 보류 기록의 `cwd`는 agent의 작업 폴더(`up.member_cwd`)를 쓰고 `cwd_exact: false`로 표시한다(§3.5). 읽었으면 실행 폴더를 쓰고 `cwd_exact: true`다.
+
+**bridge 수명 (M3, R1-6)**: ① hctrl 버전이 바뀌어 `Bridge.run()`이 끝날 때, `run_bridge`가 lock을 놓은 **뒤** 새 bridge(`_spawn_bridge`)를 직접 띄운다(watch가 없어도 공백이 없다). ② 이벤트 스트림 연결이 3회 연속 실패하면 `ctx.h.notify`로 한 번 알리고("opencode 서비스에 연결하지 못합니다. 위험 명령 승인이 멈출 수 있습니다"), 연결이 복구되면 다시 셀 수 있게 한다. ③ watch의 `ensure_bridge` 점검이 실패(띄우지 못함)하면 로그만이 아니라 알림도 보낸다(중복 억제). 응답자가 없으면 요청이 쌓인 채 세션이 멈추는 것은 실측으로 확인했다(15초 관찰 §9.3, 340초 관찰에서도 시간 제한 없음 §9.9). 거친 패턴이 무해한 명령도 bridge를 거치게 하므로 bridge 정지의 영향이 커진다. 수명 개선과 알림을 위험 명령 거절과 **같은 릴리스**에 낸다(C4).
 
 #### 3.4.3 claude: `PreToolUse` 훅 (R1)
 
-**주입 범위 (B3)**: 모든 claude 작업 agent(**orchestrator 없는 탭 포함**; 권한이 `ask`인 것은 제외)와 claude orchestrator. `unattended.hook_wanted`(지금은 orchestrator가 있는 탭의 작업 agent만)의 조건을 넓히되, 기존 `hooked`(= `PermissionRequest` 훅 대상)의 뜻은 바꾸지 않는다. 새 훅의 재시작 기준은 `up.fingerprint`에 새 키(예: `pre`)로 둔다.
+**주입 범위 (B3)**: 모든 claude 작업 agent(**orchestrator 없는 탭 포함**; 권한이 `ask`인 것은 제외)와 claude orchestrator. 새 조건은 `unattended.pre_wanted`이고, 기존 `hook_wanted`·`hooked`(= `PermissionRequest` 훅 대상)의 뜻은 바꾸지 않는다. 새 훅의 재시작 기준은 `up.fingerprint`에 새 키(예: `pre`)로 둔다.
 
-**대상 도구**: `Bash`, `Read`, `Grep`, `Glob`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`(matcher). `Bash`의 `tool_input.command`는 복합 명령 **문자열 전체**로 한 번 온다(분해되지 않음, §9.1) → `safety.py`가 해석한다. 파일 도구는 `file_path`/`path`/`pattern`의 경로를 본다. orchestrator에는 `.env`·설정 보호와 위험 명령만 적용한다(나머지 거절은 A6대로 다음 범위). **orchestrator(권한이 `bypass`인 것 포함)가 push·배포·삭제 같은 위험 명령을 내면 보류가 아니라 단순 거절 + "작업 agent에게 `hctrl send`로 맡기세요" 안내**다(orchestrator는 그 일을 하지 않으므로 보류 목록에 쌓을 이유가 없다). 작업 agent가 없는 탭의 orchestrator만 작업 agent와 같은 규칙(보류 포함)을 쓴다.
+**대상 도구**: `Bash`, `Read`, `Grep`, `Glob`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`(matcher). `Bash`의 `tool_input.command`는 복합 명령 **문자열 전체**로 한 번 온다(분해되지 않음, §9.1) → `safety.py`가 해석한다. 파일 도구는 `file_path`/`notebook_path`/`path`와 `Grep`의 `glob`을 본다(`Grep`·`Glob`은 도구가 켜진 구성에서만 있고, 켜지면 훅이 불린다. `MultiEdit`은 2.1.337에 없지만 matcher에 남겨 둔다, §9.9). orchestrator에는 `.env`·설정 보호와 위험 명령만 적용한다(나머지 거절은 A6대로 다음 범위). **orchestrator(권한이 `bypass`인 것 포함)가 push·배포·삭제 같은 위험 명령을 내면 보류가 아니라 단순 거절 + "작업 agent에게 `hctrl send`로 맡기세요" 안내**다(orchestrator는 그 일을 하지 않으므로 보류 목록에 쌓을 이유가 없다). 작업 agent가 없는 탭의 orchestrator만 작업 agent와 같은 규칙(보류 포함)을 쓴다.
 
-**설정 파일 병합**: 한 파일 `<secure_dir>/hooks/<agent>.json`에 기존 `hooks.PermissionRequest`(orchestrator 있는 탭의 작업 agent), `permissions.ask`(orchestrator), `statusLine`, `fallbackModel`과 새 `hooks.PreToolUse`를 함께 쓴다. 지금은 `hook_settings(...) or orch_settings(...)`로 둘 중 하나만 쓰고 `statusline.claude_settings`가 나머지를 더하므로, 이를 하나의 병합 함수(`build_claude_settings`)로 바꿔 한 키가 다른 키를 덮어쓰지 않게 한다.
+**설정 파일 병합**: 한 파일 `<secure_dir>/hooks/<agent>.json`에 기존 `hooks.PermissionRequest`(orchestrator 있는 탭의 작업 agent), `permissions.ask`(orchestrator), `statusLine`, `fallbackModel`과 새 `hooks.PreToolUse`를 함께 쓴다. 구현 전에는 `hook_settings(...) or orch_settings(...)`로 둘 중 하나만 썼으므로, 하나의 병합 함수(`build_claude_settings`)로 바꿔 한 키가 다른 키를 덮어쓰지 않게 한다.
 
 **훅 실패는 명령을 통과시킨다 (확정(설계) C1)**: §9.1에서 종료코드 1·JSON 아닌 출력·잘못된 `permissionDecision`·훅 시간 초과 모두 명령이 실행됐고, 막은 것은 JSON deny와 exit 2뿐이었다. 그러므로:
 - 훅 명령은 hctrl 전체가 아니라 **hctrl에 의존하지 않는 작은 독립 사전 필터**(표준 라이브러리만 쓰는 스크립트)다. 후보 단어(§3.4.1)가 없으면 즉시 통과(exit 0, 출력 없음).
-- 후보가 있으면 hctrl 판정(`hctrl _safety-hook`)을 부른다. 판정이 실패(오류·응답 없음)하면 사전 필터가 **exit 2**로 끝나 막는다(위험 후보만 안전 쪽으로 막히므로 hctrl이 고장나도 일반 명령은 영향이 없다).
-- 사전 필터는 CLI의 훅 `timeout`(설정에 쓰는 값)보다 **짧은 자체 제한 시간**을 두고, 그 안에 판정하지 못하면 스스로 exit 2로 끝난다(훅 자체의 시간 초과도 명령을 통과시키기 때문).
+- 후보가 있으면 hctrl 판정(`hctrl _safety-hook`)을 부른다. 판정이 실패(오류·응답 없음)하면 사전 필터가 막음 코드(3, 래퍼가 2로 바꾼다)로 끝난다(위험 후보만 안전 쪽으로 막히므로 hctrl이 고장나도 일반 명령은 영향이 없다).
+- 사전 필터는 CLI의 훅 `timeout`(설정에 쓰는 값)보다 **짧은 자체 제한 시간**을 두고, 그 안에 판정하지 못하면 스스로 막는다(훅 자체의 시간 초과도 명령을 통과시키기 때문).
 - 후보 목록에는 사용자 배포 명령이 필요하다. 사전 필터는 설정(`config.yaml`)을 읽지 않고 hctrl이 `secure_dir`에 만든 패턴 파일(`safety/deploy_commands.json`: 내장 + 사용자 `deploy_commands`)을 읽는다. 파일이 없으면 내장 목록만 쓴다. 파일은 agent 시작과 watch 주기 점검에서 설정과 다르면 다시 쓴다.
 - `permissions.deny`는 쓰지 않는다(위 통일 방침).
-- `--` 래퍼(`… || exit 2`)와 실행 파일이 없을 때(종료코드 127)의 동작은 시험하지 않았다 → R1-0에서 확인한다.
+- **사전 필터 자체가 못 뜨는 경우까지 막는 래퍼 (실측 §9.9)**: 훅 명령은 필터 파일 하나에 기대지 않는 `sh` 한 줄이다.
+
+      i=$(cat); T=; command -v timeout >/dev/null && T="timeout N"
+      printf '%s' "$i" | $T python3 <필터> <제한초> <hctrl _safety-hook …>; r=$?
+      [ $r = 0 ] && exit 0; [ $r = 3 ] && exit 2
+      printf '%s' "${i#*\"tool_name\":}" | grep -qE '<내장 후보>' || exit 0
+      echo '<거절 문구>' >&2; exit 2
+
+  필터가 정상 종료(허용, 또는 JSON deny 출력)하면 그대로 끝난다. 파일 없음·실행 파일 없음(127)·예외·시간 초과·판정 실패는 모두 셸의 후보 검사로 넘어가 후보만 exit 2로 막고 일반 명령은 통과한다. `python3 <필터> || exit 2`처럼 바로 막는 형태는 필터가 없을 때 **모든 명령**을 막고, 필터를 그대로 부르면 127이 통과하므로 둘 다 쓰지 않는다. `N`은 CLI 훅 `timeout`보다 작아야 한다. 셸의 `<내장 후보>`에는 §3.4.1의 내장 단어와 `.env`·설정 경로 조각을 넣는다(사용자 `deploy_commands`는 필터만 본다). `${i#*"tool_name":}`로 앞부분(`cwd`, `transcript_path`)을 버려 폴더 이름이 후보에 걸리지 않게 한다. claude는 exit 2 문구 앞에 훅 명령 문자열 전체를 붙여 모델에 주므로 래퍼는 짧게 둔다.
+- **훅 입력의 `cwd`**는 Bash 도구의 현재 폴더이며 앞 호출의 `cd`가 반영된다(파일 도구 호출에도 같은 값). 작업 폴더 밖으로의 `cd`는 claude가 되돌려 놓는다. 같은 명령 안의 `cd`는 반영 전 값이므로 §3.4.6의 확정 불가 규칙을 따른다(§9.9).
+
+**구현에서 정한 것 (R1-5)**
+- 필터는 `src/herdr_ctl/prefilter.py`(표준 라이브러리만)이고 agent 시작과 watch 점검 때 `secure_dir/safety/`에 복사한다(pyz 설치에는 파일이 없다). 같은 곳의 `candidates.json`(내장 + 사용자 배포 명령의 정규식)과 `deploy_commands.json`은 다를 때만 다시 쓴다.
+- 필터가 스스로 막을 때의 종료코드는 3이고 래퍼가 2로 바꾼다. python은 필터 파일이 없으면 2로 끝나므로 2를 그대로 쓰면 구별이 안 된다. 그 밖의 실패(127, 1, 2, 바깥 `timeout`의 124)는 셸의 내장 후보 검사로 간다. `timeout` 명령이 없으면(macOS 기본) 필터의 자체 제한만 쓴다.
+- 파일 도구는 보호 경로(`.env`, `.claude`, `.herdr-flow`, `herdr_ctl`)만 후보다. 폴더 이름의 `rm`·`herdr` 때문에 모든 `Read`가 판정을 타지 않게 한다.
+- 시간 제한: 필터 45초 < 래퍼 `timeout` 50초 < 훅 `timeout` 60초. 삭제 판정은 대상 하나당 약 28ms(git 호출)여서 10개 0.3초, 100개 2.9초, 300개 8초, 1000개 28초였다(WSL2, ext4). 45초는 약 1500개이고, 넘으면 "나눠서 실행" 문구로 거절한다.
+- 판정·기록은 opencode bridge와 같은 `explicit.conclude`를 쓴다. `allow`·`pass`는 아무것도 출력하지 않는다.
+- 설정 파일은 `unattended.build_claude_settings` 하나가 쓴다. 새 지문 키는 `pre`이고, `hooked`의 뜻과 `PermissionRequest` 훅은 그대로다.
+- orchestrator의 삭제라도 되돌릴 수 있는 것(수정 없는 추적 파일)은 위험 명령이 아니라 통과한다(R1-1 판정 그대로).
 
 **거절 문구**: JSON `permissionDecision: "deny"` + `permissionDecisionReason`(문구가 모델에 `PreToolUse:Bash hook error: <문구>`로 전달된다, §9.1). 사전 필터가 직접 막을 때는 exit 2 + stderr 문구.
 
@@ -201,8 +237,8 @@
 | 권한 | claude | opencode 2.x |
 |---|---|---|
 | `auto` | 훅이 위험·보호를 판정 | `* allow` + 위험 `ask` → bridge 판정(무해하면 `once`) |
-| `edit` | 훅이 위험·보호를 판정(`acceptEdits`에서 훅이 불리는지 R1-0 확인). 판정 밖은 지금대로 | 이미 `shell * ask`: bridge가 위험·보호는 reject, **무해한 요청은 답하지 않고 둔다**(지금처럼 승인 창 또는 무인 판단) |
-| `bypass` | 훅이 불리는지 **R1-0 실측 뒤** 적용. 안 불리면 README에 한계로 적는다 | `auto`와 같은 규칙(`oc2.permissions_for`가 한 분기로 처리) |
+| `edit` | 훅이 위험·보호를 판정(`acceptEdits`에서도 훅이 불리고 거절됨, §9.9). 판정 밖은 지금대로 | 이미 `shell * ask`: bridge가 위험·보호는 reject, **무해한 요청은 답하지 않고 둔다**(지금처럼 승인 창 또는 무인 판단. `edit` 요청만 `once`, §3.4.2) |
+| `bypass` | 훅이 위험·보호를 판정(`bypassPermissions`에서도 훅이 불리고 거절됨, §9.9) | `auto`와 같은 규칙(`oc2.permissions_for`가 한 분기로 처리) |
 | `ask` | 적용하지 않는다(훅을 설치하지 않음). 사람이 직접 승인하려는 선택 | 적용하지 않는다 |
 | orchestrator(`readonly`, 그 밖의 권한과 `bypass` 포함) | 훅(`.env`·설정 보호, 위험 명령은 **단순 거절** + "작업 agent에게 맡기세요") | R2에서 bridge가 예외 외 전부 거절하고 위험 명령도 같은 안내의 단순 거절(`auto`/`bypass` orchestrator의 위험 `ask`도 R2부터 bridge가 받는다) |
 | 작업 agent가 없는 탭의 orchestrator | 작업 agent와 같은 규칙(보류 포함) | 같음 |
@@ -218,7 +254,7 @@
 | 대상 | 판정 |
 |---|---|
 | 추적 중이고 수정 없는 파일, 안의 모든 파일이 그런 폴더 | 허용(`allow`) |
-| **폴더**: 안의 미추적(`??`)·ignored(`!!`) 파일까지 확인(`git status --porcelain --ignored --untracked-files=all -- <폴더>`; `--porcelain`만으로는 ignored가 안 보이는 것을 확인했다). 한 줄이라도 있으면 | 보류(`hold`) |
+| **폴더**: 안의 미추적(`??`)·ignored(`!!`) 파일까지 확인(`git status --porcelain --ignored --untracked-files=all -- <폴더>`; `--porcelain`만으로는 ignored가 안 보이는 것을 확인했다). 한 줄이라도 있으면. 단 **재생성 폴더(A1) 안의 미추적·ignored 항목은 세지 않는다**(`__pycache__`가 든 소스 폴더) | 보류(`hold`) |
 | 알려진 재생성 폴더(`node_modules`, `build`, `dist`, `__pycache__`, `.venv`, `target`, `.pytest_cache` 등, **결정(사용자)** A1) | 작업 폴더 안이면 허용(미추적·ignored 파일은 상관없음). 단 ① 폴더 자체가 `.git`이거나 바로 아래에 `.git`이 있으면 보류 ② 안에 **git이 추적하는 파일의 커밋 안 된 수정**이 있으면 재생성 폴더가 아니므로 보류(`git status --porcelain --untracked-files=no -- <폴더>`가 비어 있지 않음) |
 | `.git`, `.git`을 품은 폴더(서브모듈, 중첩 저장소) | 항상 보류 |
 | 작업 폴더 밖, 추적되지 않음(gitignore 포함, A1 목록 밖: `.env*`, `*.db` 등), 미커밋 수정 있음, DB·파일시스템 루트 | 보류 |
@@ -228,7 +264,13 @@
 | `unlink`, `shred`, `truncate` | `rm`과 같은 판정 |
 | `git rm` | `rm`과 같은 판정(수정이 없는 추적 파일만 허용) |
 
-**작업 폴더 기준**: claude 훅은 입력의 `cwd`를 쓴다. opencode는 §3.4.2의 원래 명령·workdir를 읽을 수 있을 때만 상대 경로를 판정하고, 아니면 상대 경로 대상을 단순 거절한다(절대 경로로 다시 실행하도록 안내). 명령 안의 `cd`는 위 확정 불가 규칙을 따른다.
+**작업 폴더 기준**: claude 훅은 입력의 `cwd`를 쓴다. opencode는 §3.4.2처럼 도구 입력의 명령 전문·`workdir`를 읽어 판정하고, 읽지 못하면 상대 경로 대상을 단순 거절한다(절대 경로로 다시 실행하도록 안내). 명령 안의 `cd`는 위 확정 불가 규칙을 따른다.
+
+구현에서 정한 것(**확정(설계)**):
+- 재생성 폴더 **안의** 파일·하위 폴더 삭제도 허용한다(추적 파일의 미커밋 수정이 있으면 보류).
+- `rm -rf /`·`..` 같은 큰 폴더는 설정 거절이 아니라 보류다. `rmdir`(빈 폴더만 지운다)은 작업 폴더 안이면 허용한다.
+- push 인자에 따옴표 없는 변수·치환이 있거나 원격 자리에 변수가 있으면 명시돼도 보류한다(강제 push를 숨길 수 있다). `git push origin "$브랜치"`는 통과한다.
+- `--dry-run` 통과는 push만이다(`npm publish --dry-run`은 보류).
 
 여러 대상이면 하나라도 허용되지 않을 때 명령 전체를 거절한다. 한계: 판단 시점과 실행 시점 사이에 상태가 바뀔 수 있다(경쟁). `mv`나 `>`로 덮어써 내용을 잃는 것은 판정하지 못한다(§5).
 
@@ -257,6 +299,8 @@
 | `.herdr-flow/work`, `runs`, 인수인계 파일 | 계속 허용 |
 | `hctrl hold run`·`hctrl hold drop`·`hctrl auto on` | agent가 못 쓴다(`current_actor`가 agent·orchestrator를 거부하고, 쉘 창을 거치는 `herdr pane run` 우회는 위 `herdr` 거절이 막는다). 단 python 등으로 herdr 소켓을 직접 쓰는 우회는 막지 못한다(§5) |
 
+`git show`·`diff`·`blame`·`grep`·`log -p`에 `.env` 경로를 주는 것도 읽기다. 설정 보호는 `.herdr-flow`·`.claude` 폴더 자체의 삭제를 포함하고, 그 바깥의 큰 폴더는 삭제 규칙에 맡긴다.
+
 보호 대상 거절 문구는 한 곳에서 만든다(opencode는 reject message, claude는 훅 reason). 거절은 감사 기록(`unattended.audit`)에 남기되 알림은 보내지 않는다.
 
 #### 3.4.8 readonly orchestrator의 나머지 요청 (opencode 2.x, **결정(사용자)** 2, R2)
@@ -274,17 +318,20 @@
 
 거절한 일을 잃어버리지 않고 사용자가 돌아와 한 번에 처리하게 한다. 새 모듈 `hold.py`.
 
-**저장**: `project.secure_dir/hold/<탭>/<id>.json` 항목별 JSON 파일 + `state.file_lock`(agent가 쓰지 못하는 상태 저장소, 여러 훅·bridge가 동시에 쓰고 `hold run/drop`이 상태를 갱신하므로 단일 JSONL을 쓰지 않는다). id는 프로젝트 안에서 순번(`h0001`). 필드: `id`, `tab`, `agent`, `run_id`(그 agent의 락 소유 run/job, `state.lock_holder` + `watch.holder_run`; 직접 입력이면 null), `tool_name`, `command`(전문), `cwd`, `cwd_exact`(명령이 실제로 실행될 폴더를 확인했으면 true. opencode에서 workdir를 못 읽어 agent의 작업 폴더로 대신한 항목은 false, §3.4.2), `branch`, `git_head`(기록 시점), `reason`, `state`(`open`/`done`/`failed`/`dropped`), `created`/`updated`/`finished` 시각, `count`(같은 일의 거절 횟수), 실행 결과(`exit_code`, 요약).
+**저장**: `project.secure_dir/hold/<탭>/<id>.json` 항목별 JSON 파일 + `state.file_lock`(agent가 쓰지 못하는 상태 저장소, 여러 훅·bridge가 동시에 쓰고 `hold run/drop`이 상태를 갱신하므로 단일 JSONL을 쓰지 않는다). id는 프로젝트 안에서 순번(`h0001`). 필드: `id`, `tab`, `agent`, `run_id`(그 agent의 락 소유 run/job, `state.lock_holder` + `watch.holder_run`; 직접 입력이면 null), `tool_name`, `command`(전문), `cwd`, `cwd_exact`(명령이 실제로 실행될 폴더를 확인했으면 true. opencode에서 workdir를 못 읽어 agent의 작업 폴더로 대신한 항목은 false, §3.4.2), `branch`, `git_head`(기록 시점), `reason`, `state`(`open`/`running`/`done`/`failed`/`dropped`), `created`/`updated`/`finished` 시각, `count`(같은 일의 거절 횟수), 실행 결과(`exit_code`, 요약).
 
 **무엇을 적는가**: 보류(§3.1)만 적는다 — 되돌릴 수 없는 삭제, 강제 push, `git reset --hard`·`clean`·`stash drop`·`branch -D`·수정 있는 파일의 `restore`, 명시되지 않은 push·배포. orchestrator가 낸 위험 명령(작업 agent가 있는 탭), `.env` 읽기, orchestrator의 일반 거절, 설정 수정, `herdr` 호출, 대상을 확정할 수 없는 삭제는 단순 거절 + 안내 + 감사 로그이고 적지 않는다.
 
-**중복**: 같은 `(tab, agent, cwd, command)`의 `open` 항목이 있으면 새로 만들지 않고 그 id를 재사용해 `count`만 올린다. 알림은 처음 한 번만 보낸다. 거절 문구에 id를 넣는다: "이 명령은 보류 목록 h0007에 등록됐습니다. 같은 명령을 다시 시도하지 말고 다른 일을 계속하세요. 결과 파일에는 `보류됨: h0007`을 적으세요".
+**미해결**은 `open`·`failed`·`running`이다(목록·개수·중복 판단의 기준).
+
+**중복**: 같은 `(tab, agent, cwd, command)`의 미해결 항목이 있으면 새로 만들지 않고 그 id를 재사용해 `count`만 올린다. 알림은 처음 한 번만 보낸다. 거절 문구에 id를 넣는다: "이 명령은 보류 목록 h0007에 등록됐습니다. 같은 명령을 다시 시도하지 말고 다른 일을 계속하세요. 결과 파일에는 `보류됨: h0007`을 적으세요".
 
 **명령**: `hctrl hold`(열린 목록, `--all`), `hctrl hold show <id>`, `hctrl hold run <id>`, `hctrl hold drop <id>`. `run`·`drop`은 **사용자만**(`current_actor(ctx).kind == "user"`, `cmd_auto`의 방식; 작업 agent·orchestrator·다른 프로젝트 agent는 거부). `hold run`:
 1. 명령 전문(제어 문자는 보이게 이스케이프)·`cwd`·이유를 보여 주고 `y/N`을 묻는다(`--yes`로 생략 가능).
 2. `cwd`가 없으면 실행하지 않고 `open`을 유지한다. `cwd_exact`가 false인 항목은 경고를 보여 주고 `--yes`만으로 넘기지 않는다.
 3. 기록 시점과 지금의 브랜치·HEAD가 다르면 경고하고 확인을 받는다. 이때는 `--yes`만으로 넘기지 않는다(대화형 확인 필요).
-4. hctrl이 `cwd`에서 직접 실행한다(agent에게 다시 시키지 않음). 성공하면 `done`, 실패하면 `failed`로 두고 다시 실행할 수 있다.
+4. hctrl이 `cwd`에서 직접 실행한다(`bash -c`, agent에게 다시 시키지 않음). 보여 준 명령·폴더와 실행 직전의 저장 값이 다르면 실행하지 않는다. 성공하면 `done`, 실패하면 `failed`로 두고 다시 실행할 수 있다.
+5. 실행 전에 잠금 안에서 `running`(실행하는 프로세스 pid·시작 시각)으로 바꾸고 잠금을 놓은 뒤 실행한다. 그래서 두 번 동시에 `run`해도 한 번만 실행되고, 오래 걸려도 다른 기록이 막히지 않는다. 실행 중 hctrl이 죽으면 `running`인데 프로세스가 없는 상태가 되며, **결과를 모른다**고 경고하고 대화형 확인을 받아야 다시 실행한다(`--yes`로 못 넘김).
 
 **탭 연동**: 탭 초기화(`tabops.reset_tab`)·정리(`tabops.clean`)는 `open` 항목을 남기고 끝난 것(`done`/`dropped`)만 지운다. 탭 삭제는 계획 화면(`tabops.delete_plan`)에 열린 보류를 보여 주고 함께 지운다. 탭 이름 변경(`tabrename`)은 `hold/<옛 이름>`을 새 이름으로 옮기고 항목의 `tab`을 고친다.
 
@@ -307,14 +354,24 @@
 **판정 규칙 (요청 형태로 본다)**
 - 사용할 글은 위 출처를 합쳐 **가장 최근 것**(시각 기준) 하나다. 단 `send` 기록은 그 agent에 대해서만 후보가 되고, `ask`·대화 기록은 탭 전체의 후보다. 그 글이 명시하면 그 요청 한 번에만 유효하다. 더 새로운 사람 글이 오면 처음부터 다시 판단한다(허용은 그 글의 시각·해시에 묶인다).
 - orchestrator가 전한 말(orchestrator가 부른 `hctrl send`, "사용자가 push하라고 했다"는 보고)은 근거가 아니다.
-- 코드로 판정한다(LLM에게 맡기지 않는다). **단어가 있는지가 아니라 단어가 요청으로 쓰였는지**를 본다. 글을 절(`.`, `?`, `!`, `;`, 쉼표, 줄바꿈 기준)로 나누고, 코드 블록(``` 안과 인라인 백틱 안)과 `<pasted_content>` 안은 뺀다. 대상 단어: push류(`push`, `푸시`, `푸쉬`), 배포류(`배포`, `deploy`, `publish`, `release`, `릴리스`, `릴리즈`). `git push`는 push류, 배포 명령(`npm publish`, `docker push`, `gh release`, 사용자 `deploy_commands`)은 배포류 또는 push류가 필요하다.
+- 코드로 판정한다(LLM에게 맡기지 않는다). **단어가 있는지가 아니라 단어가 요청으로 쓰였는지**를 본다. 글을 절(`.`, `?`, `!`, `;`, 쉼표, 줄바꿈 기준)로 나누고, 코드 블록(``` 안과 인라인 백틱 안)과 `<pasted_content>` 안은 뺀다. 대상 단어: push류(`push`, `푸시`, `푸쉬`), 배포류(`배포`, `deploy`, `publish`, `release`, `릴리스`, `릴리즈`).
 - **인정하는 형태** (한 절 안에서):
-  - 한국어: 대상 단어 바로 뒤에 **조사**(`까지`, `도`, `를`, `을`, `은`, `는`, `만`, `좀`, 또는 조사 없음)가 오고 이어서 **요청 동사**(`해`, `해줘`, `해 줘`, `해주세요`, `하고`, `하자`, `진행`, `부탁`, `해둬`, `할 것`)가 오는 형태.
-  - 영어: 명령형 — 절의 맨 앞 또는 `and`/`then`/`also`/`please`/`finally` 뒤의 `push`, `push it`, `push to …`, `push the …`, `deploy it`, `release it`.
-  - 앞에 붙은 **순서·조건**(`통과하면`, `끝나면`, `문제 없으면`, `if the tests pass`, `when done`)은 명시로 인정한다. 단 조건·주제가 되는 것이 대상 단어 자체(`push하면 어떻게 돼`, `push가 되면`)이면 인정하지 않는다.
-- **인정하지 않는 형태**: 질문형(`했어?`, `할까?`, `되나?`, `did you …`, `should …`, 물음표로 끝나는 절), **같은 절**의 부정(`하지 마`, `말고`, `빼고`, `금지`, `안 `, `don't`, `do not`, `never`, `without`, `제외`), 코드 블록·`<pasted_content>` 안의 단어, 대상 단어가 명사처럼 쓰인 것(바로 뒤가 조사+요청 동사가 아니라 다른 명사·동사: `push 판정 기능 구현해줘`, `git push 규칙을 문서에 써줘`, `배포 스크립트 고쳐줘`, `release 노트 써줘`). 애매하면 인정하지 않고 보류한다.
+  - 한국어: 대상 단어 바로 뒤에 **조사**(`까지`, `도`, `를`, `을`, `은`, `는`, `만`, `좀`, 또는 없음)와 원격·브랜치(`origin main`)가 오고 이어서 **요청 형태**(`해`, `해줘`, `해주세요`, `하고`, `하자`, `진행`, `부탁`, `마무리해줘`, `해서 올려줘`, `해야 해`, `해둬`, `할 것`). `…까지`로 끝나는 절(`commit push까지`)도 요청이다. 단 지난 일(`지난번엔 push까지`)은 아니다.
+  - 허락: `push해도 돼`(물음표 없음). `해도 돼?`, `해도 될까`는 아니다.
+  - 질문형 요청: `해줄래?`, `해 줄 수 있어?`, `can you push it?`, `could you push`는 인정한다.
+  - 영어 명령형: 절의 맨 앞 또는 `and`/`but`/`then`/`also`/`please`/`finally` 뒤의 `push`, `push it`, `push to …`, `push the …`, `deploy it`, `release it`.
+  - 앞에 붙은 **순서·조건**(`통과하면`, `끝나면`, `문제 없으면`, `if the tests pass`, `when done`)은 명시로 인정한다. 대상 단어 자체가 조건·주제인 것(`push하면 어떻게 돼`)은 아니다.
+- **인정하지 않는 형태**: 그 밖의 질문형(`했어?`, `할까?`, `되나?`, `did you …`, `should …`), 부정, 코드 블록·따옴표·`>` 인용·`<pasted_content>` 안의 단어, 명사처럼 쓰인 대상 단어(`push 판정 기능 구현해줘`, `배포 스크립트 고쳐줘`, `release 노트 써줘`). 애매하면 보류한다.
+- **부정의 범위**: 대상 단어가 나올 때마다 따로 본다(이웃한 대상 단어 사이까지). 한국어 부정(`하지 마`, `말고`, `빼고`, `금지`, `안`, `아직`, `나중`, `보류`)은 대상 **뒤**의 것과 바로 앞의 `아직`만, 영어 부정(`don't`, `never`, `without`)은 대상 **앞**의 것만 본다(`later`·`not yet`은 앞뒤 모두). `안 되던`·`안 돼서`·`되지 않아서` 같은 상태 설명은 금지가 아니다. 금지가 하나라도 있으면 그 종류는 불인정이다(`push 안 되던 거 고치고 push해줘`는 인정).
+- **push류와 배포류**: `git push`는 push류. 배포 명령은 배포류 말이 있어야 하고, **이름에 `push` 단어가 있는 배포 명령**(`docker push`, `docker compose push`, `gem push`, 사용자 명령 중 `push`가 든 것)만 push류로도 인정한다(**결정(사용자)**: 배포는 되돌릴 수 없다).
 - 강제 push는 명시돼도 보류한다(A3). 정책 deny 목록에 걸리면 명시돼도 보류한다(§3.4.1).
 - B(별도 플래그 `hctrl ask --allow push` 등)는 이번 범위에 만들지 않는다. 읽지 못하면 보류하고, 사용자가 `hctrl hold run`으로 처리한다. 한계: 위 규칙은 한국어·영어 관용 표현만 보고 푸시 대상(원격·브랜치)은 보지 않으며, 규칙에 없는 표현은 보류된다.
+
+구현에서 정한 것(**확정(설계)**, `explicit.py`):
+- `docker push` 같은 배포 명령 안의 `push`는 배포류다.
+- 기록은 그 대화(세션 id)에 묶는다. `restart`·`reset`으로 대화가 바뀌면 무효이고, context 한도 재시작만 옮긴다. 탭 종료·초기화·삭제 때 지운다.
+- 최근 20건만 남기고, 100,000자를 넘는 글은 읽지 않는다. subagent의 prompt(`isSidechain`)는 사람 글이 아니다. 읽기는 10초 안에 끝나야 한다.
+- 명시로 허용한 명령과 같은 열린 보류는 `dropped`("사용자 요청으로 agent가 실행")로 닫는다.
 
 **판정 예문 (R1-3 테스트가 이 표를 그대로 쓴다)**
 
@@ -340,9 +397,9 @@
 
 ### 3.7 설정: `deploy_commands`와 문구 (M4, **확정(설계)**)
 
-- `config.yaml` **최상위** 키 `deploy_commands`: 문자열 목록(예: `["make deploy", "./scripts/release.sh"]`). 흔한 배포 명령은 코드에 내장한다(`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release`, `twine upload`, `cargo publish`, `gem push`). 일치는 **단어 단위 접두 일치**(명령 argv의 앞 단어들이 같으면 일치, `npm publish --tag x`는 일치, `npm publishes`는 불일치)이고 정규식이 아니다. 앞의 환경 변수·`sudo`·경로는 벗기고 비교한다.
+- `config.yaml` **최상위** 키 `deploy_commands`: 문자열 목록(예: `["make deploy", "./scripts/release.sh"]`). 흔한 배포 명령은 코드에 내장한다(`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release create`·`upload`·`edit`·`delete`(조회 `view`·`list`·`download`는 배포가 아니다), `twine upload`, `cargo publish`, `gem push`). 일치는 **단어 단위 접두 일치**(명령 argv의 앞 단어들이 같으면 일치, `npm publish --tag x`는 일치, `npm publishes`는 불일치)이고 정규식이 아니다. 앞의 환경 변수·`sudo`·경로는 벗기고 비교한다.
 - 검증: `config.TOP_KEYS`에 `deploy_commands`를 더하고, 비어 있지 않은 문자열의 목록인지·공백 단어가 있는지 확인한다(`config.py`의 다른 검증과 같은 방식). UI(설정 화면)에 편집 항목을 더한다. 내장 + 사용자 목록을 합쳐 `secure_dir/safety/deploy_commands.json`에 쓴다(§3.4.3).
-- 갱신할 문구·문서: `roles.py`(350행 "`hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다(승인 창)": claude가 `hctrl … | head`를 이제 승인 없이 하는지 R1-0에서 보고 고치거나 유지, 391~392행 "무인 모드에서 삭제·배포는 deny 후 보고": 새 보류 목록·push 규칙으로 갱신), `builtin_templates/*.yaml`(5종; `dev-team.yaml`의 `## 무인 모드` 안내와 R3의 `permission`), README(위 deny 예시 불일치, opencode 권한표 445행, 보류 목록·push 규칙·`deploy_commands`·거절 문구·`bypass`에서 claude 훅이 안 불릴 때의 한계 절).
+- 갱신한 문구·문서(R1-7에서 처리. 아래 줄 번호는 계획 당시의 것): `roles.py`(350행 "`hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다(승인 창)": claude 2.1.337은 `hctrl … | head`를 승인 없이 실행하지만(§9.9) 다른 CLI 때문에 문구는 유지, 391~392행 "무인 모드에서 삭제·배포는 deny 후 보고": 새 보류 목록·push 규칙으로 갱신), `builtin_templates/*.yaml`(5종; `dev-team.yaml`의 `## 무인 모드` 안내와 R3의 `permission`), README(위 deny 예시 불일치, opencode 권한표 445행, 보류 목록·push 규칙·`deploy_commands`·거절 문구 절).
 
 ---
 
@@ -362,7 +419,7 @@
 ## 5. 남는 위험
 
 - **명령 규칙은 우회될 수 있다.** `python -c`, `node -e`, `curl`, 변수·인코딩으로 만든 명령(`p=push; git $p`, `echo … | base64 -d | sh`)은 해석·패턴으로 못 잡는다. `mv`나 `>`로 파일을 덮어써 내용을 잃는 것, python으로 herdr 소켓을 직접 쓰는 것, 글롭(`cat ./.e*`)으로 `.env`를 가리키는 것도 막지 못한다(§9.4: 글롭은 확인 못 함). 규칙은 사고 방지 수준이지 방어선이 아니다. 강하게 막으려면 작업 폴더·네트워크 격리(worktree, 샌드박스)가 따로 필요하다.
-- **CLI별 auto 차이.** claude `auto`에서 `PreToolUse` 훅과 `permissions.deny`가 적용되는 것은 실측했다(§9.1). opencode 2.x `auto`는 `.env` 읽기·browser 등 일부를 빼고 모두 허용한다. agy `auto`의 deny·훅은 확인 못 함. 같은 규칙이 CLI마다 같은 강도로 동작하지 않는다. claude `bypass`에서 훅이 불리지 않으면 `bypass`는 위험 명령 규칙의 적용 밖이다(R1-0 뒤 README에 적는다).
+- **CLI별 auto 차이.** claude `auto`에서 `PreToolUse` 훅과 `permissions.deny`가 적용되는 것은 실측했다(§9.1). opencode 2.x `auto`는 `.env` 읽기·browser 등 일부를 빼고 모두 허용한다. agy `auto`의 deny·훅은 확인 못 함. 같은 규칙이 CLI마다 같은 강도로 동작하지 않는다. claude `bypass`에서도 훅은 불린다(§9.9).
 - **agent의 hctrl 설정 수정.** `config.yaml`을 작업 agent가 고칠 수 있다(§3.4.7이 `Edit`·셸 쓰기를 거절하지만 우회 가능). 그래서 orchestrator 재시작은 `permission`·`args` 변경을 적용하지 않는다. 보류 목록은 agent가 쓸 수 없는 저장소(`secure_dir`)에 둔다.
 - **worktree 권장.** 작업 폴더 안에서 삭제를 허용(결정 5)하면 실수가 작업 폴더에 남는다. worktree 탭에서는 기준 브랜치가 보호되므로 auto 기본 탭에는 worktree를 권장한다. 강제는 하지 않는다(A7).
 - **bridge·훅이 죽으면.** opencode 위험 `ask`는 승인 창으로 멈춘다(응답자 없음 실측, §9.3). watch가 60초마다 점검(`BRIDGE_CHECK_S`)하므로 최대 약 1분이고 watch가 없으면 계속이다. 스트림 단절·점검 실패는 알림으로 알린다(§3.4.2). claude 훅은 사전 필터가 위험 후보에서 실패하면 exit 2로 막는다(§3.4.3).
@@ -385,21 +442,23 @@
 
 ### R1: 위험 명령·보호 거절 + 보류 목록 + push 명시 판단 + bridge 수명·알림
 
-**R1-0 추가 실측(코드 변경 없음, 결과를 §9에 더한다)**: 시험 항목과 나쁜 결과가 나왔을 때의 대안은 §8의 표. 완료 기준: 각 항목에 방법·버전·결과(됨/안 됨/확인 못 함)가 §9에 있다.
+**상태: R1-0~R1-7 구현 완료(2026-12-27, 릴리스 전).** 아래 항목은 계획 당시의 범위이고, 구현하며 달라진 것은 각 절의 "구현에서 정한 것"에 있다.
 
-**R1-1 판정 모듈 `safety.py`**: 명령 해석(§3.4.1), 읽기 허용·제외 목록(§3.3), 위험 후보·보류 대상 표(§3.4.6), 보호 대상(§3.4.7), 삭제 판정(git 호출), 배포 명령 일치(§3.7), CLI 변환 함수(opencode 패턴·claude 사전 필터 후보). 테스트(`tests/test_safety.py`): §3.4.6 표의 모든 행, 해석 변형(`git -C x push`, `git 'push'`, 공백 둘, `bash -c`, `sh -c`, `FOO=1 git push`, `/usr/bin/git push`, 복합 명령, `$( )`), `.env`(§3.4.7의 거절·허용 예 전부), A1 폴더 안 추적 파일 수정 시 보류, 보류 표의 `checkout .`/`switch -f`/`worktree remove --force`/`find -delete`, 삭제(폴더 안 ignored 파일, 심볼릭 링크, 서브모듈, worktree 밖, 비-git, A1 폴더, 확정 불가 형태), `herdr` 단어 대 경로 글자, 모를 때 보류. 완료 기준: 위가 통과하고, 판정이 외부 상태(git)를 읽는 함수와 순수 해석을 나눠 테스트 가능하다.
+**R1-0 추가 실측(완료, §9.9. 코드 변경 없음)**: 시험 항목과 나쁜 결과가 나왔을 때의 대안은 §8의 표. 완료 기준: 각 항목에 방법·버전·결과(됨/안 됨/확인 못 함)가 §9에 있다.
 
-**R1-2 보류 목록 `hold.py` + `hctrl hold`(`cli.py`)**: §3.5 전부, `tabops`(clean/reset은 open 유지, delete_plan에 표시)·`tabrename` 연동, `hctrl status` 줄, 설정 화면 배지(`ui.py`/`ui_page.html`), `hctrl wait`·run 종료 알림에 열린 보류 표시. 테스트(`tests/test_hold.py`): 기록·중복(count만 증가·알림 한 번)·`run`(cwd 없음, 브랜치/HEAD 변경 시 `--yes` 불가, 실패 시 `failed`)·`drop`·agent 호출 거부·동시 기록(file_lock)·탭 reset/clean/delete/rename. 완료 기준: 위 통과, 사용자만 `run`할 수 있다.
+**[완료] R1-1 판정 모듈 `safety.py`**: 명령 해석(§3.4.1), 읽기 허용·제외 목록(§3.3), 위험 후보·보류 대상 표(§3.4.6), 보호 대상(§3.4.7), 삭제 판정(git 호출), 배포 명령 일치(§3.7), CLI 변환 함수(opencode 패턴·claude 사전 필터 후보). 테스트(`tests/test_safety.py`): §3.4.6 표의 모든 행, 해석 변형(`git -C x push`, `git 'push'`, 공백 둘, `bash -c`, `sh -c`, `FOO=1 git push`, `/usr/bin/git push`, 복합 명령, `$( )`), `.env`(§3.4.7의 거절·허용 예 전부), A1 폴더 안 추적 파일 수정 시 보류, 보류 표의 `checkout .`/`switch -f`/`worktree remove --force`/`find -delete`, 삭제(폴더 안 ignored 파일, 심볼릭 링크, 서브모듈, worktree 밖, 비-git, A1 폴더, 확정 불가 형태), `herdr` 단어 대 경로 글자, 모를 때 보류. 완료 기준: 위가 통과하고, 판정이 외부 상태(git)를 읽는 함수와 순수 해석을 나눠 테스트 가능하다.
 
-**R1-3 push 명시 판단**: `orchestrator.cmd_ask` 경로와 `cli.cmd_send`의 사용자 입력 저장(`human-<탭>.jsonl`), `ctxlimit.human_messages`(claude·opencode 1.x/2.x·agy), `runner`의 `[hctrl]` 접두사(슬래시 prompt 예외 + 해시 기록 + 기준 시각), `orchctx.CtxGuard._restart`의 carry, `config.py`의 `deploy_commands`(검증·`TOP_KEYS`·UI 편집·`secure_dir/safety/deploy_commands.json`), 판정 함수(`safety`가 부름). 테스트: **§3.6의 판정 예문 표를 그대로 케이스로 쓴다**(인정·불인정 모두, 배포 인정 예 포함), 사용자 `ask`·`send`는 저장(`send`는 받은 agent에게만 유효, orchestrator/agent 호출은 저장 안 함), 최신 글만 유효·새 글이 오면 끝남, 못 읽음은 보류, orchestrator 탭은 작업 agent 대화로 폴백 안 함, orchestrator 없는 탭에서 `[hctrl]` 글·flow prompt는 명시 아님, 접두사 변경 뒤 기존 테스트 수정, carry 성공/실패, agy 읽기. 완료 기준: 위 통과.
+**[완료] R1-2 보류 목록 `hold.py` + `hctrl hold`(`cli.py`)**: §3.5 전부, `tabops`(clean/reset은 open 유지, delete_plan에 표시)·`tabrename` 연동, `hctrl status` 줄, 설정 화면 배지(`ui.py`/`ui_page.html`), `hctrl wait`·run 종료 알림에 열린 보류 표시. 테스트(`tests/test_hold.py`): 기록·중복(count만 증가·알림 한 번)·`run`(cwd 없음, 브랜치/HEAD 변경 시 `--yes` 불가, 실패 시 `failed`)·`drop`·agent 호출 거부·동시 기록(file_lock)·탭 reset/clean/delete/rename. 완료 기준: 위 통과, 사용자만 `run`할 수 있다.
 
-**R1-4 opencode 2.x 거절 경로**: §3.4.2 전부(`oc2bridge`, `oc2.permissions_for`/`sync_session`/`create_session` 시그니처, `up.fingerprint`의 `ocperm`, `up.py` 호출부). 테스트(`tests/test_oc2.py`, `test_oc2bridge.py` 확장 + 가짜 LLM): `scripts/fake_llm.py`는 도구 호출을 내지 못하므로 §9의 `fake_tool_llm.py` 방식(메시지의 `[CMD]…[/CMD]`를 셸 도구 호출로)을 `scripts/`에 옮겨 쓴다. 거절·보류 기록·문구가 모델 입력에 들어가는지, 복합 명령의 모든 resources 판정, `cd sub && rm a.txt`에서 `cd`가 빠진 `resources`(workdir를 읽을 수 있을 때는 그 폴더로 판정, 못 읽을 때는 상대 경로 `rm`/`restore`/`checkout --`를 단순 거절하고 절대 경로 안내, 절대 경로는 판정, `cwd_exact` 표시), `read .env`, 모르는 action, 모드 `off`/`questions`/`approve`와 orchestrator 없는 탭, `edit` 권한의 무해한 요청은 답하지 않음, `pending()` 회수, 스레드 정리, 기존 무인 `approve` 경로 불변. 완료 기준: 위 통과, 가짜 service 위에서 모드 `off`·orchestrator 없는 탭에서 위험 명령이 승인 창 없이 거절되고 보류에 적힌다.
+**[완료] R1-3 push 명시 판단**: `orchestrator.cmd_ask` 경로와 `cli.cmd_send`의 사용자 입력 저장(`human-<탭>.jsonl`), `ctxlimit.human_messages`(claude·opencode 1.x/2.x·agy), `runner`의 `[hctrl]` 접두사(슬래시 prompt 예외 + 해시 기록 + 기준 시각), `orchctx.CtxGuard._restart`의 carry, `config.py`의 `deploy_commands`(검증·`TOP_KEYS`·UI 편집·`secure_dir/safety/deploy_commands.json`), 판정 함수(`safety`가 부름). 테스트: **§3.6의 판정 예문 표를 그대로 케이스로 쓴다**(인정·불인정 모두, 배포 인정 예 포함), 사용자 `ask`·`send`는 저장(`send`는 받은 agent에게만 유효, orchestrator/agent 호출은 저장 안 함), 최신 글만 유효·새 글이 오면 끝남, 못 읽음은 보류, orchestrator 탭은 작업 agent 대화로 폴백 안 함, orchestrator 없는 탭에서 `[hctrl]` 글·flow prompt는 명시 아님, 접두사 변경 뒤 기존 테스트 수정, carry 성공/실패, agy 읽기. 완료 기준: 위 통과.
 
-**R1-5 claude `PreToolUse` 훅**: §3.4.3 전부(`unattended.hook_wanted`·`hook_settings`·`orch_settings`·병합 함수, `up.py`, `config`, 독립 사전 필터 스크립트 + `hctrl _safety-hook`, `HOOK_VERSION`/`fingerprint` `pre`). 테스트: 훅 입력 JSON 모형으로 판정·deny 출력·exit 2, 사전 필터(후보 없으면 통과, 후보 + hctrl 실패 → exit 2, 자체 제한 시간 초과 → exit 2), 설정 병합(기존 `PermissionRequest`·`permissions.ask`·`statusLine`·`fallbackModel`이 남는지), orchestrator 없는 탭·orchestrator에 주입, `ask` 권한은 미설치, 파일 도구의 `.env`·설정 경로, 기존 훅 테스트 불변. 완료 기준: 위 통과 + R1-0 결과(bypass 등)에 맞춘 적용 범위.
+**[완료] R1-4 opencode 2.x 거절 경로**: §3.4.2 전부(`oc2bridge`, `oc2.permissions_for`/`sync_session`/`create_session` 시그니처, `up.fingerprint`의 `ocperm`, `up.py` 호출부). 테스트(`tests/test_oc2.py`, `test_oc2bridge.py` 확장 + 가짜 LLM): `scripts/fake_llm.py`는 도구 호출을 내지 못하므로 §9의 `fake_tool_llm.py` 방식(메시지의 `[CMD]…[/CMD]`를 셸 도구 호출로)을 `scripts/`에 옮겨 쓴다. 거절·보류 기록·문구가 모델 입력에 들어가는지, 복합 명령의 모든 resources 판정, `cd sub && rm a.txt`에서 `cd`가 빠진 `resources`(도구 입력의 명령 전문·`workdir`를 읽어 판정하고 `cd`는 확정 불가, `workdir` 상대·절대·없음, 조회 실패 때는 상대 경로 `rm`/`restore`/`checkout --`를 단순 거절하고 절대 경로 안내, 절대 경로는 판정, `cwd_exact` 표시), `read .env`, 모르는 action, 모드 `off`/`questions`/`approve`와 orchestrator 없는 탭, `edit` 권한의 무해한 요청은 답하지 않음, `pending()` 회수, 스레드 정리, 기존 무인 `approve` 경로 불변. 완료 기준: 위 통과, 가짜 service 위에서 모드 `off`·orchestrator 없는 탭에서 위험 명령이 승인 창 없이 거절되고 보류에 적힌다.
 
-**R1-6 bridge 수명·알림**: §3.4.2(버전 교체 시 직접 재기동, 스트림 3회 연속 실패 알림·복구 후 재계산, watch `ensure_bridge` 실패 알림). 테스트: 버전 교체 뒤 새 bridge가 뜸(lock 해제 뒤), 실패 3회에 알림 한 번·복구 뒤 다시, watch 실패 알림 중복 억제. 완료 기준: 위 통과.
+**[완료] R1-5 claude `PreToolUse` 훅**: §3.4.3 전부(`unattended.hook_wanted`·`hook_settings`·`orch_settings`·병합 함수, `up.py`, `config`, 독립 사전 필터 스크립트 + `hctrl _safety-hook`, `HOOK_VERSION`/`fingerprint` `pre`). 테스트: 훅 입력 JSON 모형으로 판정·deny 출력·exit 2, 사전 필터와 `sh` 래퍼(후보 없으면 통과, 후보 + hctrl 실패 → exit 2, 자체 제한 시간 초과 → exit 2, 필터 파일 없음·127·예외에서 후보만 exit 2), 설정 병합(기존 `PermissionRequest`·`permissions.ask`·`statusLine`·`fallbackModel`이 남는지), orchestrator 없는 탭·orchestrator에 주입, `ask` 권한은 미설치, 파일 도구의 `.env`·설정 경로, 기존 훅 테스트 불변. 완료 기준: 위 통과 + §3.4.5의 적용 범위(`edit`·`bypass` 포함).
 
-**R1-7 문서·문구**: §3.7의 목록(README, `roles.py`, 내장 템플릿, 거절 문구)을 갱신한다. 완료 기준: README의 deny 예시가 코드 기본값과 맞고 새 기능 절이 있다.
+**[완료] R1-6 bridge 수명·알림**: §3.4.2(버전 교체 시 직접 재기동, 스트림 3회 연속 실패 알림·복구 후 재계산, watch `ensure_bridge` 실패 알림). 테스트: 버전 교체 뒤 새 bridge가 뜸(lock 해제 뒤), 실패 3회에 알림 한 번·복구 뒤 다시, watch 실패 알림 중복 억제. 완료 기준: 위 통과.
+
+**[완료] R1-7 문서·문구**: §3.7의 목록(README, `roles.py`, 내장 템플릿, 거절 문구)을 갱신한다. 완료 기준: README의 deny 예시가 코드 기본값과 맞고 새 기능 절이 있다.
 
 ### R2: opencode 2.x 읽기 허용 + readonly orchestrator 거절 + 인수인계 예외 (R1 뒤)
 
@@ -443,7 +502,7 @@
 | B1 | push 명시 판단: `ask`/`send` 기록(`send`는 받은 agent에게만), `human_messages`, orchestrator 탭은 작업 agent 대화로 폴백 없음, `[hctrl]` 접두사, carry | §3.6 |
 | G1 | push·배포 명시는 단어가 아니라 요청 형태로 판정하고 예문 표를 테스트에 쓴다 | §3.6 |
 | G2 | 사용자가 부른 `hctrl send`는 orchestrator 있는 탭에서도 받은 agent에게 근거가 된다. 작업 agent 창에 직접 친 글은 근거 아님(한계) | §3.6, §5 |
-| G3 | opencode `cd` 문제: 원래 명령·workdir를 읽을 수 있는지 R1-0에서 확인, 못 읽으면 상대 경로 삭제·restore·checkout을 단순 거절, `cwd_exact` | §3.4.2, §3.4.6, §3.5, §8 B |
+| G3 | opencode `cd` 문제: 도구 입력에서 명령 전문·`workdir`를 읽어 판정(§9.9), 읽지 못하면 상대 경로 삭제·restore·checkout을 단순 거절, `cwd_exact` | §3.4.2, §3.4.6, §3.5, §8 B |
 | G4 | `.env`는 읽는 경로 인자만 대상(검색 패턴·echo·쓰기 전용 제외) | §3.4.7 |
 | G5 | A1 재생성 폴더에 추적 파일의 미커밋 수정이 있으면 보류 | §3.4.6 |
 | G6 | 위험 후보에 `switch`·`worktree`·`find -delete`, 보류 표에 `checkout .`·`switch -f`·`worktree remove --force` 등. `update-ref -d`·`reflog expire`·`gc --prune`·`filter-branch`는 한계 | §3.4.1, §3.4.6, §5 |
@@ -466,16 +525,16 @@
 
 ### B. 구현 첫 단계(R1-0)에서 실측할 것과 나쁜 결과의 대안
 
-| # | 실측 | 나쁜 결과가 나오면 |
-|---|---|---|
-| 1 | claude `auto`/`default`에서 `Read`·`Grep`·`Glob`으로 `.env` 접근 시 `PreToolUse` 훅이 불리고 거절되는가 | 안 불리면 `.env` 읽기 도구는 `permissions.deny`(`Read(.env*)` 등)로 막는다. `.env`는 사용자 명시와 무관하게 늘 거절하는 항목이라 deny를 써도 이중 방어 원칙과 충돌하지 않는다 |
-| 2 | claude `Edit`·`Write`·`MultiEdit`·`NotebookEdit`에 `PreToolUse` 훅 거절+문구가 전달되는가 | 안 되면 설정·상태 경로에 `permissions.deny`(`Edit(.herdr-flow/config.yaml)` 등)를 쓴다(늘 거절하는 항목이므로 가능, 문구는 CLI 기본) |
-| 3 | claude `bypassPermissions`에서 `PreToolUse` 훅이 불리는가(그리고 `acceptEdits`=`edit`에서도) | `bypass`에서 안 불리면 `bypass`는 적용 밖으로 두고 README에 한계로 적는다. `acceptEdits`에서 안 불리면 `edit` 작업 agent의 claude 규칙은 적용 밖으로 두고 같은 방식으로 적는다 |
-| 4 | 훅 명령 래퍼: 사전 필터가 실패할 때 `… \|\| exit 2`로 막히는가, 자체 제한 시간 초과(`timeout`)가 exit 2로 끝나는가, 실행 파일이 없을 때(127) | 래퍼가 못 막으면(예: 127이 통과) 훅 명령을 `sh` 스크립트 파일로 만들어 비정상 종료를 모두 exit 2로 바꾸고, 그래도 안 되면 위험 후보 판정만이라도 `permissions.deny`로 보조하는 것을 §5의 한계와 함께 다시 정한다 |
-| 5 | opencode `PATCH /api/session/<id>`가 권한 규칙을 **실제로 교체**하는가(`sync_session`이 쓰는 호출) | 교체하지 않으면 기존 세션은 새 규칙을 못 받으므로, 규칙을 바꾸면 세션을 새로 만들어 이어 가거나 재시작 때만 적용한다. `hctrl changes`에 "새 규칙은 재시작 때 적용"을 안내한다 |
-| 6 | claude 대화형(`-p`가 아닌 화면)에서도 §9.1·§9.4와 같은 판정인가, `hctrl … \| head`가 승인 없이 되는가(roles.py 문구) | 다르면 §9.1·§9.4의 해당 줄을 고치고 영향받는 절(§3.3, §3.4.3)을 맞춘다. 문구는 유지 |
-| 7 | opencode 응답자 없음을 15초보다 길게(예: 5분) 관찰: 세션이 풀리거나 타임아웃이 있는가 | 시간 제한이 있으면 bridge 정지의 영향이 작아지므로 §5의 위험 서술을 줄인다. 계속 멈추면 지금 서술 유지 |
-| 8 | opencode가 요청에서 **원래 명령 전문과 작업 폴더**(`shell` 도구의 `workdir` 인자 포함)를 bridge에 주는가: `permission.asked`의 `metadata`, 아니면 세션 메시지(`GET /api/session/<id>/message`)의 도구 호출 입력. `cd sub && rm a.txt`와 `workdir` 인자가 있는 호출로 확인 | 못 읽으면 opencode에서 상대 경로 대상의 `rm`·`restore`·`checkout --`를 단순 거절하고 "절대 경로로 다시 실행"을 안내한다(§3.4.2). 푸시·보류 기록의 `cwd`는 `cwd_exact: false`로 표시 |
+| # | 실측 | 나쁜 결과가 나오면 | 결과 (§9.9) |
+|---|---|---|---|
+| 1 | claude `auto`/`default`에서 `Read`·`Grep`·`Glob`으로 `.env` 접근 시 `PreToolUse` 훅이 불리고 거절되는가 | 안 불리면 `.env` 읽기 도구는 `permissions.deny`(`Read(.env*)` 등)로 막는다. `.env`는 사용자 명시와 무관하게 늘 거절하는 항목이라 deny를 써도 이중 방어 원칙과 충돌하지 않는다 | **됨.** `default`·`auto`·`acceptEdits`·`bypass`에서 `Read` 거절, `Grep`·`Glob`은 도구가 켜진 구성에서 거절. 대안 불필요 |
+| 2 | claude `Edit`·`Write`·`MultiEdit`·`NotebookEdit`에 `PreToolUse` 훅 거절+문구가 전달되는가 | 안 되면 설정·상태 경로에 `permissions.deny`(`Edit(.herdr-flow/config.yaml)` 등)를 쓴다(늘 거절하는 항목이므로 가능, 문구는 CLI 기본) | **됨.** `Edit`·`Write`·`NotebookEdit` 거절과 문구 전달(`MultiEdit`은 이 버전에 없음). 대안 불필요 |
+| 3 | claude `bypassPermissions`에서 `PreToolUse` 훅이 불리는가(그리고 `acceptEdits`=`edit`에서도) | `bypass`에서 안 불리면 `bypass`는 적용 밖으로 두고 README에 한계로 적는다. `acceptEdits`에서 안 불리면 `edit` 작업 agent의 claude 규칙은 적용 밖으로 두고 같은 방식으로 적는다 | **됨.** `bypassPermissions`·`acceptEdits` 모두 훅이 불리고 거절. 둘 다 적용 범위(§3.4.5) |
+| 4 | 훅 명령 래퍼: 사전 필터가 실패할 때 `… \|\| exit 2`로 막히는가, 자체 제한 시간 초과(`timeout`)가 exit 2로 끝나는가, 실행 파일이 없을 때(127) | 래퍼가 못 막으면(예: 127이 통과) 훅 명령을 `sh` 스크립트 파일로 만들어 비정상 종료를 모두 exit 2로 바꾸고, 그래도 안 되면 위험 후보 판정만이라도 `permissions.deny`로 보조하는 것을 §5의 한계와 함께 다시 정한다 | **됨(래퍼 필요).** 그냥 부르면 127 통과, `\|\| exit 2`는 전부 막음. `sh` 한 줄 래퍼로 모든 실패 형태에서 후보만 막힘. §3.4.3 반영, `permissions.deny` 보조 불필요 |
+| 5 | opencode `PATCH /api/session/<id>`가 권한 규칙을 **실제로 교체**하는가(`sync_session`이 쓰는 호출) | 교체하지 않으면 기존 세션은 새 규칙을 못 받으므로, 규칙을 바꾸면 세션을 새로 만들어 이어 가거나 재시작 때만 적용한다. `hctrl changes`에 "새 규칙은 재시작 때 적용"을 안내한다 | **됨.** 교체한다. 대안 불필요 |
+| 6 | claude 대화형(`-p`가 아닌 화면)에서도 §9.1·§9.4와 같은 판정인가, `hctrl … \| head`가 승인 없이 되는가(roles.py 문구) | 다르면 §9.1·§9.4의 해당 줄을 고치고 영향받는 절(§3.3, §3.4.3)을 맞춘다. 문구는 유지 | **됨.** 대화형도 같은 판정, `hctrl --version \| head -1`은 승인 없이 실행. 문구 유지 |
+| 7 | opencode 응답자 없음을 15초보다 길게(예: 5분) 관찰: 세션이 풀리거나 타임아웃이 있는가 | 시간 제한이 있으면 bridge 정지의 영향이 작아지므로 §5의 위험 서술을 줄인다. 계속 멈추면 지금 서술 유지 | **안 풀림.** 340초(약 6분) 동안 `pending`, 도구 `running`, 시간 제한 없음. 늦은 `once`에 그대로 실행. §5의 위험 서술 유지 |
+| 8 | opencode가 요청에서 **원래 명령 전문과 작업 폴더**(`shell` 도구의 `workdir` 인자 포함)를 bridge에 주는가: `permission.asked`의 `metadata`, 아니면 세션 메시지(`GET /api/session/<id>/message`)의 도구 호출 입력. `cd sub && rm a.txt`와 `workdir` 인자가 있는 호출로 확인 | 못 읽으면 opencode에서 상대 경로 대상의 `rm`·`restore`·`checkout --`를 단순 거절하고 "절대 경로로 다시 실행"을 안내한다(§3.4.2). 푸시·보류 기록의 `cwd`는 `cwd_exact: false`로 표시 | **됨.** 도구 입력에서 명령 전문·`workdir`를 읽는다. §3.4.2 반영. 상대 경로 거절은 조회 실패 때의 대비로만 남김 |
 
 ### C. 아직 확인하지 못한 것 (구현 중 확인)
 
@@ -510,7 +569,7 @@
 | 같은 복합 명령에 위 `permissions.deny` | **막힘**(복합의 뒷부분 `git push`도 접두 규칙이 잡음) |
 | `git -C . push …`에 훅 / `permissions.deny` | 훅에는 문자열 그대로 온다. `permissions.deny`는 **못 잡아 실행됨** |
 
-시험하지 않은 것: 훅 명령을 `… || exit 2`로 감싼 래퍼, 훅이 없는(실행 파일 없음) 경우(종료코드 127이 1처럼 실행되는지는 추정), `acceptEdits`/`default` 모드에서의 훅, orchestrator(readonly) 세션의 훅.
+이때 시험하지 않았던 래퍼·종료코드 127·`acceptEdits`/`default` 모드의 훅은 §9.9에서 확인했다. orchestrator(readonly) 세션의 훅은 시험하지 않았다(`default` 모드와 같은 엔진).
 
 ### 9.2 agy (1.6.4): 문서만 (실행 시험은 **확인 못 함**)
 
@@ -568,7 +627,7 @@
 | `awk 'BEGIN{system(…)}'`, `env touch f`, `xargs touch f` | 막힘 | - |
 | `touch f`(대조군) | 막힘 | 막힘 |
 
-→ **claude는 내장 목록에 맡기고 규칙을 더하지 않는 것이 안전하다**(더하면 `git diff --output`, `--ext-diff`, `sort -o`, `sed w/-i`가 열린다). 시험하지 않은 것: `tail -f`, `rg`(설치 안 됨), `tree`(설치 안 됨), 대화형 모드의 판정.
+→ **claude는 내장 목록에 맡기고 규칙을 더하지 않는 것이 안전하다**(더하면 `git diff --output`, `--ext-diff`, `sort -o`, `sed w/-i`가 열린다). 시험하지 않은 것: `tail -f`, `rg`(설치 안 됨), `tree`(설치 안 됨). 대화형 모드는 §9.9.
 
 **opencode 2.4.3**(세션 규칙 `shell * ask` 뒤에 허용 `ls`, `ls *`, `cat *`, `head *`, `tail *`, `sort *`, `git log[ *]`, `git diff[ *]`, `git status[ *]`, `find *`, `sed *`, `grep *`, `wc *`, `rg *`):
 
@@ -614,3 +673,44 @@
 4. **opencode 읽기 허용은 허용 규칙 + 제외 ask 규칙** 한 벌로 넣고, 제외에 걸린 무해한 읽기는 bridge가 푼다(§3.3, R2).
 5. **인수인계 예외는 상대·절대 경로 두 형태**(§3.4.8).
 6. **agy는 사용자 시험 전에는 구현 범위에서 뺀다**(읽기 허용, 위험 명령 거절, 작업 agent `auto` 기본값 모두. C3, §3.4.4).
+
+### 9.9 R1-0 추가 실측 (claude 2.1.337, opencode 2.4.3)
+
+환경은 §9.0과 같다(임시 git 폴더, haiku, `XDG_*`를 분리한 전용 opencode 서비스, 가짜 LLM). push·삭제 대신 표식 파일을 만드는 명령으로 시험했다. 대화형 claude는 별도 pty에서 띄웠다(사용자 herdr 세션은 쓰지 않음). 임시 폴더는 신뢰 창이 떠서 누르지 않았고, 이미 신뢰된 이 프로젝트의 하위 폴더에서 시험했다. 스크립트는 probe 폴더의 `r1-0/`에 있다(git 밖).
+
+| 항목 | 방법 | 결과 |
+|---|---|---|
+| 1 `.env` 읽기 도구 | 입력에 `.env`가 있으면 거절하는 훅. `default`·`auto`·`acceptEdits`·`bypassPermissions` | **됨.** `Read`는 네 모드 모두 훅이 불리고 거절, 문구 전달. 일반 구성의 세션에는 `Grep`·`Glob` 도구가 없었고("No such tool available"), `--allowedTools`/`--tools`로 켜면 훅이 불리고 거절됐다(`default`·`auto`). 훅 없는 `default`의 `Read .env`는 내용이 읽힘(대조군) |
+| 2 편집 도구 | `auto`에서 거절 훅 | **됨.** `Edit`·`Write`·`NotebookEdit` 거절, 파일 불변, 문구 전달. `MultiEdit` 도구는 없음 |
+| 3 다른 모드 | `acceptEdits`·`bypassPermissions`에서 `Bash`·`Read`·`Edit` | **됨.** 모두 훅이 불리고 거절. 기록만 하는 훅에서는 명령이 실행됨(대조군) |
+| 4 래퍼 | §3.4.3의 `sh` 한 줄 + 시제품 필터(자체 제한 3초, 바깥 `timeout 5`, 훅 `timeout` 10초). `ok.mark`(후보 아님)·`push.mark`(후보) 표식 | **됨.** 정상 허용: 둘 다 실행. 정상 거절·판정 실패·판정 시간 초과·필터가 멈춤(바깥 `timeout`)·필터 예외·필터 파일 없음·인터프리터 없음(127): `push.mark`만 막힘. 대조: `python3 <없는 파일> \|\| exit 2`는 `ok.mark`까지 막힘, 없는 실행 파일을 그대로 훅으로 두면 둘 다 실행됨 |
+| 5 `PATCH` | 규칙 A로 만든 세션에 규칙 B를 `PATCH` 뒤 `GET`과 실제 호출 | **됨.** `GET`의 `permissions`가 B로 바뀌고(합쳐지지 않음), B의 deny는 적용, A에만 있던 deny는 풀림. 같은 세션의 다음 호출부터 적용 |
+| 6 대화형 | pty의 claude에 §9.1·§9.4의 대표 형태 | **됨(같은 판정).** `ls`, `cat .env`, `git log \| head -1`은 승인 없이 실행. `touch`, `ls > f`, `env touch`, `find -exec`, `git status && touch`, `git -C . log`는 승인 창. `auto`에서 훅 거절·`permissions.deny` 적용, 훅 종료코드 1은 실행됨, 필터 파일 없음 래퍼는 후보만 막음. `Bash(hctrl:*)` 허용에서 `hctrl --version \| head -1`은 승인 창 없음 |
+| 7 응답자 없음 | `shell * ask`에서 요청에 응답하지 않고 1분 간격으로 관찰한 뒤 `once` | **안 풀림.** 340초(약 6분) 동안 `pending`, 도구 `running`, 시간 제한 없음. 늦은 `once`에 그대로 실행. §5의 위험 서술 유지 |
+| 8 원래 명령·workdir | `shell * ask`에서 `cd sub && cat a.txt`, `workdir` 상대·절대, 복합 명령 | **됨.** 요청 본문에는 `resources`(분리, `cd` 빠짐)와 `source{type, messageID, id}`만 있고 `metadata`는 없다. `GET …/message/<messageID>`의 도구 항목 `state.input`에 `command` 전문과 `workdir`(준 그대로)가 대기 중에 이미 있다. `shell` 도구의 인자는 `command`·`workdir`·`timeout`·`background` |
+| (추가) claude 훅의 `cwd` | `cd sub` 호출 뒤의 `Bash`·`Read` | **됨.** 훅 입력 `cwd`가 `…/sub`. `cd /tmp`(작업 폴더 밖)는 claude가 되돌려 다음 `cwd`는 원래 폴더 |
+| (추가) opencode의 `cd` 유지 | `cd sub && pwd` 다음 호출 `pwd` | **안 됨(유지하지 않음).** 다음 호출은 세션 작업 폴더 |
+
+시험하지 않은 것: orchestrator(readonly) claude 세션의 훅, 하위 에이전트(subagent) 세션의 도구 호출, `agy`(§9.2).
+
+### 9.10 R1-4·R1-5 구현 중 실측 (claude 2.1.337, opencode 2.4.3)
+
+**opencode 하위 세션** (분리한 서비스, 가짜 LLM이 `subagent` 도구 호출):
+
+| 물음 | 결과 |
+|---|---|
+| 하위 세션이 부모의 권한 규칙을 물려받나 | **물려받는다.** `GET /api/session/<child>`의 `permissions`가 부모와 같다 |
+| 요청의 `sessionID` | 하위 세션의 id |
+| 세션 정보의 부모 | `parentID`가 있다. `GET /api/session?parentID=`로 자식도 조회된다 |
+| 열린 요청 조회 | `GET /api/permission/request?location[directory]=<폴더>`에 하위 세션의 요청도 나온다 |
+
+**claude `PreToolUse` 훅** (`claude -p`, haiku, `--setting-sources project`, 분리한 상태 폴더, 로컬 bare 저장소):
+
+| 시험 | 결과 |
+|---|---|
+| `auto` 작업 agent의 `git push` / 일반 명령 | **됨.** 거절 + 보류 문구 전달, `echo`는 실행 |
+| readonly orchestrator 권한(`--permission-mode default --allowedTools Read Grep Glob Bash(hctrl:*)`) | **됨.** 훅이 불리고 "작업 agent에게 맡기세요"가 모델에 전달. `git status`는 실행 |
+| 하위 에이전트(`Agent` 도구) 안의 `Bash` | **됨.** 훅이 불리고 거절·보류(agent는 부모) |
+| 필터 파일을 지운 상태 | **됨.** `git push`만 막히고 `echo`는 실행. 모델이 받는 오류 앞에 훅 명령 전체(약 1KB)가 붙는다 |
+
+대화형 화면에서의 확인은 하지 않았다(§9.9 6번은 같은 판정).

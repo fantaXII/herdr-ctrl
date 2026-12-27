@@ -1445,8 +1445,12 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
             try:
                 cfg_, _ = check_file(project.config_path)
                 if cfg_ is not None:
-                    from .oc2bridge import ensure_bridge
-                    ensure_bridge(Ctx(project, cfg_, h, State(project)))
+                    from .explicit import write_deploy_commands
+                    write_deploy_commands(project, cfg_.deploy_commands)
+                    from .oc2bridge import ensure_or_alert
+                    why = ensure_or_alert(Ctx(project, cfg_, h, State(project)))
+                    if why is not None:
+                        log_line(project, f"[hctrl watch] opencode 2.x bridge 점검 실패: {why}")
             except Exception as e:  # noqa: BLE001 - never stop watching for it
                 log_line(project, f"[hctrl watch] opencode 2.x bridge 점검 실패: {e}")
         if time.monotonic() - agy_at >= agyresp.check_interval_s():

@@ -2531,7 +2531,13 @@ function renderProject() {
     S.running ? h("div", { class: "notice" }, "세션이 실행 중입니다. 저장하면 탭 표시 이름은 바로 바뀌고, 창/agent 변경은 반영할지 묻습니다.") : null,
     h("div", { class: "form" }, frow("세션 이름",
       h("input", { value: d.session || "", "aria-label": "세션 이름", onchange: (e) => { d.session = e.target.value.trim(); changed(); } }),
-      "이 프로젝트 전용 herdr 세션의 이름입니다. 영문/숫자/", code("._-"), "만 쓸 수 있습니다.")));
+      "이 프로젝트 전용 herdr 세션의 이름입니다. 영문/숫자/", code("._-"), "만 쓸 수 있습니다."),
+      frow(["배포 명령", markFor("deploy_commands")],
+        h("textarea", { rows: 2, placeholder: "한 줄에 하나 (예: make deploy)", "aria-label": "배포 명령",
+          onchange: (e) => { const v = policyDeny(e.target.value); if (v) d.deploy_commands = v; else delete d.deploy_commands; changed(); } },
+          Array.isArray(d.deploy_commands) ? d.deploy_commands.join("\n") : ""),
+        "agent가 실행하면 배포로 보는 사내 명령입니다. 요청에서 배포를 말하지 않았으면 실행하지 않고 보류합니다. ",
+        code("npm publish"), ", ", code("docker push"), " 같은 흔한 명령은 적지 않아도 됩니다.")));
   const tag = (kind, text) => h("span", { class: "tag k " + kind }, text);
   const cards = ids.map((id) => {
     const t = d.tabs[id];
@@ -2687,7 +2693,10 @@ function renderTabView(tname, t) {
     if (orig !== nv) S.tabOrigin[nv] = orig;
     S.tab = nv; changed();
   } });
-  const title = viewTitle(2, "탭 · " + (t.title ? t.title + " (" + tname + ")" : tname), h("span", { class: "grow" }),
+  const held = (liveTab(tname) || {}).holds || 0;
+  const title = viewTitle(2, "탭 · " + (t.title ? t.title + " (" + tname + ")" : tname),
+    held ? h("span", { class: "badge warn", title: "agent가 거절당해 남은 명령입니다. 터미널에서 hctrl hold로 확인하고 hctrl hold run <id> 또는 drop <id>로 처리하세요" }, "보류 " + held) : null,
+    h("span", { class: "grow" }),
     h("button", { title: "같은 구성의 탭을 하나 더 만듭니다 (멤버 이름은 새 탭 이름이 붙어 바뀝니다)", onclick: () => openCopyTab(tname) }, "⧉ 탭 복사"),
     h("button", { title: "이 탭의 구성을 템플릿으로 저장합니다", onclick: () => openSaveTpl(tname, true) }, "☆ 템플릿으로 저장"),
     h("button", { class: "danger", onclick: () => {
@@ -3519,7 +3528,7 @@ function opDialog(title, body, buttons) {
   if (!$("tabOpDialog").open) $("tabOpDialog").showModal();
 }
 const fmtBytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B";
-const ITEM_LABELS = { work: "작업 폴더", handoff: "인수인계", runs: "실행 기록", briefs: "agent 안내문(brief)", sessions: "대화 기록", questions: "대기 질문" };
+const ITEM_LABELS = { work: "작업 폴더", handoff: "인수인계", runs: "실행 기록", briefs: "agent 안내문(brief)", sessions: "대화 기록", questions: "대기 질문", hold: "끝난 보류 기록" };
 function planTable(files) {
   if (!files || !files.length) return h("p", { class: "muted small" }, "지울 산출물이 없습니다.");
   const groups = {};

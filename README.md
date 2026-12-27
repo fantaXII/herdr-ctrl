@@ -379,6 +379,7 @@ $ hctrl check
 
 ```yaml
 session: projA
+deploy_commands: ["make deploy"]   # 선택: 배포로 볼 사내 명령 (5.1)
 tabs:
   X:                       # 기능 X 작업 탭
     orchestrator: { kind: claude, model: opus, goal: "로그인/결제 모듈 개발" }   # 큰 창 (none이면 없음)
@@ -400,7 +401,7 @@ tabs:
 
 ### 권한 (`permission`)
 
-agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청하면 자동화가 멈춥니다. 그래서 agent별로 권한을 정합니다.
+agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청하면 자동화가 멈춥니다. 그래서 agent별로 권한을 정합니다. 권한과 별개로 위험한 명령은 [거절·보류](#51-위험한-명령-거절과-보류)합니다(`ask` 제외).
 
 | 값 | 의미 |
 |---|---|
@@ -837,6 +838,74 @@ hctrl task X --stdin < task.md                            # markdown 그대로 �
 
 실행 기록은 `.herdr-flow/runs/<run-id>/`에 단계별 결과 파일과 `run.json`으로 남습니다.
 
+## 5.1 위험한 명령: 거절과 보류
+
+agent를 켜 두고 자리를 비워도 되도록, hctrl은 위험한 도구 호출을 **실행 전에** 판정합니다. 무인 모드와 상관없이, orchestrator가 없는 탭에서도 동작합니다. 승인 창을 띄워 기다리지 않고, 거절한 이유를 agent에게 알려 다른 일을 계속하게 합니다. 사람이 처리해야 하는 일은 **보류 목록**에 남습니다.
+
+| 판정 | 대상 | 그 뒤 |
+|---|---|---|
+| 실행 | 위험하지 않은 명령. 작업 폴더 안에서 git으로 되돌릴 수 있는 삭제(커밋 안 된 수정이 없는 추적 파일), 다시 만들 수 있는 폴더(`node_modules`, `build`, `dist`, `__pycache__`, `.venv`, `target` 등) 삭제. **요청에서 명시한** push·배포 | 다시 묻지 않습니다. 그 밖의 승인은 agent의 `permission`대로입니다 |
+| 거절 (안내만) | `.env` 읽기(`.env.example`·`.env.sample`·`.env.template`은 허용), hctrl·claude 설정과 상태 파일 고치기, `herdr` 직접 호출, 대상을 확정할 수 없는 삭제(와일드카드·변수·`cd` 뒤 상대 경로·`find -delete` 등), 작업 agent가 있는 탭의 orchestrator가 실행한 위험 명령 | 이유와 대안을 agent에게 알려 줍니다. 목록에 남지 않습니다 |
+| 거절 + 보류 | 명시하지 않은 push·배포, 강제 push, 원격 브랜치·태그 삭제, `git reset --hard`, `git clean`, `git stash drop`/`clear`, `git branch -D`, 수정이 있는 파일의 `git restore`/`checkout`, `git worktree remove --force`, 되돌릴 수 없는 삭제(추적하지 않거나 수정한 파일, 작업 폴더 밖), 뜻을 해석할 수 없는데 위험한 낱말이 있는 명령 | 보류 목록에 적고 알림을 한 번 보냅니다. 강제 push처럼 명시해도 보류되는 것이 있습니다 |
+
+`unattended_policy.deny`에 걸리는 push·배포는 명시해도 보류합니다.
+
+### 보류 목록: `hctrl hold`
+
+```bash
+hctrl hold                  # 열린 목록 (--all: 처리한 것까지)
+hctrl hold show h0001       # 명령 전문, 폴더, 브랜치/HEAD, 이유
+hctrl hold run h0001        # 확인하고 그 폴더에서 hctrl이 직접 실행 (--yes: 확인 생략)
+hctrl hold drop h0001       # 버리기
+```
+
+`run`·`drop`은 **사용자만** 할 수 있습니다(agent·orchestrator는 거부). 기록한 뒤 브랜치·HEAD가 바뀌었거나 실행 폴더를 확인하지 못한 항목은 경고를 보여 주고 `--yes`만으로는 실행하지 않습니다. 같은 명령을 다시 시도하면 새 항목 없이 횟수만 늘어납니다. 열린 개수는 `hctrl status`, `hctrl wait` 결과, 설정 화면의 탭 배지에 보입니다.
+
+### push·배포를 명시하는 말
+
+hctrl은 **사용자가 직접 친 마지막 글**을 읽어 push·배포를 시켰는지 판단합니다. 시켰으면 다시 묻지 않고, 새 글을 보내면 처음부터 다시 판단합니다.
+
+| 인정 | 인정하지 않음 (보류) |
+|---|---|
+| `commit하고 push까지 해줘` | `push 판정 기능 구현해줘` (낱말이 명사로 쓰임) |
+| `테스트 통과하면 push 해줘` | `push 했어?`, `push할까?` (질문) |
+| `commit and push it` | `push는 하지 마`, `don't push yet` (부정) |
+| `release까지 진행해줘`, `배포해줘` (배포) | `commit까지만 해줘` (대상 낱말 없음) |
+| `push 해줄래?` (부탁) | 백틱·코드 블록·붙여 넣은 글 안의 `push` |
+
+- push 요청으로 배포까지 되지는 않습니다. push라는 말은 `git push`와, 이름에 `push`가 든 배포 명령(`docker push`, `gem push` 등)만 허용합니다. 그 밖의 배포는 배포·release라고 해야 합니다.
+- **orchestrator가 있는 탭**: orchestrator 창에 친 글, `hctrl ask`, 그 agent에게 직접 보낸 `hctrl send`를 봅니다. orchestrator가 전한 말은 근거가 아닙니다.
+- **orchestrator가 없는 탭**: 그 작업 agent와의 대화와 `hctrl send`를 봅니다.
+- 규칙에 없는 표현은 보류됩니다. `hctrl hold run`으로 처리하거나 위처럼 다시 말하세요.
+
+### 배포 명령 더하기: `deploy_commands`
+
+`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release create`/`upload`/`edit`/`delete`, `twine upload`, `cargo publish`, `gem push`는 이미 배포로 봅니다. 사내 명령은 `config.yaml` 최상위(또는 설정 화면의 프로젝트 → 배포 명령)에 적습니다. 명령 앞 낱말이 같으면 일치합니다.
+
+```yaml
+deploy_commands: ["make deploy", "./scripts/release.sh"]
+```
+
+### 적용 범위
+
+| agent | 적용 |
+|---|---|
+| claude 작업 agent `edit`·`auto`·`readonly`·`bypass`, claude orchestrator | `PreToolUse` 훅 |
+| opencode 2.x 작업 agent `edit`·`auto`·`readonly`·`bypass` (하위 agent 포함) | [bridge](#opencode-2x에서의-차이) |
+| `permission: ask` | 적용 안 함 (사용자가 직접 승인) |
+| opencode 1.x, agy, 그 밖의 kind, opencode orchestrator | 아직 적용 안 함 |
+
+`edit` 권한에서 위험하지 않은 명령은 지금처럼 승인 창이 뜹니다. 업데이트 뒤 agent를 한 번 재시작(`hctrl changes`)해야 적용됩니다. claude 훅은 위험할 수 있는 낱말이 없는 호출은 바로 통과시키고, 판정기가 고장 나거나 45초를 넘기면 위험할 수 있는 명령만 막습니다.
+
+### 한계
+
+사고를 막는 장치이지 보안 경계가 아닙니다.
+
+- 변수·인코딩으로 만든 명령, `python -c` 같은 다른 언어 안의 동작, `mv`나 `>`로 덮어쓰는 것은 잡지 못합니다.
+- 스크립트 안의 push·배포·삭제(`npm run release`, `./release.sh`)는 보이지 않습니다. 그런 명령은 `deploy_commands`에 넣으세요.
+- `grep -r` 같은 재귀 검색이 `.env`를 함께 읽는 것은 막지 못합니다.
+- orchestrator가 있는 탭에서 **작업 agent 창에 직접 친 글**은 push·배포의 근거가 아닙니다(orchestrator가 보낸 글과 구분할 수 없습니다).
+
 ## 6. 무인 모드 (`unattended`)
 
 orchestrator가 있는 탭에서 작업 agent의 **질문과 승인 요청에 orchestrator가 대신 답하게** 합니다. **기본은 off**입니다. 켜지 않으면 지금까지처럼 모두 사용자가 처리합니다. 무인 모드는 **실행 중에 켜고 끕니다**(재시작 없이). 설정 파일의 `unattended`는 "시작 기본 모드"일 뿐입니다.
@@ -852,7 +921,7 @@ tabs:
       answer_timeout: 10m        # 확인 대기: 질문이 생긴 뒤 orchestrator가 질문을 확인하기까지 (넘기면 사용자에게 알리고 계속 기다림)
       answer_work_timeout: 30m   # 답변 작성: 확인한 뒤 답을 쓰기까지
       max_answers_per_ask: 30    # 구간이 아닐 때 hctrl ask 1회당 orchestrator 답변 상한
-      deny: ["git push"]         # 포함되면 무조건 사용자에게
+      deny: []                   # 적은 글자가 든 요청은 무조건 사용자에게 (예: ["git push"])
       flood_guard: { window: 10m, max: 20 }   # 폭주 감지. off로 끌 수 있음
       llm_retry_max: 10          # LLM 오류 자동 재개 최대 연속 횟수 (무인 모드와 무관)
       llm_retry_interval: 1m     # LLM 오류를 본 뒤 재개하기까지 기다리는 고정 간격 (10초~1시간)
@@ -1060,7 +1129,7 @@ hctrl answer q0006 deny "배포는 사용자 결정입니다"   # 거절 (사유
 | `idle`/`done`, 결과 파일 없음, 오류 표시 없음 (claude·opencode) | **이어 하기 요청**: `[hctrl] 결과 파일이 아직 없습니다. 응답이 중간에 끊겼다면 이어서 작업하고, 끝났다면 결과를 <파일>에 쓰세요.`를 보내고 그 턴이 끝나면 처음부터 다시 판정합니다. 한 단계에서 최대 2회(`HC_NORESULT_MAX`로 바꿈, 0이면 끄기)이고, 그래도 없으면 `failed` (메시지에 재개 횟수). 보내지 않는 경우: 사람이 Esc로 멈춘 것으로 보임(아래), 단계의 남은 시간이 `llm_retry_interval`보다 짧음, agent가 이미 없음. 횟수는 run 요약("결과 파일 없이 끝나 자동 재개 N회")과 `answers.jsonl`(`noresult_resume`)에 남습니다. agy agent는 대상이 아니라 바로 실패 처리합니다 |
 
 - 재개 간격은 매번 `llm_retry_interval`(기본 1분, 10초~1시간)로 같고, 최대 `llm_retry_max`(기본 10)회 **연속**입니다. 재개 뒤 agent가 다시 일하고, 다음 오류가 마지막 재개 후 max(5분, 간격×2) 이상 지나서 나오면 "성공 후 새 오류"로 보고 횟수를 0부터 다시 셉니다(`llm_resumes` 이력과 요약의 전체 횟수는 그대로). 연속 횟수를 다 쓰면 `failed` ("LLM 오류 반복")로 끝나고 알림이 옵니다. `0`이면 자동 재개를 하지 않습니다.
-- **사람이 Esc로 멈춘 턴은 재개하지 않습니다** (LLM 오류, 멈춤 `blocked`, 결과 파일 없음 모두). claude는 화면의 마지막 블록이 `Interrupted`로 시작할 때, opencode는 입력창 바로 위 줄이 `… · interrupted`이거나 이 턴의 마지막 LLM 기록이 중단(`MessageAbortedError`, 2.x `aborted`, `interrupted`)일 때 그렇게 봅니다(orchestrator 재개도 같습니다). opencode는 **재시도를 기다리는 중에 누른 Esc**를 화면에도 오류에도 남기지 않으므로, hctrl이 따로 `interrupted`로 기록합니다: 1.x는 plugin이 "재시도 뒤 `session.error` 없이 idle이 되고 마지막 답이 끝나지도 실패하지도 않음"을, 2.x는 bridge가 `session.execution.interrupted`(`reason: user`)를 봅니다. 그래서 orchestrator 없는 탭의 opencode agent에도 **기록만 하는** plugin(1.x)과 bridge(2.x)가 붙습니다. 승인·질문에는 관여하지 않습니다. 단계는 `failed`로 끝나고 `max_retries`로 지시를 다시 보내지도 않습니다.
+- **사람이 Esc로 멈춘 턴은 재개하지 않습니다** (LLM 오류, 멈춤 `blocked`, 결과 파일 없음 모두). claude는 화면의 마지막 블록이 `Interrupted`로 시작할 때, opencode는 입력창 바로 위 줄이 `… · interrupted`이거나 이 턴의 마지막 LLM 기록이 중단(`MessageAbortedError`, 2.x `aborted`, `interrupted`)일 때 그렇게 봅니다(orchestrator 재개도 같습니다). opencode는 **재시도를 기다리는 중에 누른 Esc**를 화면에도 오류에도 남기지 않으므로, hctrl이 따로 `interrupted`로 기록합니다: 1.x는 plugin이 "재시도 뒤 `session.error` 없이 idle이 되고 마지막 답이 끝나지도 실패하지도 않음"을, 2.x는 bridge가 `session.execution.interrupted`(`reason: user`)를 봅니다. 그래서 orchestrator 없는 탭의 opencode agent에도 **기록만 하는** plugin(1.x)과 bridge(2.x)가 붙습니다. 1.x plugin은 승인·질문에 관여하지 않고, 2.x bridge는 위험·보호 명령의 승인 요청만 판정합니다. 단계는 `failed`로 끝나고 `max_retries`로 지시를 다시 보내지도 않습니다.
 - 재개를 기다린 시간도 단계의 총 상한에 포함됩니다. 총 상한에 닿으면 `timeout`입니다.
 - 재개 횟수와 사유는 run 기록(`hctrl wait` 요약에 "LLM 오류 자동 재개 N회")과 `answers.jsonl`, 구간 요약에 남습니다.
 - **opencode의 끊긴 응답**(오류로 보이지 않는 멈춤, 측정: [docs/opencode-stall-probe.md](docs/opencode-stall-probe.md)):
@@ -1104,14 +1173,19 @@ x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, fallback_model: openai
 - **orchestrator**는 단계가 없어 **사용자 요청(마지막으로 직접 친 글)당 1회**입니다. 전환하면 대화창의 지시 첫 줄이 `[hctrl] LLM 오류(…)로 모델을 <모델>로 바꿔 이어 갑니다`입니다. fallback에서도 오류가 나면 두 오류를 알리고 더 재개하지 않습니다(claude 한도는 위처럼 기다림). 입력창에 보내지 않은 글이 있으면 전환을 보류합니다. **복귀**는 새 요청이 들어올 때입니다: `hctrl ask`는 지시를 보내기 전에, 창에 직접 친 경우에는 watcher가 감지한 다음 점검에서 되돌립니다(claude가 작업 중이면 끊지 않고 쉴 때). context 한도 재시작이나 `hctrl restart`는 설정 모델로 시작합니다.
 - 전환하면 **새 모델이 대화 전체를 다시 읽으므로** 비용이 듭니다. `hctrl status`에 `fallback 중: <모델>`이 보이고, 전환 때 알림, `answers.jsonl`에 `llm_fallback` / `llm_fallback_giveup` / `llm_fallback_revert`가 남습니다.
 
+### claude의 위험·보호 명령 거절
+
+claude는 `PreToolUse` 훅이 판정합니다. 대상, 보류 목록, 한계는 [위험한 명령: 거절과 보류](#51-위험한-명령-거절과-보류)를 보세요.
+
 ### opencode 2.x에서의 차이
 
 2.x는 모든 창이 서비스 하나를 함께 쓰고 agent별 plugin을 넣을 수 없어서, 1.x의 plugin 대신 **프로젝트마다 하나씩 도는 bridge 프로세스**(`hctrl _oc2-bridge`)가 승인·질문을 받습니다. 판단은 1.x·claude와 같은 공통 경로(`hctrl _oc-hook`, 정책·deny·상한·orchestrator 답)를 씁니다. 1.x와의 차이 요약은 [opencode 1.x와 2.x](#opencode-1x와-2x) 표를 보세요.
 
 - **무엇을 하나**: 서비스의 이벤트 스트림(`/api/event`)을 구독하다가 **이 프로젝트의 opencode 작업 agent**(orchestrator가 있는 탭)의 권한 요청과 질문을 받으면 agent마다 `hctrl _oc-hook <agent>`에 물어 REST로 답합니다. 권한은 `once`/`reject`(+거절 이유가 모델에 전달됨)만 보내고 `always`는 보내지 않습니다. 질문은 단일·다중 선택 답을 보내고, 거절은 질문을 취소합니다. 요청마다 따로 처리하므로 한 요청이 orchestrator의 답을 몇 분 기다려도 다른 요청은 막히지 않습니다.
-- **사용자에게 남기는 것**(화면의 승인 창이 그대로 남음): 다른 프로젝트나 사용자 본인의 세션, orchestrator의 세션, `shell`/`edit` 밖의 요청(`read`, `external_directory`, `browser` …), 질문이 아닌 form, 무인 모드가 off인 탭(`answer` 모드는 질문만), 판단이 "사용자가 결정"인 요청. 사람이 화면에서 먼저 처리하면(응답이 404/409) bridge는 기록만 하고 끝냅니다.
-- **언제 뜨나**: 2.x 작업 agent를 시작할 때, `hctrl auto on` 때, `hctrl watch`가 60초마다 점검할 때 없으면 띄웁니다(프로젝트마다 하나, 잠금 파일). 처리할 2.x 작업 agent가 설정에 없으면 60초 뒤 스스로 끝납니다. `hctrl down`으로 창을 닫아도 설정에 agent가 남아 있으면 계속 떠 있습니다(처리할 요청이 없어 부담은 거의 없음). hctrl을 업데이트하면 스스로 끝나고 다음 점검에서 새 버전으로 뜹니다. 서비스를 끄지는 않습니다.
-- **서비스가 다시 뜰 때**: 연결이 끊기면 1~30초 간격으로 다시 접속하고 `service.json`을 다시 읽습니다. 서비스를 `opencode service stop/start` 해도 몇 초 안에 다시 붙고, 그 사이에 생긴 요청은 재접속 때 읽어 처리합니다.
+- **위험·보호 명령**: 작업 agent의 권한 요청은 bridge가 무인 모드와 상관없이 먼저 판정합니다(무엇을 거절·보류하는지는 [위험한 명령: 거절과 보류](#51-위험한-명령-거절과-보류)). `auto`/`bypass` 세션에는 위험할 수 있는 명령만 묻는 규칙이 들어가며 무해하면 바로 `once`로 답합니다(모르는 종류의 요청은 거절). bridge가 뜨지 않으면 알림을 보냅니다.
+- **사용자에게 남기는 것**(화면의 승인 창이 그대로 남음): 다른 프로젝트나 사용자 본인의 세션, orchestrator의 세션, 질문이 아닌 form, 그리고 `ask`/`edit`/`readonly` agent의 요청 중 위에서 거절하지 않은 것 가운데 `shell`/`edit` 밖의 요청, 무인 모드가 off인 탭(`answer` 모드는 질문만), 판단이 "사용자가 결정"인 요청. 사람이 화면에서 먼저 처리하면(응답이 404/409) bridge는 기록만 하고 끝냅니다.
+- **언제 뜨나**: 2.x 작업 agent를 시작할 때, `hctrl auto on` 때, `hctrl watch`가 60초마다 점검할 때 없으면 띄웁니다(프로젝트마다 하나, 잠금 파일). 처리할 2.x 작업 agent가 설정에 없으면 60초 뒤 스스로 끝납니다. `hctrl down`으로 창을 닫아도 설정에 agent가 남아 있으면 계속 떠 있습니다(처리할 요청이 없어 부담은 거의 없음). hctrl을 업데이트하면 약 10초 안에 스스로 새 버전의 bridge를 띄우고 끝납니다. 서비스를 끄지는 않습니다.
+- **서비스가 다시 뜰 때**: 연결이 끊기면 1~30초 간격으로 다시 접속하고 `service.json`을 다시 읽습니다. 3번 연속 접속하지 못하면 알림을 한 번 보냅니다. 서비스를 `opencode service stop/start` 해도 몇 초 안에 다시 붙고, 그 사이에 생긴 요청은 재접속 때 읽어 처리합니다.
 - **orchestrator의 `hctrl auto on`**: 1.x의 `/hctrl:auto` 명령과 guard plugin은 2.x에 없습니다. 세션의 `hctrl auto on *` ask 규칙이 확인창을 띄우고, orchestrator 지침은 `hctrl auto on approve --for 6h`를 **한 번만** 직접 실행하라고 안내합니다. `permission`이 `readonly`/`edit`/`ask`이면 `hctrl …` 형태가 아닌 우회 명령(`/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 등)도 일반 명령 승인 대상이라 확인창이 뜹니다. orchestrator 권한이 `auto`/`bypass`이면 `hctrl auto on`이 거부됩니다(1.x와 같음).
 - **작업 agent 권한**: 무인 모드 탭에서 `auto`와 `bypass`(= 모든 요청 허용 규칙)는 승인 창이 뜨지 않아 오류입니다. `ask`/`edit`가 맞습니다.
 - **LLM 오류**: bridge가 `session.execution.failed`/`session.step.failed`/`session.retry.scheduled`/`session.execution.interrupted`(사용자가 멈춘 것)/`session.execution.succeeded`(orchestrator의 정상 종료 `done`, 또는 생각만 하고 끝난 턴)를 `<state home>/<프로젝트>/opencode/<agent>-llm.json`에 기록하고, 자동 재개(2-8)는 이 기록(오류 종류, 상태 코드)을 먼저 봅니다. 인증 오류(401/403)는 재개하지 않고 알립니다. 사용자가 작업을 중단(Esc)한 기록(`aborted`)은 재개 대상이 아닙니다. herdr는 LLM 오류가 난 2.x agent를 `blocked`로 보여 주고(2.4.3 live에서 확인) 다음 입력이 들어올 때까지 그대로 둡니다. hctrl은 서비스의 세션(`outcome`이 `failed`, 열린 권한·질문 목록이 비어 있음)과 오류 기록으로 이를 승인 대기와 구분해, 위 표의 "LLM 오류로 멈춘 것"으로 자동 재개합니다. `hctrl status`에는 `blocked (LLM 오류)`로 표시됩니다. opencode 자체 재시도(5xx는 약 85초, 10회 안팎)가 끝난 뒤에야 이 상태가 됩니다. bridge가 없던 동안(예: 재부팅 뒤 `hctrl`을 실행하기 전) 실패한 턴은 bridge가 접속할 때 서비스의 대화에서 읽어 **실패한 시각으로** 기록합니다. 따라서 자동 재개는 다른 오류와 같이 최근 10분 안의 실패에만 적용됩니다.
@@ -1119,9 +1193,9 @@ x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, fallback_model: openai
 - **로그**: `<state home>/<프로젝트>/opencode/oc2-bridge.log`(시작·종료, 응답 결과 `응답 once`/`응답 답변`/`사람이 먼저 처리했습니다`, 연결 오류). state home은 보통 `~/.local/state/herdr_ctl`입니다.
 
 **bridge 문제 해결**
-- 승인이 `hctrl pending`에 올라오지 않고 화면에만 남음: ① 탭의 무인 모드가 켜져 있는지(`hctrl auto`; 권한 요청은 `approve`만), ② 요청한 agent가 orchestrator가 있는 탭의 작업 agent인지, ③ 요청이 `shell`/`edit`인지(그 밖은 항상 사용자), ④ bridge가 떠 있는지(`ps`에서 `_oc2-bridge`, 로그의 `bridge 시작`). 없으면 `hctrl watch`나 agent 재시작이 다시 띄웁니다.
+- 승인이 `hctrl pending`에 올라오지 않고 화면에만 남음(`ask`/`edit` agent): ① 탭의 무인 모드가 켜져 있는지(`hctrl auto`; 권한 요청은 `approve`만), ② 요청한 agent가 orchestrator가 있는 탭의 작업 agent인지, ③ 요청이 `shell`/`edit`인지(그 밖은 항상 사용자), ④ bridge가 떠 있는지(`ps`에서 `_oc2-bridge`, 로그의 `bridge 시작`). 없으면 `hctrl watch`나 agent 재시작이 다시 띄웁니다.
 - 로그에 `스트림 끊김 … 503`이 반복됨: 서비스가 아직 뜨는 중이거나 꺼져 있습니다(`opencode service status`). 서비스가 뜨면 자동으로 다시 붙습니다.
-- `응답 실패`가 로그에 남음: 서비스의 REST 모양이 이 hctrl이 확인한 2.4.3과 달라진 경우입니다. 요청은 사용자에게 남아 화면에서 처리할 수 있습니다.
+- `응답 실패`가 로그에 남음: 서비스의 REST 모양이 이 hctrl이 확인한 2.4.3과 달라진 경우입니다. 한 번 다시 보내고, 그래도 실패하면 약 10초 뒤 열린 요청을 다시 읽어 답합니다. 화면에서 직접 처리할 수도 있습니다.
 - 응답은 서비스의 REST API(2.4.3 기준)에 맞춘 것입니다. 서비스가 꺼져 있던 동안의 요청은 재접속 때 처리하고, bridge가 뜨기 전(수 초)의 요청도 같습니다.
 
 ### opencode 1.x에서의 차이
@@ -1153,7 +1227,7 @@ x2: { kind: opencode, model: anthropic/claude-sonnet-5-5, fallback_model: openai
 
 ### 업그레이드 후 한 번 재시작
 
-이 기능이 들어간 버전으로 올리면, orchestrator가 있는 탭의 **claude 작업 agent**(상시 훅 설치)와 **claude orchestrator**(`hctrl auto on` 확인 규칙과 `/hctrl:auto`), 그리고 **opencode 1.x의 작업 agent**(무인 모드 plugin, orchestrator 없는 탭은 기록용 plugin)와 **opencode orchestrator**(확인 규칙, `/hctrl:auto`, 가드 plugin)가 "재시작 필요"로 표시됩니다(`hook`/`auto`/`oc` 표식). 변경 반영(`hctrl changes`, UI, `_hc` 탭)에서 한 번 재시작하세요. 재시작하기 전에는 훅이나 plugin이 없어 `hctrl auto on`을 해도 질문이 넘어오지 않습니다. 그 뒤로는 모드를 바꿀 때 재시작이 필요 없습니다. opencode는 시작에 20~25초가 걸립니다.
+이 기능이 들어간 버전으로 올리면, orchestrator가 있는 탭의 **claude 작업 agent**(상시 훅 설치)와 **claude orchestrator**(`hctrl auto on` 확인 규칙과 `/hctrl:auto`), 그리고 **opencode 1.x의 작업 agent**(무인 모드 plugin, orchestrator 없는 탭은 기록용 plugin)와 **opencode orchestrator**(확인 규칙, `/hctrl:auto`, 가드 plugin)가 "재시작 필요"로 표시됩니다(`hook`/`auto`/`oc`/`pre`/`ocperm` 표식). 변경 반영(`hctrl changes`, UI, `_hc` 탭)에서 한 번 재시작하세요. 재시작하기 전에는 훅이나 plugin이 없어 `hctrl auto on`을 해도 질문이 넘어오지 않습니다. 그 뒤로는 모드를 바꿀 때 재시작이 필요 없습니다. opencode는 시작에 20~25초가 걸립니다.
 
 ### 알려진 한계
 

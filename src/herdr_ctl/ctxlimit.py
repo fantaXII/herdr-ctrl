@@ -262,9 +262,122 @@ def _typed(text: str, kind: str) -> bool:
     return _typed_into_opencode(text) if kind == "opencode" else _typed_by_user(text)
 
 
-def _claude_human(sid: str) -> list[str] | None:
-    from .orchestrator import TAIL_BYTES, _user_text, claude_transcript, unwrap_pasted
+def _iso(value) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _claude_human(sid: str, whole: bool = False) -> list[tuple] | None:
+    from .orchestrator import TAIL_BYTES, _user_text, claude_transcript
     path = claude_transcript(sid)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            start = max(0, f.tell() - TAIL_BYTES)
+            f.seek(start)
+            lines = f.read().splitlines()
+            out = _claude_rows(lines, _user_text)
+            if whole and start and not out:  # the last thing typed is further back than the tail
+                f.seek(0)
+                out = _claude_rows(f, _user_text)
+    except OSError:
+        return None
+    return out
+
+
+def _claude_rows(lines, user_text) -> list[tuple]:
+    out = []
+    for raw in lines:
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("isSidechain"):  # a subagent's prompt is written by the agent
+            continue
+        t = user_text(row)
+        if t is not None and _typed(t, "claude"):
+            out.append((_iso(row.get("timestamp")), t.strip()))
+    return out
+
+
+def _ms(value) -> float | None:
+    return value / 1000 if isinstance(value, (int, float)) else None
+
+
+def _opencode_v1_human(sid: str) -> list[tuple] | None:
+    """What a person typed into the session (opencode.db, read-only): parts opencode added itself are synthetic."""
+    import re
+    import sqlite3
+    from .orchestrator import opencode_db
+    if not re.fullmatch(r"ses_[0-9A-Za-z]{8,80}", sid or ""):
+        return None
+    path = opencode_db()
+    if not path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute(
+                "SELECT m.id, p.data, m.time_created FROM message m JOIN part p ON p.message_id = m.id "
+                "WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user' "
+                "ORDER BY m.time_created DESC, m.id, p.id LIMIT 400", (sid,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    by: dict[str, list[str]] = {}
+    order: list[str] = []
+    when: dict[str, float | None] = {}
+    for mid, data, created in rows:
+        try:
+            part = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(part, dict) or part.get("type") != "text" or part.get("synthetic") or not isinstance(part.get("text"), str):
+            continue
+        if mid not in by:
+            order.append(mid)
+            when[mid] = _ms(created)
+        by.setdefault(mid, []).append(part["text"])
+    texts = [(when[m], "".join(by[m]).strip()) for m in reversed(order)]  # oldest first
+    return [(at, t) for at, t in texts if t and _typed(t, "opencode")]
+
+
+def _v2_text(m: dict) -> str:
+    c = m.get("text", m.get("content", m.get("parts")))
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in c if not isinstance(p, dict) or p.get("type") in (None, "text"))
+    return ""
+
+
+def _opencode_v2_human(sid: str, whole: bool = False) -> list[tuple] | None:
+    from . import oc2
+    svc = oc2.current_service()
+    if svc is None or not sid:
+        return None
+    try:
+        res = svc.request("GET", f"/api/session/{sid}/message")
+    except oc2.OcError:
+        return None
+    msgs = [m for m in (res.get("data") if isinstance(res, dict) else res) or [] if isinstance(m, dict) and m.get("type") == "user"]
+    msgs.sort(key=lambda m: (m.get("time") or {}).get("created") or 0)
+    texts = [(_ms((m.get("time") or {}).get("created")), _v2_text(m).strip()) for m in msgs]
+    out = [(at, t) for at, t in texts if t and _typed(t, "opencode")]
+    if whole and not out and isinstance(res, dict) and res.get("cursor"):
+        return None  # only a page was read (newest first): what was typed is further back
+    return out
+
+
+def _agy_human(cid: str) -> list[tuple] | None:
+    from . import agy
+    from .orchestrator import TAIL_BYTES
+    path = agy.transcript_path(cid)
     if path is None:
         return None
     try:
@@ -280,77 +393,19 @@ def _claude_human(sid: str) -> list[str] | None:
             row = json.loads(raw)
         except ValueError:
             continue
-        t = _user_text(row) if isinstance(row, dict) else None
+        t = agy.user_text(row)
         if t is not None and _typed(t, "claude"):
-            out.append(unwrap_pasted(t).strip())
+            out.append((_iso(row.get("created_at")), t.strip()))
     return out
 
 
-def _opencode_v1_human(sid: str) -> list[str] | None:
-    """What a person typed into the session (opencode.db, read-only): parts opencode added itself are synthetic."""
-    import re
-    import sqlite3
-    from .orchestrator import opencode_db
-    if not re.fullmatch(r"ses_[0-9A-Za-z]{8,80}", sid or ""):
-        return None
-    path = opencode_db()
-    if not path.is_file():
-        return None
-    try:
-        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
-        try:
-            rows = con.execute(
-                "SELECT m.id, p.data FROM message m JOIN part p ON p.message_id = m.id "
-                "WHERE m.session_id = ? AND json_extract(m.data, '$.role') = 'user' "
-                "ORDER BY m.time_created DESC, m.id, p.id LIMIT 400", (sid,)).fetchall()
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return None
-    by: dict[str, list[str]] = {}
-    order: list[str] = []
-    for mid, data in rows:
-        try:
-            part = json.loads(data)
-        except ValueError:
-            continue
-        if not isinstance(part, dict) or part.get("type") != "text" or part.get("synthetic") or not isinstance(part.get("text"), str):
-            continue
-        if mid not in by:
-            order.append(mid)
-        by.setdefault(mid, []).append(part["text"])
-    texts = ["".join(by[m]).strip() for m in reversed(order)]  # oldest first
-    return [t for t in texts if t and _typed(t, "opencode")]
-
-
-def _v2_text(m: dict) -> str:
-    c = m.get("text", m.get("content", m.get("parts")))
-    if isinstance(c, str):
-        return c
-    if isinstance(c, list):
-        return "".join(str(p.get("text") or "") if isinstance(p, dict) else str(p) for p in c if not isinstance(p, dict) or p.get("type") in (None, "text"))
-    return ""
-
-
-def _opencode_v2_human(sid: str) -> list[str] | None:
-    from . import oc2
-    svc = oc2.current_service()
-    if svc is None or not sid:
-        return None
-    try:
-        res = svc.request("GET", f"/api/session/{sid}/message")
-    except oc2.OcError:
-        return None
-    msgs = [m for m in (res.get("data") if isinstance(res, dict) else res) or [] if isinstance(m, dict) and m.get("type") == "user"]
-    msgs.sort(key=lambda m: (m.get("time") or {}).get("created") or 0)
-    texts = [_v2_text(m).strip() for m in msgs]
-    return [t for t in texts if t and _typed(t, "opencode")]
-
-
-def human_texts(ctx, name: str) -> list[str] | None:
-    """What a person last typed into `name`'s CURRENT conversation (oldest first), or None when it cannot be read. Read from
-    the conversation's own record: claude jsonl, opencode 1.x database, opencode 2.x service. hctrl's own prompts ("[hctrl]")
-    and the CLIs' wrappers are not the person's (orchestrator._typed_by_user / _typed_into_opencode)."""
+def human_messages(ctx, name: str, whole: bool = False) -> list[tuple] | None:
+    """What a person typed into `name`'s CURRENT conversation as [(epoch or None, text)], oldest first; None when it cannot
+    be read. Read from the conversation's own record: claude jsonl, opencode 1.x database, opencode 2.x service, agy
+    transcript. The text is as recorded (claude's `<pasted_content>` wrapper stays). hctrl's own prompts ("[hctrl]", and
+    the slash commands it sent) and the CLIs' wrappers are not the person's. `whole`: look past the tail that is normally
+    read when it holds nothing typed."""
+    from . import explicit
     from .herdr import HerdrError
     try:
         a = ctx.h.agent_get(name)
@@ -361,12 +416,23 @@ def human_texts(ctx, name: str) -> list[str] | None:
         return None
     sid, kind = str(sess.get("value") or ""), sess.get("agent")
     if kind == "claude":
-        return _claude_human(sid)
-    if kind == "opencode":
+        out = _claude_human(sid, whole)
+    elif kind == "opencode":
         from .ocadapter import adapter_for
         ad = adapter_for(ctx.project)
-        return _opencode_v2_human(sid) if getattr(ad, "major", 1) >= 2 else _opencode_v1_human(sid)
-    return None
+        out = _opencode_v2_human(sid, whole) if getattr(ad, "major", 1) >= 2 else _opencode_v1_human(sid)
+    elif kind == "agy":
+        out = _agy_human(sid)
+    else:
+        return None
+    return None if out is None else explicit.not_sent(ctx.project, name, out)
+
+
+def human_texts(ctx, name: str) -> list[str] | None:
+    """The texts of human_messages, without claude's paste wrapper."""
+    from .orchestrator import unwrap_pasted
+    msgs = human_messages(ctx, name)
+    return None if msgs is None else [unwrap_pasted(t).strip() for _, t in msgs]
 
 
 def quote_requests(texts: list[str] | None) -> list[str]:

@@ -133,3 +133,10 @@ def test_ui_save_with_renames(live):
     assert "탭 ID X → Login" in res["renamed"]
     assert "login-orch" in live.h.agents
     assert detect(make_ctx(live.project, live.h)) == []
+
+
+def test_live_rename_takes_held_commands_along(live):
+    from herdr_ctl import hold
+    hold.record(live.project, None, tab="X", agent="x-orch", command="git push", cwd=str(live.project.root), reason="r")
+    do_rename(live, "X", "Zed")
+    assert [(i["tab"], i["agent"]) for i in hold.items(live.project)] == [("Zed", "zed-orch")]

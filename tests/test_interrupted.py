@@ -152,11 +152,11 @@ def test_the_bridge_records_the_users_stop(env):  # noqa: F811
     assert "session.execution.interrupted" in oc2bridge.EVENT_TYPES
 
 
-def test_the_bridge_records_agents_without_an_orchestrator_but_answers_nothing(tmp_path, monkeypatch):
+def test_the_bridge_looks_after_agents_without_an_orchestrator(tmp_path, monkeypatch):
     monkeypatch.setattr(oa, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "2.4.3", "major": 2})
     ctx = make_ctx(make_project(tmp_path, PLAIN.replace("    unattended: off\n", ""), name="projQ"))
     from herdr_ctl.up import update_sessions
     update_sessions(ctx.project, lambda r: r.update({"o1": {"agent": "opencode", "id": "ses_o1"}}))
     assert oc2bridge.wanted(ctx.project, ctx.cfg)
     assert oc2bridge.llm_session_map(ctx.project, ctx.cfg) == {"ses_o1": "o1"}
-    assert oc2bridge.session_map(ctx.project, ctx.cfg) == {}
+    assert oc2bridge.session_map(ctx.project, ctx.cfg) == {"ses_o1": "o1"}  # their dangerous calls are judged

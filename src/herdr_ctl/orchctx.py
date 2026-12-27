@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import time
 
-from . import ctxlimit, llmwait, review
+from . import ctxlimit, explicit, llmwait, review
 from .state import LockBusy, digest
 
 LOOKBACK_S = 600.0  # as orchresume: a conversation that broke longer before the watcher started is the user's to look at
@@ -110,6 +110,7 @@ class CtxGuard:
         from .watch import restart
         # what the new conversation is told is read from the OLD one: before it is stopped
         texts = ctxlimit.human_texts(ctx, o.name)
+        carried = explicit.carry_out(ctx, tab, o.name)  # a push asked for before stays asked for
         ctxlimit.wait_unblocked(self.h, o.name)
         try:
             res = restart(ctx, o.name, handoff=False, wait_working=False, resume=False, tell=False)
@@ -130,6 +131,7 @@ class CtxGuard:
         said.append(f"[hctrl watch] orchestrator '{o.name}'가 context 한도로 새 대화로 재시작됨 ({reason[:100]})")
         try:
             wait_ready_grace(ctx, o.name)
+            explicit.carry_in(ctx, tab, o.name, carried)
             pb = pending_brief_path(ctx, o.name)
             waiting = review.pending_reviews(self.project, tab.name)
             prompt = ctxlimit.orch_prompt(texts, ctxlimit.work_files(self.project, tab.name), ctxlimit.job_lines(self.project, o.name),

@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict"}
+               "_worker", "_perm-hook", "_safety-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
 
 
 class Fail(Exception):
@@ -81,6 +81,8 @@ def load_ctx(args, verbose_warnings: bool = False) -> Ctx:
         raise Fail("설정 오류로 실행하지 않습니다:\n" + format_issues(issues))
     if verbose_warnings and issues:
         print(format_issues(issues))
+    from . import explicit
+    explicit.since(project)  # conversation text from before the first hctrl with the push judgement is not trusted
     return Ctx(project, cfg, make_herdr(cfg.session), State(project))
 
 
@@ -727,6 +729,13 @@ def cmd_zoom(args) -> int:
     return 0
 
 
+def _print_holds(project, run_id: str) -> None:
+    from . import hold
+    note = hold.note(project, run_id=run_id)
+    if note:
+        print(note)
+
+
 def _finish(ctx, rec, detach: bool) -> int:
     from .runner import execute, spawn_worker, summary
     if detach:
@@ -735,6 +744,7 @@ def _finish(ctx, rec, detach: bool) -> int:
         return 0
     rec = execute(ctx, rec)
     print("\n".join(summary(rec)))
+    _print_holds(ctx.project, rec["id"])
     return 0 if rec["status"] == "done" else 1
 
 
@@ -1321,6 +1331,8 @@ def cmd_send(args) -> int:
         rec = create_job(ctx.project, args.agent, args.text, timeout, actor=str(actor))
         loopcmd.claim(ctx.project, rec)
         record_orch_job(ctx, actor, rec)
+    from . import explicit
+    explicit.record_user(ctx, actor, ctx.cfg.tab(m.tab), "send", args.text, target=m.name)
     return _finish(ctx, rec, args.detach)
 
 
@@ -1372,6 +1384,7 @@ def cmd_wait(args) -> int:
     if "told" in said:
         return 4  # the guidance is on screen: review, answer, wait again
     print("\n".join(summary(rec)))
+    _print_holds(ctx_project, rec["id"])
     if rec["status"] == QUESTION:
         try:  # an orchestrator that is handed the question id by `hctrl wait` has seen it
             from . import unattended as ua
@@ -1383,6 +1396,33 @@ def cmd_wait(args) -> int:
         print("질문 대기: hctrl pending으로 확인하고 hctrl answer <qid> ... 후 다시 hctrl wait " + rec["id"])
         return 3
     return 0 if rec["status"] == "done" else 1
+
+
+def cmd_hold(args) -> int:
+    """hctrl hold [list|show <id>|run <id>|drop <id>]: the refused commands kept for the user. Anyone may look;
+    only the user runs or drops."""
+    from . import hold
+    ctx = load_ctx(args)
+    words = args.words
+    action = words[0] if words else "list"
+    usage = "사용법: hctrl hold [--all] | hold show <id> | hold run <id> [--yes] | hold drop <id>"
+    if action == "list" and len(words) <= 1:
+        print("\n".join(hold.list_lines(ctx.project, everything=args.all)))
+        return 0
+    if action not in ("show", "run", "drop") or len(words) != 2:
+        raise Fail(usage)
+    hid = words[1]
+    if action == "show":
+        print("\n".join(hold.show_lines(hold.load(ctx.project, hid))))
+        return 0
+    actor = current_actor(ctx)
+    if actor.kind != "user":
+        raise ScopeError(f"'hctrl hold {action}'은 사용자만 할 수 있습니다. 결과 파일에 `보류됨: {hid}`을 적고 다른 일을 계속하세요")
+    if action == "drop":
+        hold.drop(ctx.project, hid)
+        print(f"{hid}: 버렸습니다")
+        return 0
+    return hold.run(ctx.project, hid, _confirm_for(actor), yes=args.yes)
 
 
 def cmd_pending(args) -> int:
@@ -1560,6 +1600,21 @@ def cmd_perm_hook(args) -> int:
     return 0
 
 
+def cmd_safety_hook(args) -> int:
+    """claude PreToolUse hook (called by the pre-filter, only for a call with a candidate word). Exit 1 when it cannot
+    judge, so the call is blocked. No actor guard, like _perm-hook."""
+    from . import unattended as ua
+    try:
+        payload = sys.stdin.read()
+        out = ua.safety_hook(load_ctx(args), args.agent, payload)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _safety-hook: {e}", file=sys.stderr)
+        return 1
+    if out:
+        print(out)
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import load_run, stop, summary
     ctx = load_ctx(args)
@@ -1608,6 +1663,7 @@ def cmd_resume(args) -> int:
         return 0
     rec = execute(ctx, rec, resume=True, resend=args.resend)
     print("\n".join(summary(rec)))
+    _print_holds(ctx.project, rec["id"])
     return 0 if rec["status"] == "done" else 1
 
 
@@ -1623,8 +1679,11 @@ def cmd_worker(args) -> int:
 def cmd_ask(args) -> int:
     from .orchestrator import ask
     ctx = load_ctx(args)
-    guard(ctx, current_actor(ctx), "ask")
+    actor = current_actor(ctx)
+    guard(ctx, actor, "ask")
     ask(ctx, args.tab, args.text)
+    from . import explicit
+    explicit.record_user(ctx, actor, ctx.cfg.tab(args.tab), "ask", args.text)
     print(f"orchestrator '{orch_name(ctx.cfg.tab(args.tab).name)}'에게 전달했습니다. 진행은 화면이나 hctrl status로 확인하세요.")
     return 0
 
@@ -2079,6 +2138,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--steps", type=int, help="횟수 기준: orchestrator 지시 횟수")
     s.add_argument("--no-flood-guard", action="store_true", help="폭주 감지 끄기 (이번 구간만)")
     sub.add_parser("pending", help="무인 모드: 답을 기다리는 질문 목록")
+    s = sub.add_parser("hold", help="거절해 남겨 둔 명령: hold [--all] | hold show <id> | hold run <id> | hold drop <id>")
+    s.add_argument("words", nargs="*", help="list | show <id> | run <id> | drop <id>")
+    s.add_argument("--all", action="store_true", help="처리한 것까지 모두 표시")
+    s.add_argument("--yes", "-y", action="store_true", help="run의 확인 질문 생략 (경고가 있으면 생략되지 않음)")
     s = sub.add_parser("answer", help="무인 모드: 질문에 답하기")
     s.add_argument("qid")
     s.add_argument("text", nargs="*", help="텍스트 답 / 선택지 번호·이름 / allow / deny [사유]")
@@ -2088,6 +2151,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("_update-check")
     sub.add_parser("_sync-manifests")
     s = sub.add_parser("_perm-hook")
+    s.add_argument("agent")
+    s = sub.add_parser("_safety-hook")
     s.add_argument("agent")
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
@@ -2104,14 +2169,14 @@ def build_parser() -> argparse.ArgumentParser:
 HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down, "status": cmd_status,
             "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
-            "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer, "hold": cmd_hold,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task, "diff": cmd_diff, "verdict": cmd_verdict}
 
 
 # commands that may still be running when `hctrl update` swaps the .pyz (launcher/open handled in main)
 LONG_RUNNING = {"watch", "_worker", "_oc2-bridge", "ui", "run", "loop", "resume", "wait", "ask", "send", "up", "down", "changes",
-                "restart", "init", "role"}
+                "restart", "init", "role", "hold"}
 
 
 def _ordered_argv(argv: list[str]) -> list[str]:
