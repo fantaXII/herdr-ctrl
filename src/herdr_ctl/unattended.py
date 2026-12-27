@@ -771,6 +771,41 @@ def policy_escalation(ctx, tab, tool_name: str, tool_input: dict, cwd: str | Non
     return None
 
 
+FLOW_REASON_KEY = "('.herdr-flow')"
+FLOW_PATH_RE = re.compile(r"\.herdr-flow/(?:work|runs)/[^\s'\"`;&|<>()$]*", re.IGNORECASE)  # an absolute prefix stays: policy reads it
+AUTO_DENY_MAX, AUTO_DENY_WINDOW_S = 3, 600
+AUTO_DENY_MSG = ("[hctrl 자동 거절] 셸 명령에 .herdr-flow 경로를 넣지 마세요. 그 아래 작업·결과 파일은 셸이 아니라 "
+                 "Read 도구로 읽으세요. (무인 모드라 hctrl이 사용자 승인을 기다리지 않고 거절했습니다)")
+
+
+def _scrub_flow_paths(v):
+    """tool_input with every .herdr-flow/work|runs/... path (no `..`) replaced by a plain word."""
+    def sub(m):
+        return "<flow>" if ".." not in m.group(0).split("/") else m.group(0)
+    if isinstance(v, str):
+        return FLOW_PATH_RE.sub(sub, v)
+    if isinstance(v, dict):
+        return {k: _scrub_flow_paths(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_scrub_flow_paths(x) for x in v]
+    return v
+
+
+def flow_path_only(ctx, tab, tool: str, tinput: dict, cwd: str | None, why: str) -> bool:
+    """True when `why` (from policy_escalation) is the .herdr-flow item alone and every mention in this shell
+    command is a path under .herdr-flow/work/ or .herdr-flow/runs/: the agent is told to use Read instead."""
+    if tool != "Bash" or FLOW_REASON_KEY not in why or not isinstance(tinput.get("command"), str):
+        return False
+    return policy_escalation(ctx, tab, tool, _scrub_flow_paths(tinput), cwd) is None
+
+
+def recent_auto_denies(project: Project, agent: str, now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    return sum(1 for r in read_audit(project)
+               if r.get("event") == "auto_denied" and r.get("agent") == agent
+               and now - float(r.get("ts") or 0) <= AUTO_DENY_WINDOW_S)
+
+
 def _strings(v) -> list[str]:
     if isinstance(v, str):
         return [v]
@@ -1020,6 +1055,12 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
             return ""
         kind = "permission"
         why = policy_escalation(ctx, tab, tool, tinput, data.get("cwd"))
+        if why and flow_path_only(ctx, tab, tool, tinput, data.get("cwd"), why) \
+                and recent_auto_denies(ctx.project, agent) < AUTO_DENY_MAX:
+            audit(ctx.project, "auto_denied", {"agent": agent, "tab": tab.name, "tool_name": tool}, reason=why)
+            dec = {"behavior": "deny", "message": AUTO_DENY_MSG}
+            return json.dumps({"hookSpecificOutput": {"hookEventName": HOOK_EVENT, "decision": dec}},
+                              ensure_ascii=False)
         if why:
             audit(ctx.project, "escalated", {"agent": agent, "tab": tab.name, "tool_name": tool}, reason=why)
             ctx.h.notify(f"hctrl: {agent} 승인 요청 → 사용자", f"{why}. 화면에서 직접 처리하세요")

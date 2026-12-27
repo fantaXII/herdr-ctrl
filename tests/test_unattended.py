@@ -847,3 +847,93 @@ def test_really_finished_without_out_still_fails(actx, monkeypatch):
     rec = execute(actx, create_run(actx.project, actx.cfg.flows["one"]))
     assert rec["status"] == "failed" and "결과 파일" in rec["steps"][0]["error"]
     assert time.time() - t0 < 3
+
+
+# ------------------------------------------------- auto deny of .herdr-flow/work|runs shell commands
+def _auto_denied(ctx):
+    return [r for r in ua.read_audit(ctx.project) if r["event"] == "auto_denied"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat .herdr-flow/work/dev-team/task.md",
+    "cat .herdr-flow/runs/r0001/step-1.md && ls .herdr-flow/work/dev-team/",
+    "cat {root}/.herdr-flow/runs/r0001/step-1.md",
+])
+def test_flow_work_runs_shell_command_is_auto_denied(actx, cmd):
+    cmd = cmd.format(root=actx.project.root)
+    out = ua.run_hook(actx, "x1", payload("Bash", {"command": cmd}, cwd=str(actx.project.root)))
+    dec = json.loads(out)["hookSpecificOutput"]["decision"]
+    assert dec["behavior"] == "deny" and "Read 도구" in dec["message"] and "자동 거절" in dec["message"]
+    assert len(_auto_denied(actx)) == 1 and _auto_denied(actx)[0]["agent"] == "x1" and _auto_denied(actx)[0]["reason"]
+    assert not ua.pending(actx.project) and not ua.all_questions(actx.project)
+    assert not actx.h.notifications
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat .herdr-flow/work/dev-team/task.md .herdr-flow/config.yaml",
+    "cat .herdr-flow/work/x/task.md .herdr-flow/roles/x1.md",
+    "ls .herdr-flow",
+    "cd .herdr-flow && ls work",
+    "git diff -- ':!.herdr-flow'",
+    "cat .herdr-flow/work/../config.yaml",
+    "cat .herdr-flow/work/a.md; hctrl status",
+    "cat .herdr-flow/work/a.md ~/.claude/settings.json",
+    "cat .herdr-flow/work/a.md; git push origin main",
+])
+def test_mixed_flow_shell_command_still_goes_to_the_user(actx, cmd):
+    out = ua.run_hook(actx, "x1", payload("Bash", {"command": cmd}, cwd=str(actx.project.root)))
+    assert out == "" and not _auto_denied(actx)
+    assert json.loads(ua.audit_path(actx.project).read_text().splitlines()[-1])["event"] == "escalated"
+    assert actx.h.notifications
+
+
+def test_auto_deny_stops_after_three_in_ten_minutes(actx):
+    p = payload("Bash", {"command": "cat .herdr-flow/work/x/task.md"}, cwd=str(actx.project.root))
+    for _ in range(3):
+        assert json.loads(ua.run_hook(actx, "x1", p))["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+    assert ua.run_hook(actx, "x1", p) == ""  # the 4th goes to the user
+    assert len(_auto_denied(actx)) == 3 and actx.h.notifications
+    # another agent has its own count
+    assert json.loads(ua.run_hook(actx, "x2", p))["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+
+def test_auto_denies_older_than_ten_minutes_do_not_count(actx):
+    old = time.time() - 700
+    for _ in range(3):
+        ua.audit(actx.project, "auto_denied", {"agent": "x1", "tab": "X", "tool_name": "Bash"}, reason="r")
+    path = ua.audit_path(actx.project)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text("".join(json.dumps({**r, "ts": old}) + "\n" for r in rows))
+    p = payload("Bash", {"command": "cat .herdr-flow/work/x/task.md"}, cwd=str(actx.project.root))
+    assert json.loads(ua.run_hook(actx, "x1", p))["hookSpecificOutput"]["decision"]["behavior"] == "deny"
+
+
+def test_auto_deny_not_in_questions_mode_and_not_for_file_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    ctx = make(tmp_path / "a", "questions")
+    p = payload("Bash", {"command": "cat .herdr-flow/work/x/task.md"}, cwd=str(ctx.project.root))
+    assert ua.run_hook(ctx, "x1", p) == "" and not _auto_denied(ctx)
+    ctx2 = make(tmp_path / "b", "approve")
+    w = payload("Write", {"file_path": ".herdr-flow/work/x/task.md", "content": "x"}, cwd=str(ctx2.project.root))
+    assert ua.run_hook(ctx2, "x1", w) == "" and not _auto_denied(ctx2)
+
+
+def test_auto_deny_reaches_opencode_and_agy_translations(actx):
+    from herdr_ctl import agyresp
+    from herdr_ctl import ocadapter as oa
+    from herdr_ctl.oc2bridge import Bridge  # noqa: F401  (the v2 path shares OpenCodeV2.from_decision)
+    cmd = "cat .herdr-flow/runs/r0001/step-1.md"
+    # opencode 2.x: the shell action arrives as a Bash request and the refusal keeps its message
+    common = oa.OpenCodeV2().to_common("permission", {"action": "shell", "resources": [cmd]}, str(actx.project.root))
+    out = ua.run_hook(actx, "x1", json.dumps(common), kinds=("claude", "opencode"))
+    res = oa.OpenCodeV2.from_decision("permission", out)
+    assert res["decision"] == "reject" and "Read 도구" in res["message"]
+    # opencode 1.x: a bash permission reaches the same policy and is rejected
+    common = oa.OpenCodeV1().to_common("permission", {"permission": "bash", "metadata": {"command": cmd}}, str(actx.project.root))
+    out = ua.run_hook(actx, "x1", json.dumps(common), kinds=("claude", "opencode"))
+    assert oa.OpenCodeV1.from_decision("permission", out) == {"reply": "reject"}
+    # agy: the shell dialog's deny key is pressed
+    d = {"kind": "permission", "tool_name": "Bash", "tool_input": {"command": cmd}, "allow": "1", "deny": "4"}
+    out = ua.run_hook(actx, "x1", agyresp.payload_for(d, str(actx.project.root)), kinds=("claude", "agy"))
+    assert agyresp.key_for(d, out) == "4"
+    assert len(_auto_denied(actx)) == 3

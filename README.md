@@ -867,6 +867,8 @@ tabs:
 | `questions` (`hctrl auto`에서는 `answer`) | orchestrator | 사용자 |
 | `approve` | orchestrator | orchestrator (아래 안전장치 통과 시) |
 
+`approve`에서 작업 agent의 셸 명령이 `.herdr-flow/work/`·`.herdr-flow/runs/` 아래 경로만 언급해 걸리면, 사용자에게 올려 기다리지 않고 hctrl이 **자동 거절**하며 Read 도구를 쓰라고 알려 줍니다(기록 `auto_denied`, 알림 없음). 같은 agent가 10분 안에 3번 받으면 그다음부터는 사용자에게 올립니다. `config.yaml`·`roles/`·맨 `.herdr-flow`·hctrl 명령·deny 목록 등이 섞이면 기존처럼 사용자에게 올립니다. 거절 문구는 claude와 opencode 2.x에 전해집니다(opencode 1.x는 reject만, agy는 거절 키만).
+
 ### 켜고 끄기: `hctrl auto` / `/hctrl:auto` / UI
 
 ```bash

@@ -1087,7 +1087,7 @@ opencode 1.x는 이 PC에 없어 확인하지 못했습니다. herdr 0.9.5.
 - 탭을 지워도 `approvals/<탭>.json`은 남습니다(경로·내용이 같아야 쓰임).
 - opencode 1.x는 `readonly`가 적용되지 않고 확인하지 못했습니다.
 - agy의 승인 창·출력 한도·`wait`, opencode 2.x의 `wait`는 아직 재지 못했습니다(§10 0단계).
-- 무인에서 작업 agent의 셸 명령에 `.herdr-flow` 같은 글자가 있으면 읽기 전용이어도 사용자에게 올라가 run이 기다립니다. 작업 규칙 문장으로 줄일 뿐이고 LLM이 지키지 않을 수 있습니다.
+- 무인(approve)에서 작업 agent의 셸 명령이 `.herdr-flow/work/`·`.herdr-flow/runs/` 아래 경로만 언급하면 hctrl이 자동 거절하고 Read 도구를 쓰라고 알립니다(`auto_denied`, 같은 agent가 10분 안에 3번 받으면 그다음부터는 사용자에게 올립니다). config.yaml·roles/·맨 `.herdr-flow`·hctrl 명령 등이 섞이면 읽기 전용이어도 사용자에게 올라가 run이 기다립니다. agy는 거절 키만 누르므로 메시지가 전해지지 않고, opencode 1.x plugin도 메시지 없이 reject만 보냅니다.
 - 셸 출력 한도는 각 CLI의 기본 설정에서 잰 값입니다. 사용자가 낮추면 쪽이 잘릴 수 있고, 열람 검사는 이를 모릅니다.
 - 사용자가 직접 입력한 시각을 읽지 못하면(대화 기록 없음) 끝난 무인 구간 뒤에는 무인으로 봅니다. 사용자가 직접 시작하면 됩니다.
 
