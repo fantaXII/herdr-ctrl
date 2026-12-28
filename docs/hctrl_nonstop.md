@@ -452,7 +452,7 @@
 
 ### R1: 위험 명령·보호 거절 + 보류 목록 + push 명시 판단 + bridge 수명·알림
 
-**상태: R1-0~R1-7 구현 완료(2026-12-27, 릴리스 전).** 아래 항목은 계획 당시의 범위이고, 구현하며 달라진 것은 각 절의 "구현에서 정한 것"에 있다.
+**상태: R1-0~R1-7 구현 완료(2026-12-27, v2.44.0으로 릴리스).** 아래 항목은 계획 당시의 범위이고, 구현하며 달라진 것은 각 절의 "구현에서 정한 것"에 있다.
 
 **R1-0 추가 실측(완료, §9.9. 코드 변경 없음)**: 시험 항목과 나쁜 결과가 나왔을 때의 대안은 §8의 표. 완료 기준: 각 항목에 방법·버전·결과(됨/안 됨/확인 못 함)가 §9에 있다.
 
@@ -472,13 +472,13 @@
 
 ### R2: opencode 2.x 읽기 허용 + readonly orchestrator 거절 + 인수인계 예외 (R1 뒤)
 
-**상태: 구현 완료(2026-12-28, 릴리스 전).** 구현하며 정한 것은 §3.4.8, 실측은 §9.11.
+**상태: 구현 완료(2026-12-28, v2.45.0으로 릴리스).** 구현하며 정한 것은 §3.4.8, 실측은 §9.11.
 
 고칠 곳: `oc2.permissions_for`(readonly orchestrator 규칙: 읽기 허용 → 제외 ask → `hctrl *` allow → 인수인계 allow(상대·절대 두 형태) → `hctrl auto on *` ask 순서), `oc2bridge`(orchestrator 세션 `orch_agents`도 요청 대상으로, `pending`·`wanted`·idle 조건, 예외 외 모든 action 거절, 무해한 읽기 `once`), `safety.py`(읽기 판정 함수는 R1-1에 있다), `up.fingerprint`의 `ocperm` 갱신. 테스트: 규칙 순서(§3.4.8), 읽기 허용·제외 형태(§9.4 목록), 무해한 읽기(`2>/dev/null`, `.env.example`, `sed -n`)는 `once`, 쓰기·실행 형태는 reject+안내, 모든 action 거절, `hctrl auto on`·인수인계 예외, 모드 `off`에서도 동작, 거절이 보류 목록에 안 적힘, claude·agy 불변. 완료 기준: 가짜 service 위에서 readonly orchestrator가 승인 창 없이 읽기는 하고 나머지는 안내를 받는다. 읽기 허용은 R1의 bridge 해석 없이는 나가지 않는다.
 
 ### R3: 새 탭 작업 agent `auto` 기본값 (R1 뒤, R2와 독립)
 
-**상태: 구현 완료(2026-12-28, 릴리스 전).**
+**상태: 구현 완료(2026-12-28, v2.46.0으로 릴리스).**
 
 고칠 곳(M4): `init_cmd.ask_tab`(`hctrl init`, `hctrl tab add`), `init_cmd.run_init_template`, `templates.instantiate` + `builtin_templates/*.yaml` 5종(지금 `permission` 생략), `ui.default_config`(최초 config 생성), `ui_page.html`의 `newAutoDefault`(396행)와 `ui.py`가 내려주는 `opencode_major`. 새 탭의 작업 agent `permission`을 설정 파일에 **명시해 기록**한다(기존 탭의 기본 `edit`은 그대로, orchestrator는 `readonly` 그대로). 예외로 `edit`: opencode 무인 탭, opencode 1.x 또는 버전을 모르는 경우(`opencode_major() is None`), agy(시험 전까지), 이미 `permission`이 있는 agent. 한 곳(`config.py`의 helper)에서 결정하고 UI는 같은 규칙을 따르게 한다. 테스트: 기존 설정 파일이 바뀌지 않는지, 새 탭만 `auto`인지, 위 예외, 템플릿·UI 기본값. 완료 기준: R1이 이미 나간 버전에서만 낸다.
 
