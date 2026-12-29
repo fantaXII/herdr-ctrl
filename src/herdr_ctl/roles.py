@@ -272,7 +272,7 @@ ORCH_LOOP_RULES = """## loop (통과할 때까지 자동 반복)
 - `hctrl wait`의 결과:
   - 검토 대기(exit 4): 안내대로 `hctrl diff <run-id>`로 변경을 다 읽고 `hctrl verdict <run-id> pass` 또는 `fail '고칠 점'`, 그리고 다시 `hctrl wait`. 결과 파일의 주장만 믿고 판정하지 않고, agent가 돌린 테스트는 다시 돌리지 말고 결과 파일을 읽습니다.
   - 질문 대기(exit 3): `hctrl pending`, `hctrl answer`.
-- 결과 파일은 Read 도구로 읽고, `hctrl` 명령은 한 번에 하나씩 경로를 그대로 적습니다 (변수·`;`·`&&`로 묶으면 승인 창이 뜹니다).
+- 결과 파일은 Read 도구로 읽고, `hctrl` 명령은 한 번에 하나씩 경로를 그대로 적습니다 (변수·`;`·`&&`로 묶으면 {stopped}).
 - loop가 도는 동안 이 탭에 `hctrl send`/`run`을 하지 않습니다.
 - 끝나면 `{runs}/<run-id>/summary.md`를 확인해 보고합니다. 회차 초과면 사용자 의견을 받아 `hctrl loop {tab} --continue "<의견>" --detach`.
 - 무인 중에는 사용자가 승인한 작업만 시작됩니다. 거절되면 다시 시도하지 말고 사용자를 기다립니다.
@@ -326,6 +326,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
     flows = [f for f in cfg.flows.values()
              if all(cfg.member(s.target) and cfg.member(s.target).tab == tab.name for s in f.steps)]
     lim = tab.limits
+    stopped = "거절됨" if orch.guarded_orch else "승인 창"  # what happens to a command hctrl's rules do not allow
     lines = [
         f"# orchestrator 규칙: 탭 {tab.name} ({orch.name})", "",
         f"당신은 프로젝트 '{cfg.session}' 탭 '{tab.name}'의 지휘자입니다. 직접 코딩하지 않고, 일을 나누고 지시하고 결과를 검토합니다.",
@@ -349,9 +350,9 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "  지시에 결과 파일 경로를 직접 넣을 필요는 없습니다. hctrl이 결과 파일 경로를 붙여 줍니다.",
         "- `hctrl status` 상태 확인, `hctrl stop <id>` 중단",
         "- `hctrl diff <run-id> [파일]` loop의 변경 보기, `hctrl verdict <run-id> pass|fail` 검토에 답하기",
-        "- `hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다(승인 창). `hctrl diff`는 이미 쪽으로 나뉩니다",
+        f"- `hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다({stopped}). `hctrl diff`는 이미 쪽으로 나뉩니다",
         (f"- `hctrl task {tab.name} --goal … --done …` 작업 저장 (덧붙이기 `--add`, 보기 `hctrl task {tab.name}`). "
-         "값은 작은따옴표로 감쌉니다(큰따옴표는 `$`가 펼쳐짐). 여러 줄 값에서 줄을 `#`로 시작하지 않습니다(승인 창)"),
+         f"값은 작은따옴표로 감쌉니다(큰따옴표는 `$`가 펼쳐짐). 여러 줄 값에서 줄을 `#`로 시작하지 않습니다({stopped})"),
         "- `hctrl wait`가 백그라운드 실행으로 넘어가면 다시 부르지 말고, 끝났다는 알림이 오면 알려 준 출력 파일을 읽습니다.",
         "- `hctrl role <agent> \"<새 역할 한 줄>\" --reason \"<이유>\"` 역할 조정 "
         f"(정책: {tab.role_update}; confirm이면 사용자 승인 후 반영)",
@@ -368,7 +369,8 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "LLM 오류로 멈춘 agent는 hctrl이 알아서 이어서 하라고 다시 지시합니다 (같은 지시 재전송이 아님).",
         "- 같은 파일을 두 agent에게 동시에 맡기지 않습니다.",
         "", ORCH_DECISION_RULES.rstrip(),
-        "", ORCH_LOOP_RULES.format(tab=tab.name, runs=project.runs_dir).rstrip(),
+        "", ORCH_LOOP_RULES.format(tab=tab.name, runs=project.runs_dir,
+                                   stopped="거절됩니다" if orch.guarded_orch else "승인 창이 뜹니다").rstrip(),
         "", "## 상한 (hctrl이 강제)",
         f"- 사용자의 지시 1회(hctrl ask 또는 이 창에 직접 입력)당 지시 {lim['max_steps_per_ask']}회, {lim['max_minutes_per_ask']}분(작업 agent를 기다린 시간과 쉬는 시간 제외), "
         f"같은 agent에게 같은 지시 반복 {lim['max_retries_per_agent']}회",
@@ -382,6 +384,11 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
     if _readonly_opencode2(project, orch):
         lines.append("- 셸에서는 읽기 명령과 `hctrl`만 실행됩니다. 파일 수정·테스트·그 밖의 실행은 시도하지 말고 작업 agent에게 맡기세요. "
                      "`hctrl auto on`은 다른 명령 없이 한 줄로 실행합니다.")
+    if orch.guarded_orch:
+        lines.append("- 셸에서는 읽기 명령과 `hctrl`만 실행되고, 파일은 자기 인수인계 파일만 쓸 수 있습니다. 그 밖의 파일 수정·테스트·"
+                     "실행은 시도하지 말고 작업 agent에게 맡기세요 (승인 창 없이 거절됩니다). 웹 검색·웹 페이지 읽기 같은 조사는 "
+                     "직접 해도 됩니다. `hctrl auto on`은 다른 명령 없이 한 줄로 실행합니다. 사용자만 정할 수 있는 일은 "
+                     "AskUserQuestion으로 물으세요.")
     lines += [
         "", "## 무인 모드 (켜져 있을 때)",
         f"무인 모드는 실행 중에 켜고 끕니다 (이 탭의 시작 기본 모드: {tab.unattended}). 지금 상태는 `hctrl auto`로 확인합니다. "

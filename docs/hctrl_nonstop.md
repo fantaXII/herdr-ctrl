@@ -299,6 +299,14 @@
 | `.herdr-flow/work`, `runs`, 인수인계 파일 | 계속 허용 |
 | `hctrl hold run`·`hctrl hold drop`·`hctrl auto on` | agent가 못 쓴다(`current_actor`가 agent·orchestrator를 거부하고, 쉘 창을 거치는 `herdr pane run` 우회는 위 `herdr` 거절이 막는다). 단 python 등으로 herdr 소켓을 직접 쓰는 우회는 막지 못한다(§5) |
 
+**불러오기와 읽기의 구분 (2026-12-30, A5 변경).** 사용자가 release를 시켰는데 agent의 `set -a && . ./.env && set +a && <release 명령>`이 `.env` 읽기로 단순 거절되고 보류에도 남지 않아 사용자가 직접 입력해야 했다. 값을 보여 주는 것과 환경 변수로 불러오는 것을 나눈다.
+
+- 허용: 작업 폴더 안의 `.env`를 `source`/`.`로 불러오고, 같은 줄의 나머지가 `set -a`/`set +a`/`set -o allexport`류, 작업 폴더 안으로의 `cd`, push·배포 명령뿐이며, 그 push·배포를 사용자가 모두 명시한 경우. push·배포가 하나도 없으면 지금처럼 거절한다.
+- 명시되지 않았으면 그 push·배포로 **보류**한다(`hold run`으로 실행). 바꾸지 않는 실행(`--dry-run` 등)만 있고 명시가 없으면 거절한다. 강제 push 등 기존 보류는 그대로다.
+- 거절: `echo`·`env`·`printenv`가 섞인 줄, `set -x`·`bash -x`·`bash -c`·`eval`, 파이프·파일 출력(`2>&1`, `/dev/null` 제외), 변수·치환·글롭이 든 인자, 대입·`sudo`·`env` 접두, 다른 프로그램을 실행시키는 인자(`release-it`은 스위치·버전·정해진 값만, `git`은 `push` 앞 옵션 금지·`--receive-pack`·`ext::` 금지, 내장 배포 명령의 `--config`·`--script-shell` 등 금지, `make`는 `이름=값`만), 인자에 `.env` 경로를 주는 것.
+- 불러오는 파일이 `이름=값`·주석 줄만이 아니면 보류한다. bash는 그 밖의 줄을 실행하고 오류 메시지에 값을 출력한다.
+- 한계: 실행한 도구 자체(설정 파일의 훅, 배포 스크립트, git 훅)가 값을 출력하는 것은 막지 못한다. agent가 그 설정이나 `.env`(`PATH` 등)를 먼저 고친 경우도 같다. `npm run release`·`yarn release` 같은 프로젝트 스크립트는 배포로 알아보지 않는다(후보 걸름망이 모든 `npm run`·`yarn` 호출을 잡아야 해서 뺐다). `deploy_commands`에 넣는다.
+
 `git show`·`diff`·`blame`·`grep`·`log -p`에 `.env` 경로를 주는 것도 읽기다. 설정 보호는 `.herdr-flow`·`.claude` 폴더 자체의 삭제를 포함하고, 그 바깥의 큰 폴더는 삭제 규칙에 맡긴다.
 
 보호 대상 거절 문구는 한 곳에서 만든다(opencode는 reject message, claude는 훅 reason). 거절은 감사 기록(`unattended.audit`)에 남기되 알림은 보내지 않는다.
@@ -407,7 +415,7 @@
 
 ### 3.7 설정: `deploy_commands`와 문구 (M4, **확정(설계)**)
 
-- `config.yaml` **최상위** 키 `deploy_commands`: 문자열 목록(예: `["make deploy", "./scripts/release.sh"]`). 흔한 배포 명령은 코드에 내장한다(`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release create`·`upload`·`edit`·`delete`(조회 `view`·`list`·`download`는 배포가 아니다), `twine upload`, `cargo publish`, `gem push`). 일치는 **단어 단위 접두 일치**(명령 argv의 앞 단어들이 같으면 일치, `npm publish --tag x`는 일치, `npm publishes`는 불일치)이고 정규식이 아니다. 앞의 환경 변수·`sudo`·경로는 벗기고 비교한다.
+- `config.yaml` **최상위** 키 `deploy_commands`: 문자열 목록(예: `["make deploy", "./scripts/release.sh"]`). 흔한 배포 명령은 코드에 내장한다(`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release create`·`upload`·`edit`·`delete`(조회 `view`·`list`·`download`는 배포가 아니다), `twine upload`, `cargo publish`, `gem push`, `release-it`, `semantic-release`(뒤의 둘은 `yarn`/`npx`/`pnpm`/`npm exec`/`yarn run` 접두도 인식하고, `--dry-run`·`--release-version`·`--changelog`·`--help`·`--version` 실행은 보류하지 않는다. 2026-12-30)). 일치는 **단어 단위 접두 일치**(명령 argv의 앞 단어들이 같으면 일치, `npm publish --tag x`는 일치, `npm publishes`는 불일치)이고 정규식이 아니다. 앞의 환경 변수·`sudo`·경로는 벗기고 비교한다.
 - 검증: `config.TOP_KEYS`에 `deploy_commands`를 더하고, 비어 있지 않은 문자열의 목록인지·공백 단어가 있는지 확인한다(`config.py`의 다른 검증과 같은 방식). UI(설정 화면)에 편집 항목을 더한다. 내장 + 사용자 목록을 합쳐 `secure_dir/safety/deploy_commands.json`에 쓴다(§3.4.3).
 - 갱신한 문구·문서(R1-7에서 처리. 아래 줄 번호는 계획 당시의 것): `roles.py`(350행 "`hctrl` 출력을 `| head`·`| grep`으로 잇지 않습니다(승인 창)": claude 2.1.337은 `hctrl … | head`를 승인 없이 실행하지만(§9.9) 다른 CLI 때문에 문구는 유지, 391~392행 "무인 모드에서 삭제·배포는 deny 후 보고": 새 보류 목록·push 규칙으로 갱신), `builtin_templates/*.yaml`(5종; `dev-team.yaml`의 `## 무인 모드` 안내와 R3의 `permission`), README(위 deny 예시 불일치, opencode 권한표 445행, 보류 목록·push 규칙·`deploy_commands`·거절 문구 절).
 
@@ -510,9 +518,11 @@
 | A2 | 배포는 `npm publish`, `docker push`, `gh release` 등 흔한 배포 명령을 기본 목록으로 넣고, 사내 명령은 사용자가 설정에 추가. push와 같은 규칙(요청에 명시했을 때만) (§3.6, §3.7) |
 | A3 | 강제 push는 명시돼도 보류 |
 | A4 | opencode 무인 탭과 opencode 1.x의 작업 agent 기본값은 `edit` |
-| A5 | `.env` 읽기는 묻지 않고 거절+안내 |
+| A5 | `.env` 읽기는 묻지 않고 거절+안내. 2026-12-30 변경: push·배포를 위해 환경 변수로 불러오는 것은 읽기로 보지 않는다(§3.4.7) |
 | A6 | claude orchestrator의 거절은 다음 범위, agy는 실측 뒤 |
 | A7 | worktree는 권장 안내만. `.herdr-flow` 자동 거절 확대는 이번 범위 밖 |
+
+A6의 claude 부분은 `docs/hctrl_orch_nonstop.md`로 이어진다.
 
 **확정(설계)** (이 문서가 정한 것, 사용자가 직접 말한 것이 아님. 아래 `F`·`B`·`M`·`m`·`G` 번호는 본문 절 제목에서 이 항목을 가리키는 이름이다):
 

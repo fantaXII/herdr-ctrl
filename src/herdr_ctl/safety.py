@@ -13,6 +13,7 @@ only prevent accidents; they are not a security boundary (§5).
 """
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import subprocess
@@ -34,7 +35,17 @@ REGENERABLE = frozenset(("node_modules", "build", "dist", "__pycache__", ".venv"
                          ".mypy_cache", ".ruff_cache", ".tox"))
 BUILTIN_DEPLOY = ("npm publish", "yarn publish", "pnpm publish", "docker push", "docker compose push",
                   "gh release create", "gh release upload", "gh release edit", "gh release delete", "twine upload",
-                  "cargo publish", "gem push")
+                  "cargo publish", "gem push", "release-it", "semantic-release")
+# the release tools are also known behind a package runner (`yarn release-it`, `npx semantic-release`)
+_RELEASE_TOOLS = ("release-it", "semantic-release")
+_RUNNERS = ("npx", "yarn", "pnpm", "npm", "bunx")
+_RUNNER_WORDS = ("exec", "run", "dlx", "x")
+_RUNNER_VALUE = ("-p", "--package", "-c", "--call", "-C", "--cwd", "--dir", "--prefix", "-w", "--workspace", "-F",
+                 "--filter")
+_RUNNER_PLAIN = ("--yes", "-y", "--no-install", "--no", "--")  # options that change neither what runs nor where
+# runs of a release tool that only tell what it would do
+_CHANGES_NOTHING = frozenset(("--release-version", "--changelog", "--dry-run", "--dry-run=true", "--help", "--version"))
+_DRY_RUN_OFF = frozenset(("--no-dry-run", "--dry-run=false", "--dryRun=false", "--no-dryRun"))
 
 # ------------------------------------------------------------------ candidates
 # The single source of the coarse net: claude's prefilter regex and opencode's ask patterns are made from it.
@@ -101,7 +112,7 @@ def opencode_edit_patterns(secure_dir: str) -> list[str]:
 
 
 # matcher of claude's PreToolUse hook
-CLAUDE_TOOLS = "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit"
+CLAUDE_TOOLS = "Bash|Read|Grep|Glob|Edit|Write|MultiEdit|NotebookEdit|Monitor"  # Monitor runs a shell command too
 
 # opencode 2.x read-only allow list and the exclusions put after it (§3.3, the readonly orchestrator's rules)
 _GIT_READ = ("status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe", "config --get")
@@ -118,8 +129,10 @@ READ_EXCLUDE_PATTERNS = ("*>*", "*--output*", "*--ext-diff*", "*-exec*", "*-ok*"
 
 
 # ------------------------------------------------------------------ messages
-MSG_ENV = ("[hctrl 거절] `.env`는 읽지 않습니다. 필요한 변수 이름은 `.env.example`이나 문서를 보세요. "
-           "값이 꼭 필요하면 결과 파일에 이유를 적고 다른 일을 계속하세요.")
+MSG_ENV = ("[hctrl 거절] `.env`는 읽지 않습니다. 필요한 변수가 이미 환경에 있는지 이름만 확인하세요"
+           "(예: `[ -n \"$GITHUB_TOKEN\" ] && echo 있음`). 있으면 `.env` 없이 실행하세요. 사용자가 push·배포를 시켰고 "
+           "변수가 없으면 `set -a && . ./.env && set +a && <push·배포 명령>`만 한 줄로 실행할 수 있습니다. 필요한 변수 "
+           "이름은 `.env.example`이나 문서를 보세요. 값이 꼭 필요하면 결과 파일에 이유를 적고 다른 일을 계속하세요.")
 MSG_CONFIG = ("[hctrl 거절] hctrl·claude의 설정과 상태 파일은 agent가 고치지 않습니다: {what}. "
               "필요한 설정 변경은 결과 파일에 적어 사용자에게 알리고 다른 일을 계속하세요.")
 MSG_HERDR = ("[hctrl 거절] `herdr`를 직접 부르지 않습니다. `hctrl` 명령(hctrl status, hctrl send, hctrl wait)을 "
@@ -129,6 +142,18 @@ MSG_UNSURE = ("[hctrl 거절] 삭제·되돌리기 대상을 확정할 수 없�
               "적어 따로 실행하세요.")
 MSG_ABSOLUTE = ("[hctrl 거절] 명령이 실행될 폴더를 확인할 수 없습니다. `rm /절대/경로/파일`처럼 절대 경로로 "
                 "다시 실행하세요.")
+# a readonly orchestrator (claude, opencode 2.x)
+MSG_READONLY = ("[hctrl 자동 거절] orchestrator(readonly)는 이 명령을 직접 실행하지 않습니다. 파일 수정·실행은 작업 "
+                "agent에게 `hctrl send <agent> \"...\"`로 맡기고, 파일은 Read 도구로 읽으세요. 직접 승인하며 쓰려면 "
+                "사용자가 `permission: ask`로 바꿔야 합니다.")
+MSG_AUTO_ALONE = ("[hctrl 거절] `hctrl auto on`은 사용자 확인을 받는 명령이라 다른 명령과 함께 실행하지 않습니다. "
+                  "`hctrl auto on …` 한 줄만 따로 실행하세요.")
+MSG_HCTRL_LITERAL = ("[hctrl 거절] `hctrl` 명령은 하위 명령과 인자를 변수·`{}`·와일드카드 없이 그대로 적어 실행하세요. "
+                     "글자 그대로의 `{}`·`*`는 따옴표로 감쌉니다.")
+MSG_MODE_TOOL = ("[hctrl 거절] orchestrator(readonly)는 모드를 바꾸거나 worktree를 만드는 도구를 쓰지 않습니다. "
+                 "계획은 답변에 적고, 실행은 작업 agent에게 `hctrl send <agent> \"...\"`로 맡기세요.")
+MSG_DIALOG = ("[hctrl 거절] 사용자 승인이 필요한 요청은 실행하지 않습니다. 같은 요청을 되풀이하지 말고, 작업 agent에게 "
+              "맡기거나 다른 방법으로 하세요. 사용자만 정할 수 있는 일이면 AskUserQuestion으로 물으세요.")
 # hold.refusal adds the hold-list id and what to write in the result file
 MSG_HOLD = ("[hctrl 보류] {why}. 이 명령은 실행하지 않고 사용자에게 남깁니다. 같은 명령을 다시 시도하거나 "
             "다른 방법으로 우회하지 말고 남은 일을 계속하세요.")
@@ -447,6 +472,8 @@ class Call:
     from_pipe: bool = False  # its arguments arrive from a pipe or another program (xargs, find -exec)
     moved: bool = False  # runs somewhere else than the caller's cwd in a way that cannot be told (env -C)
     wrapped: bool = False  # written with a wrapper, a path, an assignment or a shell around it
+    head: str = ""  # the program as written
+    peeled: bool = False  # a wrapper, an assignment or a shell was taken off (a path alone does not count)
 
 
 @dataclass
@@ -456,6 +483,8 @@ class Parsed:
     shells: bool = False  # a shell interpreter is called
     assigned: list = field(default_factory=list)  # values given to variables: a later `$x` may be any of them
     feed: str = ""  # the commands piped into the one being expanded
+    piped: bool = False  # something is piped into something
+    stdin: bool = False  # a heredoc or here-string
 
 
 _SHELLS = ("bash", "sh", "dash", "zsh", "ksh")
@@ -491,6 +520,7 @@ def _expand(words: list, cmd: Cmd, parsed: Parsed, depth: int, from_pipe: bool =
         if cmd.redirects:
             parsed.calls.append(Call("", [], cmd.redirects, cmd.shell, from_pipe, moved))
         return
+    peeled = wrapped
     head = words.pop(0)
     name = os.path.basename(head.value) or head.value
     # `$VENV/bin/python`: the program is told by the literal last part of its path
@@ -530,7 +560,7 @@ def _expand(words: list, cmd: Cmd, parsed: Parsed, depth: int, from_pipe: bool =
         _expand_shell(words, cmd, parsed, depth, from_pipe, moved)
         return
 
-    parsed.calls.append(Call(name, words, cmd.redirects, cmd.shell, from_pipe, moved, wrapped))
+    parsed.calls.append(Call(name, words, cmd.redirects, cmd.shell, from_pipe, moved, wrapped, head.value, peeled))
 
     if name in ("export", "declare", "local", "readonly", "typeset"):
         parsed.assigned += [w.value.split("=", 1)[1] for w in words if "=" in w.value]
@@ -594,6 +624,8 @@ def _parse_into(text: str, parsed: Parsed, depth: int, shell: tuple = ()):
     except (_Unparsable, RecursionError) as e:
         parsed.unknown.append((str(e) or "해석할 수 없습니다", text))
     chain: list = []
+    parsed.piped = parsed.piped or any(c.piped for c in cmds)
+    parsed.stdin = parsed.stdin or any(c.stdin for c in cmds)
     for cmd in cmds:  # what was read before a parse error is still judged
         chain = chain if cmd.piped else []
         parsed.feed = " ".join(chain)
@@ -657,6 +689,84 @@ def _risky_word(text: str, deploy=()) -> bool:
         if any(tokens[i:i + len(words)] == words for i in range(len(tokens))):
             return True
     return False
+
+
+def _release_call(argv: list) -> tuple | None:
+    """(tool, its arguments, the arguments that reach it as options, is the runner plain) when `argv` runs a release
+    tool, directly or through a package runner; None otherwise."""
+    def base(word: str) -> str:
+        return os.path.basename(word).split("@")[0]
+
+    if not argv:
+        return None
+    i, plain, dashed, runner = 0, True, False, ""
+    if argv[0] in _RUNNERS:
+        runner, i = argv[0], 1
+        while i < len(argv):
+            w = argv[i]
+            if w in _RUNNER_WORDS:
+                i += 1
+            elif w.startswith("-"):
+                dashed = dashed or w == "--"
+                plain = plain and w in _RUNNER_PLAIN
+                i += 2 if w in _RUNNER_VALUE else 1
+            else:
+                break
+    if i >= len(argv) or base(argv[i]) not in _RELEASE_TOOLS:
+        return None
+    rest = argv[i + 1:]
+    if runner == "npm" and not dashed:  # npm keeps the options before `--` for itself
+        options = rest[rest.index("--") + 1:] if "--" in rest else []
+    else:
+        options = rest[:rest.index("--")] if "--" in rest else rest
+    return base(argv[i]), rest, options, plain
+
+
+def _only_tells(options: list) -> bool:
+    off = _DRY_RUN_OFF & set(options) or ("--dry-run", "false") in itertools.pairwise(options)
+    return bool(_CHANGES_NOTHING & set(options)) and not off
+
+
+# What a loading line may give a release tool: many of its options take a shell command as their value
+# (`--git.changelog`, `--github.releaseNotes`, `--hooks.*`), so only switches, versions and a few plain values.
+_SWITCH_RE = re.compile(r"-d|--|--[A-Za-z][\w-]*(?:\.[\w-]+)*(?:=(?:true|false))?")
+_VALUE_RE = re.compile(r"--(?:increment|preRelease|preReleaseId|npm\.tag|npm\.otp|branches)=[\w.-]+")
+_VERSION_RE = re.compile(r"major|minor|patch|premajor|preminor|prepatch|prerelease|v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?")
+_TAKES_WORD = ("-i", "--increment", "--preRelease", "--preReleaseId")
+_LOADS_CODE = ("--config", "--no-config", "--extends", "--plugins", "--hooks")
+# options of the other deploy commands that name a program or a settings file that can
+_RUNS_PROGRAM = ("--config", "--script-shell", "--node-options", "--userconfig", "--globalconfig", "--npmrc", "--shell",
+                 "--exec", "--hook", "-Z")
+_MAKE_VARIABLE_RE = re.compile(r"(?!SHELL=|MAKESHELL=|MAKEFLAGS=|MFLAGS=)[A-Z_][A-Z0-9_]*=.*")
+# a file bash reads as assignments only: any other line runs, and its error message shows what is on it
+_ENV_VALUE = r"""(?:'[^']*'|"(?:\\.|\$\{\w+\}|\$(?![({])|[^"\\`$])*"|\$\{\w+\}|\$(?![({'"])|\\.|[^\s;&|<>()`$'"\\])*"""
+_ENV_LINE = rf"[ \t]*(?:(?:export[ \t]+)?[A-Za-z_]\w*={_ENV_VALUE})?[ \t]*(?:(?<![^ \t\n])#[^\n]*)?\r?"
+_ENV_FILE_RE = re.compile(rf"{_ENV_LINE}(?:\n{_ENV_LINE})*")
+MAX_ENV_BYTES = 64 * 1024
+
+
+def _plain_release_args(args: list) -> bool:
+    before = ""
+    for a in args:
+        if a.startswith(_LOADS_CODE):
+            return False
+        if not (_SWITCH_RE.fullmatch(a) or _VALUE_RE.fullmatch(a) or _VERSION_RE.fullmatch(a) or a == "-i"
+                or (before in _TAKES_WORD and re.fullmatch(r"[\w.-]+", a))):
+            return False
+        before = a
+    return True
+
+
+def _only_assigns(path: str) -> bool:
+    """May bash load this file without running or showing anything? A missing file loads nothing."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_ENV_BYTES + 1)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return len(data) <= MAX_ENV_BYTES and bool(_ENV_FILE_RE.fullmatch(data.decode(errors="replace")))
 
 
 # ================================================================ path rules
@@ -816,6 +926,7 @@ class _Judge:
         self.found: list = []  # Verdicts of rules that hit (allow: a rule looked and found it harmless)
         self.assigned: list = []  # the command's variable values
         self.moved: list = []  # subshells in which `cd` happened
+        self.loading: set = set()  # ids of the calls that load `.env` for a push / deployment (not a read of it)
 
     # ---------------------------------------------------------- findings
     def refuse(self, category: str, message: str, reason: str, matched: str):
@@ -907,7 +1018,7 @@ class _Judge:
         if c.name == "herdr":
             self.refuse("herdr", MSG_HERDR, "`herdr` 직접 호출", matched)
             return
-        for path in self.reads_of(c):
+        for path in [] if id(c) in self.loading else self.reads_of(c):
             self.read(path, matched)
         short, long, rest = _flags(c.args)
         if c.name in ("cd", "pushd", "popd"):
@@ -1106,6 +1217,15 @@ class _Judge:
     # ------------------------------------------------------------ deploy
     def deploy(self, c: Call, matched: str):
         argv = [c.name, *(w.value for w in c.args)]
+        release = _release_call(argv)
+        if release:
+            tool, _, options, _ = release
+            if any(w.dynamic or w.glob for w in c.args) or not _only_tells(options):
+                if self.scope.explicit("deploy"):
+                    self.harmless("deploy", matched)
+                else:
+                    self.hold("deploy", f"사용자가 이번 요청에서 배포를 명시하지 않았습니다({tool})", matched)
+            return
         for command in deploy_commands(self.scope.deploy):
             words = _deploy_words(command)
             if argv[:len(words)] == words:
@@ -1114,6 +1234,87 @@ class _Judge:
                 else:
                     self.hold("deploy", f"사용자가 이번 요청에서 배포를 명시하지 않았습니다({command})", matched)
                 return
+
+    # ------------------------------------------------------- loading .env
+    def env_loads(self, parsed: Parsed) -> tuple:
+        """The line that puts `.env` into the environment of a push / deployment, where nothing else could show a value:
+        `set -a` and the like, `cd` inside the work folder, `. ./.env` from inside it, and the pushes / deployments
+        themselves, written plainly. (the loading calls, [(what to ask the user's words for, does it change
+        anything)], does every loaded file only assign); ([], [], True) when the line is anything else."""
+        none = ([], [], True)
+        if parsed.unknown or parsed.shells or parsed.piped or parsed.stdin or parsed.assigned:
+            return none
+        root = os.path.realpath(self.scope.work_dir)
+        folder, loads, ships, safe = self.scope.cwd, [], [], True
+
+        def inside(path: str) -> str | None:
+            if folder is None and not os.path.isabs(path):
+                return None
+            full = os.path.realpath(os.path.join(folder or os.sep, path))
+            return full if _within(full, root) else None
+
+        for c in parsed.calls:
+            if c.wrapped and c.name in (".", "source", "set", "cd") or c.peeled or c.from_pipe or c.moved or c.shell:
+                return none
+            for op, target in c.redirects:
+                fd_dup = op in (">&", "<&") and re.fullmatch(r"\d+|-", target.value)
+                if not (fd_dup or (">" in op and target.value == "/dev/null")):
+                    return none
+            if any(w.dynamic or w.glob for w in c.args):
+                return none
+            args = [w.value for w in c.args]
+            if c.name in (".", "source"):
+                if len(args) != 1 or not is_env_path(args[0], folder or os.sep) or not inside(args[0]):
+                    return none
+                loads.append(c)
+                safe = safe and _only_assigns(inside(args[0]))
+            elif c.name == "set":
+                if args not in (["-a"], ["+a"], ["-o", "allexport"], ["+o", "allexport"]):
+                    return none
+            elif c.name == "cd":
+                folder = inside(args[0]) if len(args) == 1 and not args[0].startswith("-") else None
+                if folder is None or not os.path.isdir(folder):
+                    return none
+            else:
+                ship = self.shipping(c, args, folder)
+                if ship is None:
+                    return none
+                ships.append(ship)
+        return (loads, ships, safe) if ships else none
+
+    def shipping(self, c: Call, args: list, folder: str | None) -> tuple | None:
+        """(what to ask the user's words for, does it change anything) when `c` is a push / deployment that may run with
+        `.env` loaded; None when it is not one, or is written so that it could show what was loaded."""
+        values = [a.split("=", 1)[-1].lstrip("@") for a in args]
+        if any(v and is_env_path(v, folder or os.sep) for v in values):
+            return None
+        if {"--debug", "--verbose", "--trace", "--print-data-base"} & set(args):
+            return None
+        if c.name == "git":  # no options before `push`: `-c` can make git run any program
+            if c.wrapped or args[:1] != ["push"] or any(
+                    "::" in a or a.startswith(("--receive-pack", "--exec")) for a in args):
+                return None
+            return "push", True
+        release = _release_call([c.name, *args])
+        if release:
+            _, rest, options, plain = release
+            if c.wrapped or not plain or not _plain_release_args(rest):
+                return None
+            return "deploy", not _only_tells(options)
+        for command in deploy_commands(self.scope.deploy):
+            words = _deploy_words(command)
+            if [c.name, *args][:len(words)] != words:
+                continue
+            if c.head not in (c.name, command.split()[0]):  # a program of the same name somewhere else
+                return None
+            rest = [c.name, *args][len(words):]
+            if c.name == "make":  # -p / -d print the environment, another target or SHELL= runs something else
+                if not all(_MAKE_VARIABLE_RE.fullmatch(a) for a in rest):
+                    return None
+            elif command in BUILTIN_DEPLOY and any(a.startswith(_RUNS_PROGRAM) for a in rest):
+                return None
+            return "deploy-push" if "push" in words else "deploy", True
+        return None
 
     # ------------------------------------------------------------ result
     def candidate(self) -> bool:
@@ -1156,6 +1357,16 @@ def judge(command: str, scope: Scope) -> Verdict:
     try:
         parsed = parse(command)
         j.assigned = parsed.assigned
+        loads, ships, safe = j.env_loads(parsed)
+        # loading for what the user did not ask for is held like any such push / deployment, not refused as a read
+        if loads and (all(scope.explicit(k) for k, _ in ships)
+                      or any(changes and not scope.explicit(k) for k, changes in ships)):
+            if safe:
+                j.loading = {id(c) for c in loads}
+            elif any(changes for _, changes in ships):  # the user's to run: bash would show what is on a bad line
+                j.loading = {id(c) for c in loads}
+                j.hold("deploy", "`.env`에 `이름=값`이 아닌 줄이 있어 불러오면 값이 출력될 수 있습니다(공백이 든 값은 "
+                       "따옴표로 감싸야 합니다)", command[:200])
         for c in parsed.calls:
             j.call(c)
         for why, part in parsed.unknown:
@@ -1168,13 +1379,22 @@ def judge(command: str, scope: Scope) -> Verdict:
     return verdict
 
 
+def loads_env(command: str, scope: Scope) -> bool:
+    """Is `command` a whole line that loads `.env` for a push / deployment? Its parts make no sense judged one by one."""
+    try:
+        return bool(_Judge(scope, command).env_loads(parse(command))[0])
+    except (OSError, ValueError):
+        return False
+
+
 _WRITE_TOOLS = ("edit", "write", "multiedit", "notebookedit")
+_SHELL_TOOLS = ("bash", "shell", "monitor", "powershell")  # their input is a command line
 
 
 def judge_tool(tool: str, tool_input: dict, scope: Scope) -> Verdict:
     """The verdict on a tool call: claude's tool names, or opencode's `shell`, `read` and `edit`."""
     kind = tool.lower()
-    if kind in ("bash", "shell"):
+    if kind in _SHELL_TOOLS:
         command = tool_input.get("command")
         return judge(command, scope) if isinstance(command, str) else Verdict(PASS)
     j = _Judge(scope, "")
@@ -1313,3 +1533,64 @@ def orchestrator_command(command: str, scope: Scope) -> str:
     ok = _all_calls(command, scope,
                     lambda c: c.name in _HCTRL or c.name in _NO_EFFECT or _call_reads_only(c))
     return "ok" if ok else "no"
+
+
+# ============================================================ claude orchestrator
+# A readonly claude orchestrator runs in auto mode, so nothing of it may wait for a person (docs/hctrl_orch_nonstop.md):
+# what changes or runs things is refused here, the rest is left to claude's classifier.
+_MODE_TOOLS = ("enterworktree", "exitworktree", "enterplanmode", "exitplanmode")  # they change the mode or the folders
+# claude's `ask` rules (the confirmation dialog) see only these spellings, and only for Bash and Monitor
+_AUTO_ON_PREFIXES = ("hctrl auto on", "herdr_ctl auto on")
+
+
+def _expanding_hctrl(command: str) -> bool:
+    """An hctrl call whose words bash still has to expand into place (`hctrl {auto,on}`, `hctrl $X on`, `$"auto"`):
+    what it would run cannot be told from the text."""
+    return any(c.name in _HCTRL and (any(w.glob for w in c.args) or any(w.dynamic or "$" in w.value for w in c.args[:2]))
+               for c in parse(command).calls)
+
+
+def _is_handoff(path: str, base: str, handoff: str) -> bool:
+    """Is `path` the handoff file itself? Links are resolved both before and after `..` is collapsed (claude may do
+    either), and a handoff file that is itself a link leads elsewhere, so it does not count."""
+    full = os.path.join(base, os.path.expanduser(path))
+    want = os.path.join(os.path.realpath(os.path.dirname(handoff)), os.path.basename(handoff))
+    return all(os.path.realpath(p) == want for p in (full, os.path.normpath(full)))
+
+
+def claude_orchestrator(tool: str, tool_input: dict, scope: Scope, handoff: str) -> Verdict:
+    """The verdict on any tool call of a readonly claude orchestrator. refuse / hold: do not run it. Otherwise it may
+    go on, and `category` says what to answer if claude still wants a confirmation: "handoff" (allow it: its own handoff
+    file), "screen" (the user's: `hctrl auto on`, a question), "" (refuse it, nothing may wait for a person)."""
+    verdict = judge_tool(tool, tool_input, scope)  # dangerous and protected calls
+    if verdict.kind in (REFUSE, HOLD):
+        return verdict
+
+    def refuse(message: str, reason: str, matched: str) -> Verdict:
+        return Verdict(REFUSE, reason, message, matched, "orchestrator")
+    name = tool.lower()
+    if name in _WRITE_TOOLS:
+        path = tool_input.get("notebook_path" if name == "notebookedit" else "file_path")
+        if isinstance(path, str) and _is_handoff(path, scope.cwd or scope.work_dir, handoff):
+            return Verdict(ALLOW, category="handoff")
+        return refuse(MSG_READONLY, "readonly orchestrator의 파일 수정", str(path))
+    command = tool_input.get("command")
+    if isinstance(command, str):  # a shell tool, or one not known here that takes a command
+        if _expanding_hctrl(command):
+            return refuse(MSG_HCTRL_LITERAL, "펼쳐야 알 수 있는 hctrl 명령", command)
+        kind = orchestrator_command(command, scope)
+        if kind == "ok":
+            return Verdict(PASS)
+        if kind == "auto-on" and name in ("bash", "monitor") and any(
+                command == p or command.startswith(p + " ") for p in _AUTO_ON_PREFIXES):
+            return Verdict(PASS, category="screen")
+        if kind.startswith("auto"):
+            return refuse(MSG_AUTO_ALONE, "확인창을 거치지 않는 `hctrl auto on`", command)
+        return refuse(MSG_READONLY, "readonly orchestrator의 실행", command)
+    if name in ("bash", "powershell"):
+        return refuse(MSG_READONLY, "읽을 수 없는 명령", tool)
+    if name in _MODE_TOOLS:
+        return refuse(MSG_MODE_TOOL, "모드·worktree 도구", tool)
+    if name == "askuserquestion":
+        return Verdict(PASS, category="screen")
+    return Verdict(PASS)

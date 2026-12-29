@@ -30,7 +30,7 @@ KINDS = ("text", "choice", "permission")
 OPEN = ("pending", "answered")
 QUESTION_HEAD_RE = re.compile(r"^\s*#{1,6}\s*QUESTION\b", re.IGNORECASE)
 HOOK_EVENT = "PermissionRequest"
-PRE_VERSION = 1  # the PreToolUse hook's part of a claude fingerprint
+PRE_VERSION = 2  # the PreToolUse hook's part of a claude fingerprint
 # the pre-filter's own limit < the `timeout` around it < claude's hook timeout: a hook claude gives up on lets the call
 # run, so the judgement must end in a refusal before that (measured times: docs/hctrl_nonstop.md §9.10)
 PRE_LIMIT_S, PRE_OUTER_S, PRE_HOOK_TIMEOUT_S = 45, 50, 60
@@ -451,9 +451,19 @@ def orch_permission_refusal(ctx, tab, actor_kind: str = "user") -> str | None:
         if any(a in DANGEROUS_ARGS for a in argv):
             return "실행 중인 프로세스의 인자 (bypass)"
         mode = argv[argv.index("--permission-mode") + 1] if "--permission-mode" in argv[:-1] else None
-        if actor_kind == "orch" and (mode == "auto" or (o.kind == "opencode" and "--auto" in argv)):
+        if actor_kind == "orch" and ((mode == "auto" and not _guarded_process(ctx, o, argv))
+                                     or (o.kind == "opencode" and "--auto" in argv)):
             return "실행 중인 프로세스의 인자 (auto mode)"
     return None
+
+
+def _guarded_process(ctx, o, argv: list) -> bool:
+    """Is the orchestrator's `auto` the one hctrl gives a readonly claude orchestrator, behind its hooks? Both the
+    record of the last start and the process's own settings file must say so."""
+    if not (ctx.state.data.get("applied") or {}).get(o.name, {}).get("guard"):  # the start's record, not today's config
+        return False
+    given = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--settings"]
+    return bool(given) and os.path.realpath(given[-1]) == os.path.realpath(ctx.project.secure_dir / "hooks" / f"{o.name}.json")
 
 
 def orch_bypass(ctx, tab) -> str | None:  # kept for callers that only care about bypass
@@ -934,6 +944,8 @@ HOOK_VERSION = 2  # part of the claude work agents' fingerprint: agents started 
 # refused by cmd_auto itself for an orchestrator (cli.orch_auto_on_form_ok), so it needs no rule. A pane finds its project without
 # --project (cli.project_from_pane), so an orchestrator never needs it.
 ASK_RULES = ["Bash(hctrl auto on:*)", "Bash(herdr_ctl auto on:*)"]
+# a guarded orchestrator runs in auto mode: these keep a file write at a dialog even when the PreToolUse hook does not run
+FILE_ASK_RULES = ["Write", "Edit", "NotebookEdit"]
 AUTO_COMMAND = """---
 description: 무인 모드를 켭니다 (hctrl auto on). 인자 예: approve 6h, answer 3h, approve 답변 50회 지시 40회
 argument-hint: "[answer|approve] [1h|3h|6h|답변 N회 지시 N회]"
@@ -1013,19 +1025,67 @@ def pre_hook_command(ctx, m) -> str:
             f'echo {shlex.quote(message)} >&2; exit 2')
 
 
+ORCH_JUDGE_LIMIT_S = 50  # under PRE_HOOK_TIMEOUT_S: a hook claude gives up on lets the call run
+ORCH_JUDGE_PASS, ORCH_JUDGE_SCREEN = "hctrl-pass", "hctrl-screen"  # said out loud: no output means the judge broke
+ORCH_BROKEN = ("[hctrl 거절] hctrl의 판정기를 실행하지 못해 이 도구를 실행하지 않았습니다. 다른 도구도 막힐 수 있습니다. "
+               "같은 호출을 되풀이하지 말고 사용자에게 알리세요.")
+
+
+def _deny(event: str, message: str) -> str:
+    out = {"hookEventName": event}
+    if event == "PreToolUse":
+        out.update(permissionDecision="deny", permissionDecisionReason=message)
+    else:
+        out["decision"] = {"behavior": "deny", "message": message}
+    return json.dumps({"hookSpecificOutput": out}, ensure_ascii=False)
+
+
+def _allow_dialog() -> str:
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})
+
+
+def orch_hook_command(ctx, m, event: str) -> str:
+    """The `sh` line of a guarded orchestrator's hook `event` ("pre" | "dialog"). It passes on only the answers it
+    knows from a judge that exited 0. Anything else (crash, hang, no python, odd output) blocks the call (PreToolUse,
+    exit 2) or refuses the dialog (PermissionRequest): in auto mode a hook that merely fails lets the call run."""
+    env, hctrl = _hctrl_sh(ctx, "_orch-hook", event, m.name)
+    kill = ORCH_JUDGE_LIMIT_S + 5
+    run = (f'T=; W=; command -v timeout >/dev/null && T="timeout -k 5 {ORCH_JUDGE_LIMIT_S}"; '
+           f'judge() {{ printf %s "$i" | {env} $T {hctrl} & p=$!; '
+           f'[ -n "$T" ] || {{ (sleep {kill}; kill -9 $p) >/dev/null 2>&1 & W=$!; }}; '  # no timeout(1): macOS
+           f'wait $p; r=$?; [ -n "$W" ] && kill $W 2>/dev/null; return $r; }}; ')
+
+    def passes(*patterns: str) -> str:
+        return "|".join(patterns) + ") printf '%s\\n' \"$o\"; exit 0;;"
+
+    start = 'i=$(cat); ' + run + 'o=$(judge); r=$?; case "$r:$o" in '
+    if event == "pre":
+        head = '0:{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", '
+        return (f'{start}"0:{ORCH_JUDGE_PASS}") exit 0;; {passes(shlex.quote(head) + "*" + shlex.quote("}}"))} esac; '
+                f'echo {shlex.quote(ORCH_BROKEN)} >&2; exit 2')
+    head = '0:{"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "deny", '
+    known = passes(shlex.quote("0:" + _allow_dialog()), shlex.quote(head) + "*" + shlex.quote("}}}"))
+    return (f'{start}"0:{ORCH_JUDGE_SCREEN}") exit 0;; {known} esac; '
+            f'printf \'%s\\n\' {shlex.quote(_deny("PermissionRequest", ORCH_BROKEN))}; exit 0')
+
+
 def build_claude_settings(ctx, tab, m) -> Path | None:
     """The one writer of claude agent `m`'s `--settings` file (hooks/<name>.json): every key hctrl needs, side by side.
     None when it needs none. statusline.claude_settings adds statusLine / fallbackModel to it."""
     data: dict = {}
     if hook_wanted(tab, m):
         data["hooks"] = {HOOK_EVENT: [{"matcher": "*", "hooks": [_perm_hook(ctx, m)]}]}
-    if pre_wanted(m):
+    if m.guarded_orch:  # every tool: what may run is told apart by the judge, not by the matcher
+        data["hooks"] = {event: [{"matcher": "*", "hooks": [
+            {"type": "command", "command": orch_hook_command(ctx, m, word), "timeout": PRE_HOOK_TIMEOUT_S}]}]
+            for event, word in (("PreToolUse", "pre"), ("PermissionRequest", "dialog"))}
+    elif pre_wanted(m):
         from .explicit import write_deploy_commands
         write_deploy_commands(ctx.project, ctx.cfg.deploy_commands)
         data.setdefault("hooks", {})["PreToolUse"] = [{"matcher": safety.CLAUDE_TOOLS, "hooks": [
             {"type": "command", "command": pre_hook_command(ctx, m), "timeout": PRE_HOOK_TIMEOUT_S}]}]
     if m.type == "orch" and m.kind == "claude":
-        data["permissions"] = {"ask": list(ASK_RULES)}
+        data["permissions"] = {"ask": ASK_RULES + (FILE_ASK_RULES if m.guarded_orch else [])}
     if not data:
         return None
     path = ctx.project.secure_dir / "hooks" / f"{m.name}.json"
@@ -1045,13 +1105,43 @@ def safety_hook(ctx, agent: str, payload: str) -> str:
     cwd = data.get("cwd") or member_cwd(ctx, tab, m)
     scope = explicit.scope_for(ctx, tab, m, cwd)
     verdict = safety.judge_tool(tool, given, scope)
-    command = given.get("command") if tool == "Bash" else None
+    command = given.get("command") if tool in ("Bash", "Monitor") else None
     what = command or str(given.get("file_path") or given.get("notebook_path") or given.get("path") or "")
     message = explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, shell=command is not None)
     if message is None:
         return ""
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                              "permissionDecisionReason": message}}, ensure_ascii=False)
+    return _deny("PreToolUse", message)
+
+
+def orch_hook(ctx, agent: str, event: str, payload: str) -> str:
+    """A guarded orchestrator's hook body (`hctrl _orch-hook pre|dialog`): always one line that `orch_hook_command`
+    knows. Raises when it cannot judge."""
+    from . import explicit
+    from .up import member_cwd
+    data = json.loads(payload)
+    tool, given = data["tool_name"], data["tool_input"]
+    m = ctx.cfg.member(agent)
+    tab = ctx.cfg.tab(m.tab)
+    cwd = data.get("cwd") or member_cwd(ctx, tab, m)
+    scope = explicit.scope_for(ctx, tab, m, cwd)
+    verdict = safety.claude_orchestrator(tool, given, scope, str(ctx.project.handoff_dir / f"{m.name}.md"))
+    command = given["command"] if isinstance(given.get("command"), str) else None
+    what = command or str(given.get("file_path") or given.get("notebook_path") or given.get("path") or tool)
+    message = explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, shell=command is not None)
+    if event == "pre":
+        return ORCH_JUDGE_PASS if message is None else _deny("PreToolUse", message)
+    if message is None:
+        if verdict.category == "handoff":
+            return _allow_dialog()
+        if verdict.category == "screen":
+            return ORCH_JUDGE_SCREEN
+        message = safety.MSG_DIALOG
+        try:  # permission_mode "default" here: auto mode was not available to this process (model or settings)
+            audit(ctx.project, "orch_dialog_denied", agent=m.name, tab=tab.name, tool=tool,
+                  permission_mode=data.get("permission_mode"), command=what[:500])
+        except OSError as e:
+            print(f"[hctrl] {m.name} audit: {e}", file=sys.stderr)
+    return _deny("PermissionRequest", message)
 
 
 def _output(q: dict) -> str:

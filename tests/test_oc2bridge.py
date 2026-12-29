@@ -1165,3 +1165,18 @@ def test_a_failed_judgement_never_leaves_a_readonly_orchestrator_waiting(safe, m
     monkeypatch.setattr(env.bridge, "_judge", lambda *a: 1 / 0)
     drive(env, [call(env, "a", "ls", sid=ORCH)])
     assert answered(env)["a"] == {"decision": "reject", "message": oc2bridge.MSG_UNJUDGED}
+
+
+def test_a_release_that_loads_env_is_judged_as_one_line(safe, monkeypatch):
+    """2.x asks per part (`. ./.env`, `yarn release-it`): the part alone would read as a plain read of `.env`."""
+    command = "set -a && . ./.env && set +a && yarn release-it --ci"
+    parts = (". ./.env", "yarn release-it --ci")
+    monkeypatch.setattr(explicit, "latest", lambda *a: None)
+    drive(safe, [call(safe, "a", command, resources=parts), call(safe, "c", "cat .env", resources=("cat .env",))])
+    assert "[hctrl 보류]" in answered(safe)["a"]["message"]
+    assert "`.env`는 읽지 않습니다" in answered(safe)["c"]["message"]
+    assert [i["command"] for i in held(safe)] == [command]
+    monkeypatch.setattr(explicit, "latest", lambda *a: "release 진행해줘")
+    safe.sessions.clear()
+    drive(safe, [call(safe, "b", command, resources=parts)])
+    assert answered(safe)["b"] == {"decision": "once"} and held(safe)[0]["state"] != "open"

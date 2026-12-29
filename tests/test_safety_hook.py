@@ -63,12 +63,12 @@ def settings_of(ctx, name):
     ("c2", {"PermissionRequest"}, False),  # ask: the user's to approve; the unattended hook is unchanged
     ("c3", {"PermissionRequest", "PreToolUse"}, False),
     ("y1", {"PreToolUse"}, False),
-    ("x-orch", {"PreToolUse"}, True),
+    ("x-orch", {"PermissionRequest", "PreToolUse"}, True),  # readonly: both, by its own command (test_orch_guard.py)
 ])
 def test_which_hooks_an_agent_gets(ctx, name, events, asks):
     data = settings_of(ctx, name)
     assert set(data["hooks"]) == events
-    assert (data.get("permissions") == {"ask": list(ua.ASK_RULES)}) is asks
+    assert (data.get("permissions") == {"ask": ua.ASK_RULES + ua.FILE_ASK_RULES}) is asks
     assert ("pre" in fingerprint(ctx.project, ctx.cfg.member(name))) is ("PreToolUse" in events)
 
 

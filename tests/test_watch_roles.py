@@ -1,9 +1,10 @@
+import json
 import textwrap
 from pathlib import Path
 
 import pytest
 
-from herdr_ctl import cli
+from herdr_ctl import cli, unattended
 from herdr_ctl import roles as R
 from herdr_ctl.herdr import HerdrError
 from herdr_ctl.orchestrator import Actor, LimitExceeded, ScopeError, ask, current_actor, enforce, start_ask
@@ -332,11 +333,18 @@ def test_watch_signature_sees_edit_within_same_mtime_tick(live):
 
 
 def test_orchestrator_may_write_only_its_handoff_file(live):
+    """A readonly claude orchestrator has no allow rule for the file: its hook tells the handoff file apart."""
     args = list(live.h.agents["x-orch"].args)
-    rule = f"Edit(/{(live.project.handoff_dir / 'x-orch.md').resolve()})"
-    i = args.index("--allowedTools")
-    assert args[i:] == ["--allowedTools", "Read", "Grep", "Glob", "Bash(hctrl:*)", rule]
-    assert rule.startswith("Edit(//")  # absolute-path form of Claude Code permission rules
+    i = args.index("--permission-mode")
+    assert args[i:] == ["--permission-mode", "auto", "--allowedTools", "Read", "Grep", "Glob", "Bash(hctrl:*)"]
+
+    def answer(path, event):
+        data = {"tool_name": "Write", "tool_input": {"file_path": str(path)}, "cwd": str(live.project.root)}
+        return unattended.orch_hook(live, "x-orch", event, json.dumps(data))
+    own = live.project.handoff_dir / "x-orch.md"
+    assert answer(own, "pre") == unattended.ORCH_JUDGE_PASS and '"allow"' in answer(own, "dialog")
+    for other in (live.project.handoff_dir / "x1.md", live.project.root / "a.py"):
+        assert '"deny"' in answer(other, "pre") and '"deny"' in answer(other, "dialog")
     # edit/auto agents can already write inside the project: no extra rule
     assert not any(a.startswith("Edit(") for a in live.h.agents["x1"].args)
 

@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_safety-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
+               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
 
 
 class Fail(Exception):
@@ -1615,6 +1615,19 @@ def cmd_safety_hook(args) -> int:
     return 0
 
 
+def cmd_orch_hook(args) -> int:
+    """A readonly claude orchestrator's PreToolUse / PermissionRequest hook. Exit 1 when it cannot judge; the `sh` line
+    around it then blocks or refuses. No actor guard, like _perm-hook."""
+    from . import unattended as ua
+    try:
+        payload = sys.stdin.read()
+        print(ua.orch_hook(load_ctx(args), args.agent, args.event, payload))
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _orch-hook: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import load_run, stop, summary
     ctx = load_ctx(args)
@@ -2154,6 +2167,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("agent")
     s = sub.add_parser("_safety-hook")
     s.add_argument("agent")
+    s = sub.add_parser("_orch-hook")
+    s.add_argument("event", choices=["pre", "dialog"])
+    s.add_argument("agent")
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
     s = sub.add_parser("_agy-hook")
@@ -2170,7 +2186,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer, "hold": cmd_hold,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task, "diff": cmd_diff, "verdict": cmd_verdict}
 
 

@@ -37,7 +37,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import oc2
+from . import oc2, safety
 from .oc2 import OcError, Service
 from .project import Project
 from .selfcmd import PKG_PARENT, self_cmd
@@ -59,11 +59,7 @@ PARENT_TIMEOUT_S = 5.0    # read in the stream thread: keep it short
 VERSION_CHECK_S = 10.0    # while connected: how often to look for a newer hctrl on disk
 MSG_UNJUDGED = ("[hctrl 거절] hctrl이 이 요청을 판정하지 못해 실행하지 않았습니다. 같은 요청을 되풀이하지 말고 "
                 "결과 파일에 적은 뒤 다른 일을 계속하세요.")
-MSG_READONLY = ("[hctrl 자동 거절] orchestrator(readonly)는 이 명령을 직접 실행하지 않습니다. 파일 수정·실행은 작업 "
-                "agent에게 `hctrl send <agent> \"...\"`로 맡기고, 파일은 Read 도구로 읽으세요. 직접 승인하며 쓰려면 "
-                "사용자가 `permission: ask`로 바꿔야 합니다.")
-MSG_AUTO_ALONE = ("[hctrl 거절] `hctrl auto on`은 사용자 확인을 받는 명령이라 다른 명령과 함께 실행하지 않습니다. "
-                  "`hctrl auto on …` 한 줄만 따로 실행하세요.")
+MSG_READONLY, MSG_AUTO_ALONE = safety.MSG_READONLY, safety.MSG_AUTO_ALONE
 MSG_ACTION = ("[hctrl 거절] 무인으로 승인할 수 없는 요청입니다: {action}. 되풀이하지 말고 다른 방법으로 하거나 "
               "결과 파일에 적고 다른 일을 계속하세요.")
 
@@ -445,6 +441,8 @@ class Bridge:
             cwd = os.path.normpath(os.path.join(session_dir, os.path.expanduser(workdir or "."))) if command else None
             scope = explicit.scope_for(ctx, tab, m, cwd, cwd_exact=cwd is not None)
             texts = ([command] if command else []) + resources
+            if command and safety.loads_env(command, scope):
+                texts = [command]  # `. ./.env` on its own would be a read: the whole line is what is judged
             if not texts:
                 raise ValueError("명령을 알 수 없습니다")
         elif action in ("read", "edit") and resources:

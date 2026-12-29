@@ -32,7 +32,7 @@ def wanted(data: dict) -> bool:
     given = data.get("tool_input")
     if not isinstance(given, dict):
         return True
-    if data.get("tool_name") == "Bash":
+    if data.get("tool_name") in ("Bash", "Monitor"):
         return bool(re.search(candidates(), str(given.get("command") or "")))
     return any(re.search(PATH_RE, str(given[k])) for k in PATH_KEYS if given.get(k))
 

@@ -145,6 +145,11 @@ class Member:
     def is_agent(self) -> bool:
         return self.type in ("orch", "agent")
 
+    @property
+    def guarded_orch(self) -> bool:
+        """A readonly claude orchestrator: it runs in auto mode behind hctrl's hooks (docs/hctrl_orch_nonstop.md)."""
+        return self.type == "orch" and self.kind == "claude" and self.permission == "readonly"
+
 
 @dataclass
 class TabCfg:
@@ -971,7 +976,9 @@ def agent_args(m: Member, system_prompt_file: Path | None = None,
     if plugin_dir and m.kind == "claude":
         args += ["--plugin-dir", str(plugin_dir)]
     perm = list(PERMISSION_ARGS.get(m.kind or "", {}).get(m.permission or "", []))
-    if handoff_file and m.kind == "claude" and m.permission in ("ask", "readonly"):
+    if m.guarded_orch and settings_file:  # never auto without the hooks in that settings file
+        perm[perm.index("--permission-mode") + 1] = "auto"  # the hooks also let the handoff file through
+    elif handoff_file and m.kind == "claude" and m.permission in ("ask", "readonly"):
         # restart asks the agent to write its own handoff file: allow exactly that one file
         # ("//" = absolute path in Claude Code permission rules). allowedTools is variadic, so it stays last.
         rule = f"Edit(/{Path(handoff_file).resolve()})"

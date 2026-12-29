@@ -480,8 +480,8 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
     data = json.loads(open(settings).read())
     assert data.pop("statusLine")["type"] == "command"  # the statusLine wrapper (hctrl statusline) rides in the same file
-    assert set(data.pop("hooks")) == {"PreToolUse"}  # dangerous and protected calls (test_safety_hook.py)
-    assert data == {"permissions": {"ask": ua.ASK_RULES}}
+    assert set(data.pop("hooks")) == {"PreToolUse", "PermissionRequest"}  # a readonly orchestrator (test_orch_guard.py)
+    assert data == {"permissions": {"ask": ua.ASK_RULES + ua.FILE_ASK_RULES}}
     assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and len(ua.ASK_RULES) == 2  # one prefix per command name
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
     assert plugin == ctx.project.secure_dir / "plugin"
@@ -499,9 +499,9 @@ def test_orchestrator_fingerprint_marker_restarts_older_state_once(tmp_path):
     ctx = make(tmp_path, "off")
     from herdr_ctl.up import fingerprint
     fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
-    assert fp["auto"] == 4  # 4: one prefix `hctrl auto on` (3 also had --project rules, 2 was wider)
+    assert fp["auto"] == 5  # 5: auto mode behind hooks (4: one prefix `hctrl auto on`, 3 also had --project rules, 2 was wider)
     from herdr_ctl.watch import detect
-    for old in (None, 1, 2, 3):  # state from before the marker, and from the earlier rule sets: one restart each
+    for old in (None, 1, 2, 3, 4):  # state from before the marker, and from the earlier rule sets: one restart each
         ctx.state["applied"]["x-orch"].pop("auto", None)
         if old:
             ctx.state["applied"]["x-orch"]["auto"] = old

@@ -408,7 +408,7 @@ agent가 파일을 고치거나 명령을 실행할 때마다 승인을 요청�
 | `ask` | 모든 작업에서 승인 요청 (계정 기본 모드가 auto여도 ask로 시작) |
 | `edit` (작업 agent에서 생략했을 때) | 파일 수정과 흔한 파일 명령(`echo > 파일` 등)은 자동, 그 밖의 명령 실행은 승인 요청 |
 | `auto` (새 탭의 작업 agent, 아래) | 대부분 자동 |
-| `readonly` (orchestrator 기본) | 읽기와 `hctrl` 명령만 자동, 그 밖은 사용자 승인 |
+| `readonly` (orchestrator 기본) | 읽기와 `hctrl` 명령만 자동, 그 밖은 사용자 승인. **claude orchestrator**는 승인을 묻지 않고 수정·실행은 거절, 웹 조사 같은 나머지는 claude auto 모드가 판단합니다([자세히](#claude의-readonly-orchestrator)) |
 | `bypass` | 모든 권한 확인을 건너뜀 (claude `--permission-mode bypassPermissions`). 시작 모드가 켜진 탭(`unattended: questions`/`approve`)에서는 오류입니다. orchestrator가 있는 탭에서 실행 중에 무인 모드를 켜면 이 agent의 승인은 처리되지 않습니다(경고). `hctrl check`가 항상 경고하고, orchestrator가 bypass이면 `hctrl auto on`이 거부됩니다. orchestrator에 쓰면 승인 없이 코드를 고치고, 프로젝트 밖 상태 폴더도 고칠 수 있어 작업 상한(`limits`)이 우회될 수 있습니다 |
 
 **새로 만드는 탭의 작업 agent**에는 hctrl이 `permission`을 설정 파일에 적어 둡니다(`hctrl init`, `hctrl tab add`, 템플릿, 설정 화면). [위험한 명령 거절](#51-위험한-명령-거절과-보류)이 동작하는 agent만 `auto`이고 나머지는 `edit`입니다.
@@ -854,10 +854,30 @@ agent를 켜 두고 자리를 비워도 되도록, hctrl은 위험한 도구 호
 | 판정 | 대상 | 그 뒤 |
 |---|---|---|
 | 실행 | 위험하지 않은 명령. 작업 폴더 안에서 git으로 되돌릴 수 있는 삭제(커밋 안 된 수정이 없는 추적 파일), 다시 만들 수 있는 폴더(`node_modules`, `build`, `dist`, `__pycache__`, `.venv`, `target` 등) 삭제. **요청에서 명시한** push·배포 | 다시 묻지 않습니다. 그 밖의 승인은 agent의 `permission`대로입니다 |
-| 거절 (안내만) | `.env` 읽기(`.env.example`·`.env.sample`·`.env.template`은 허용), hctrl·claude 설정과 상태 파일 고치기, `herdr` 직접 호출, 대상을 확정할 수 없는 삭제(와일드카드·변수·`cd` 뒤 상대 경로·`find -delete` 등), 작업 agent가 있는 탭의 orchestrator가 실행한 위험 명령 | 이유와 대안을 agent에게 알려 줍니다. 목록에 남지 않습니다 |
+| 거절 (안내만) | `.env` 읽기(`.env.example`·`.env.sample`·`.env.template`은 허용. 배포를 위해 [불러오기](#배포할-때-env-불러오기)는 읽기가 아닙니다), hctrl·claude 설정과 상태 파일 고치기, `herdr` 직접 호출, 대상을 확정할 수 없는 삭제(와일드카드·변수·`cd` 뒤 상대 경로·`find -delete` 등), 작업 agent가 있는 탭의 orchestrator가 실행한 위험 명령 | 이유와 대안을 agent에게 알려 줍니다. 목록에 남지 않습니다 |
 | 거절 + 보류 | 명시하지 않은 push·배포, 강제 push, 원격 브랜치·태그 삭제, `git reset --hard`, `git clean`, `git stash drop`/`clear`, `git branch -D`, 수정이 있는 파일의 `git restore`/`checkout`, `git worktree remove --force`, 되돌릴 수 없는 삭제(추적하지 않거나 수정한 파일, 작업 폴더 밖), 뜻을 해석할 수 없는데 위험한 낱말이 있는 명령 | 보류 목록에 적고 알림을 한 번 보냅니다. 강제 push처럼 명시해도 보류되는 것이 있습니다 |
 
 `unattended_policy.deny`에 걸리는 push·배포는 명시해도 보류합니다.
+
+### claude의 readonly orchestrator
+
+claude orchestrator(`readonly`, 기본값)는 승인 창을 기다리지 않습니다. 무인 모드와 상관없습니다. claude의 `auto` 모드로 시작하고, hctrl의 훅이 모든 도구 호출(하위 agent 포함)을 먼저 봅니다.
+
+- **그냥 실행**: 읽기 명령(파일 목록·검색·내용, `git` 조회), `hctrl` 명령, 파일 읽기, 자기 인수인계 파일 쓰기. `Monitor` 도구의 명령도 같은 규칙입니다.
+- **거절(안내만)**: 그 밖의 파일 쓰기, 쓰거나 다른 프로그램을 실행하는 셸 명령(`>`, `sed -i`, `find -exec`, `npm test` 등), 계획 모드·worktree 도구. `hctrl send`로 작업 agent에게 맡기라고 알려 줍니다. 보류 목록에는 적지 않습니다.
+- **claude가 판단**: 웹 검색·웹 페이지 읽기, MCP 도구, 스킬, 하위 agent. claude `auto` 모드의 분류기가 정하고, 그래도 확인창이 뜨려 하면 hctrl이 거절합니다.
+- **사람에게 남는 것**: `hctrl auto on`의 확인창(`/hctrl:auto`)과 orchestrator의 질문. `hctrl auto on`은 다른 명령 없이 `hctrl auto on …` 한 줄이어야 합니다.
+- `hctrl` 명령의 하위 명령과 인자에는 변수·`{}`·와일드카드를 쓸 수 없습니다.
+- 판정기가 고장 나거나(설정 파일 문법 오류 포함) 50초를 넘기면 orchestrator의 **모든 도구**가 막힙니다. 원인을 고치면 다시 동작합니다.
+- `auto` 모드를 못 쓰는 환경(모델, `disableAutoMode` 설정)에서는 claude가 manual 모드로 시작합니다. 멈추지는 않지만 웹·MCP 등은 모두 거절됩니다.
+- 직접 승인하며 쓰려면 `permission: ask`로 바꾸세요.
+- 업데이트 뒤 orchestrator를 한 번 재시작(`hctrl changes`)해야 적용됩니다.
+
+한계:
+
+- **셸과 파일 도구가 아닌 도구의 바깥 작업은 막지 않습니다.** 메일 전송이나 DB를 지우는 MCP 도구는 claude 분류기가 허용하면 실행됩니다. 분류기는 방어선이 아닙니다.
+- `hctrl`로 시작하는 부분은 묻지 않으므로 `hctrl status > 파일` 같은 리다이렉션은 막지 못합니다.
+- 훅을 끄는 claude 설정에서는 파일 쓰기가 확인창에서 멈추고, 셸 명령은 claude 분류기만 판단합니다.
 
 ### opencode 2.x의 readonly orchestrator
 
@@ -900,30 +920,47 @@ hctrl은 **사용자가 직접 친 마지막 글**을 읽어 push·배포를 시
 
 ### 배포 명령 더하기: `deploy_commands`
 
-`npm publish`, `yarn publish`, `pnpm publish`, `docker push`, `docker compose push`, `gh release create`/`upload`/`edit`/`delete`, `twine upload`, `cargo publish`, `gem push`는 이미 배포로 봅니다. 사내 명령은 `config.yaml` 최상위(또는 설정 화면의 프로젝트 → 배포 명령)에 적습니다. 명령 앞 낱말이 같으면 일치합니다.
+`npm publish`, `yarn publish`, `pnpm publish`, `release-it`, `semantic-release`, `docker push`, `docker compose push`, `gh release create`/`upload`/`edit`/`delete`, `twine upload`, `cargo publish`, `gem push`는 이미 배포로 봅니다. 사내 명령은 `config.yaml` 최상위(또는 설정 화면의 프로젝트 → 배포 명령)에 적습니다. 명령 앞 낱말이 같으면 일치합니다.
 
 ```yaml
 deploy_commands: ["make deploy", "./scripts/release.sh"]
 ```
 
+`release-it`·`semantic-release`는 `yarn`/`npx`/`pnpm`/`pnpm exec`/`npm exec`/`yarn run` 뒤에 붙여도 배포로 봅니다. `--release-version`, `--changelog`, `--dry-run`, `--help`, `--version`처럼 알려 주기만 하는 실행은 시키지 않아도 보류하지 않습니다(`npm exec`는 `--` 뒤에 적은 것만 인정). `npm run release`·`yarn release` 같은 프로젝트 스크립트는 안을 들여다보지 않으므로 `deploy_commands`에 적으세요.
+
+### 배포할 때 `.env` 불러오기
+
+`.env`의 값을 **보는 것**은 거절하지만, 시킨 push·배포를 위해 환경 변수로 **불러오는 것**은 허용합니다 (2026-12-30 변경: 시킨 release를 agent가 `.env` 거절 때문에 끝내지 못했고, 보류 목록에도 남지 않아 사용자가 직접 입력해야 했습니다).
+
+```bash
+set -a && . ./.env && set +a && yarn release-it --ci
+```
+
+- 같은 줄에는 `set -a`/`set +a`/`set -o allexport`, 작업 폴더 안으로의 `cd`, 작업 폴더 안 `.env`의 `source`/`.`, push·배포 명령만 있어야 합니다.
+- push·배포를 시키지 않았으면 거절이 아니라 **보류**하므로 `hctrl hold run`으로 실행할 수 있습니다. 알려 주기만 하는 실행(`--dry-run` 등)에 불러오는 것도 배포를 시켰을 때만 됩니다.
+- 값이 보일 수 있는 형태는 거절합니다: `echo`·`env`·`printenv`가 섞인 줄, `set -x`·`bash -x`·`bash -c`, 파일이나 파이프로 내보내기(`2>&1`, `> /dev/null`은 됨), 변수가 든 인자, 다른 프로그램을 실행시키는 인자(`release-it`은 버전·스위치만, `make`는 `이름=값`만).
+- `.env`에 `이름=값`이 아닌 줄(따옴표 없는 공백 값, `$( )` 등)이 있으면 셸이 오류 메시지에 값을 출력하므로 보류합니다.
+- **한계:** 실행한 도구 자체(release 도구의 설정 파일 훅, 배포 스크립트, git 훅)가 환경 변수를 출력하면 막지 못합니다.
+- 필요한 변수가 이미 환경에 있으면 `.env` 없이 실행하면 됩니다(`[ -n "$GITHUB_TOKEN" ] && echo 있음`).
+
 ### 적용 범위
 
 | agent | 적용 |
 |---|---|
-| claude 작업 agent `edit`·`auto`·`readonly`·`bypass`, claude orchestrator | `PreToolUse` 훅 |
+| claude 작업 agent `edit`·`auto`·`readonly`·`bypass`, claude orchestrator | `PreToolUse` 훅 (`Bash`·`Monitor`·파일 도구. `readonly` orchestrator는 [모든 도구](#claude의-readonly-orchestrator)) |
 | opencode 2.x 작업 agent `edit`·`auto`·`readonly`·`bypass` (하위 agent 포함) | [bridge](#opencode-2x에서의-차이) |
 | `permission: ask` | 적용 안 함 (사용자가 직접 승인) |
 | opencode 2.x orchestrator `readonly`·`edit`·`auto`·`bypass` (하위 agent 포함) | [bridge](#opencode-2x에서의-차이). 위험 명령은 작업 agent에게 맡기라고 거절하고, 작업 agent가 없는 탭이면 작업 agent처럼 보류 |
 | opencode 1.x, agy, 그 밖의 kind | 아직 적용 안 함 |
 
-`edit` 권한에서 위험하지 않은 명령은 지금처럼 승인 창이 뜹니다. 업데이트 뒤 agent를 한 번 재시작(`hctrl changes`)해야 적용됩니다. claude 훅은 위험할 수 있는 낱말이 없는 호출은 바로 통과시키고, 판정기가 고장 나거나 45초를 넘기면 위험할 수 있는 명령만 막습니다.
+`edit` 권한에서 위험하지 않은 명령은 지금처럼 승인 창이 뜹니다. 업데이트 뒤 agent를 한 번 재시작(`hctrl changes`)해야 적용됩니다. claude 훅은 위험할 수 있는 낱말이 없는 호출은 바로 통과시키고, 판정기가 고장 나거나 45초를 넘기면 위험할 수 있는 명령만 막습니다([`readonly` orchestrator](#claude의-readonly-orchestrator)는 반대로 모든 호출을 판정하고, 고장 나면 모두 막습니다).
 
 ### 한계
 
 사고를 막는 장치이지 보안 경계가 아닙니다.
 
 - 변수·인코딩으로 만든 명령, `python -c` 같은 다른 언어 안의 동작, `mv`나 `>`로 덮어쓰는 것은 잡지 못합니다.
-- 스크립트 안의 push·배포·삭제(`npm run release`, `./release.sh`)는 보이지 않습니다. 그런 명령은 `deploy_commands`에 넣으세요.
+- 스크립트 안의 push·배포·삭제(`npm run release`, `yarn release`, `./release.sh`)는 보이지 않습니다. 그런 명령은 `deploy_commands`에 넣으세요.
 - `grep -r` 같은 재귀 검색이 `.env`를 함께 읽는 것은 막지 못합니다.
 - orchestrator가 있는 탭에서 **작업 agent 창에 직접 친 글**은 push·배포의 근거가 아닙니다(orchestrator가 보낸 글과 구분할 수 없습니다).
 
@@ -1252,7 +1289,7 @@ claude는 `PreToolUse` 훅이 판정합니다. 대상, 보류 목록, 한계는 
 
 ### 알려진 한계
 
-- `hctrl auto on`의 확인창은 `hctrl auto on …`/`herdr_ctl auto on …`으로 시작하는 명령에 걸립니다(`--project X`를 앞에 붙인 형태는 orchestrator에게는 CLI가 거부). `/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on` 같은 우회 형태는 orchestrator 권한이 readonly/ask/edit이면 일반 Bash 확인창이 뜨지만, **auto 권한**에서는 분류기가 확인 없이 허용할 수 있어 orchestrator의 `on`을 거부합니다. opencode orchestrator는 이 우회 형태를 plugin이 권한과 관계없이 막습니다(위 "opencode 1.x에서의 차이"). 단 쉘 스크립트나 다른 언어 안에서 `hctrl`을 간접 호출하는 것(문자열에 `auto on`이 보이지 않는 경우)은 어느 쪽도 막을 수 없습니다.
+- `hctrl auto on`의 확인창은 `hctrl auto on …`/`herdr_ctl auto on …`으로 시작하는 명령에 걸립니다(`--project X`를 앞에 붙인 형태는 orchestrator에게는 CLI가 거부). `/usr/bin/hctrl auto on`, `python3 -m herdr_ctl.cli auto on`, `bash -c '…'` 같은 우회 형태는 claude `readonly` orchestrator에서는 hctrl의 훅이 거절하고, ask/edit 권한이면 일반 Bash 확인창이 뜹니다. **`permission: auto`**에서는 분류기가 확인 없이 허용할 수 있어 orchestrator의 `on`을 거부합니다. opencode orchestrator는 이 우회 형태를 plugin이 권한과 관계없이 막습니다(위 "opencode 1.x에서의 차이"). 단 쉘 스크립트나 다른 언어 안에서 `hctrl`을 간접 호출하는 것(문자열에 `auto on`이 보이지 않는 경우)은 어느 쪽도 막을 수 없습니다.
 - 훅은 구간 최대(24시간) + 여유 동안 살아 있습니다(`timeout` 86400초 이상을 claude가 받아들이는 것은 실측으로 확인했습니다). 사람이 화면에서 **허용**으로 처리하면 훅 프로세스가 곧바로 끝나지 않고 hctrl이 그것을 감지해 정리하며(claude는 그 뒤의 훅 출력을 무시합니다), 거절하면 claude가 훅을 즉시 종료합니다.
 - 진행 신호는 화면 변화만 봅니다. 화면이 계속 바뀌는 오류 루프는 멈춤으로 보지 않고, 화면이 안 바뀌는 정상적인 긴 작업은 멈춤 의심으로 알릴 수 있습니다. 알림만 보내고 아무것도 중단하지 않습니다.
 - 훅 프로세스의 timeout은 agent를 시작한 시점의 정책으로 정해집니다. 훅 timeout은 항상 구간 최대(24시간) + 여유라 `answer_timeout`/`answer_work_timeout`을 바꿔도 재시작이 필요 없습니다.

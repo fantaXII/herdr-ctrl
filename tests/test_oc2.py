@@ -581,7 +581,7 @@ def test_the_orchestrators_rule_version_is_in_its_fingerprint(v2, monkeypatch):
     from dataclasses import replace
     monkeypatch.setattr(ocadapter, "detect", lambda project, binary=None, run=None: {"path": "/x", "version": "2.4.3", "major": 2})
     orch = replace(v2.cfg.member("x2"), type="orch", name="x-orch", permission="readonly")
-    assert up_mod.fingerprint(v2.project, orch)["ocperm"] == [1]
+    assert up_mod.fingerprint(v2.project, orch)["ocperm"] == [2]
     assert "ocperm" not in up_mod.fingerprint(v2.project, replace(orch, permission="ask"))
     for kind in ("claude", "agy"):
         assert "ocperm" not in up_mod.fingerprint(v2.project, replace(orch, kind=kind))
