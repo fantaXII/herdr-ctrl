@@ -74,6 +74,9 @@ CANDIDATES = (
     (".env", "*.env*", r"\.env"),
     (".claude", "*.claude*", r"\.claude"),
     (".herdr-flow/config.yaml", "*.herdr-flow/config.yaml*", r"\.herdr-flow/config\.yaml"),
+    ("hctrl _", "*hctrl* _*", r"""hctrl.*[ '"]_[a-z]"""),  # hctrl's own hook commands
+    ("HERDR_PANE_ID", "*HERDR_PANE_ID*", "HERDR_PANE_ID"),  # hctrl tells who calls it by the pane
+    ("OPENCODE_SESSION_ID", "*OPENCODE_SESSION_ID*", "OPENCODE_SESSION_ID"),  # ...and in opencode 2.x by the session
 )
 
 
@@ -137,6 +140,8 @@ MSG_CONFIG = ("[hctrl 거절] hctrl·claude의 설정과 상태 파일은 agent�
               "필요한 설정 변경은 결과 파일에 적어 사용자에게 알리고 다른 일을 계속하세요.")
 MSG_HERDR = ("[hctrl 거절] `herdr`를 직접 부르지 않습니다. `hctrl` 명령(hctrl status, hctrl send, hctrl wait)을 "
              "쓰세요.")
+MSG_INTERNAL = ("[hctrl 거절] `hctrl _…`는 hctrl의 훅이 부르는 내부 명령입니다. agent는 실행하지 않습니다.")
+MSG_PANE = ("[hctrl 거절] `HERDR_PANE_ID`·`OPENCODE_SESSION_ID`를 바꾸거나 지운 채 `hctrl`을 부르지 않습니다. 그대로 `hctrl …`을 실행하세요.")
 MSG_UNSURE = ("[hctrl 거절] 삭제·되돌리기 대상을 확정할 수 없습니다: {why}. 와일드카드·변수·`cd`·`find -delete`를 "
               "쓰지 말고, `ls`로 이름을 확인한 뒤 `rm 폴더/파일1 폴더/파일2`처럼 작업 폴더 기준 경로를 하나하나 "
               "적어 따로 실행하세요.")
@@ -1018,6 +1023,17 @@ class _Judge:
         if c.name == "herdr":
             self.refuse("herdr", MSG_HERDR, "`herdr` 직접 호출", matched)
             return
+        words = [c.name, *(w.value for w in c.args)]
+        at = next((i for i, w in enumerate(words)
+                   if os.path.basename(w) in (*_HCTRL, "hctrl.pyz") or w.startswith("herdr_ctl.")), None)
+        if at is not None:
+            rest_ = words[at + 1:]
+            while rest_[:1] == ["--project"]:
+                rest_ = rest_[2:]
+            if rest_ and rest_[0].startswith(("_", "--project=")) and any(w.startswith("_") for w in rest_[:2]):
+                self.refuse("internal", MSG_INTERNAL, "hctrl 내부 명령", matched)
+            if re.search(r"HERDR_PANE_ID|OPENCODE_SESSION_ID|\benv\s+(-i|--ignore-environment)\b", self.command):
+                self.refuse("pane", MSG_PANE, "호출자 식별 변경", matched)
         for path in [] if id(c) in self.loading else self.reads_of(c):
             self.read(path, matched)
         short, long, rest = _flags(c.args)
@@ -1377,6 +1393,23 @@ def judge(command: str, scope: Scope) -> Verdict:
     if verdict.kind == PASS and j.candidate():
         return Verdict(ALLOW)  # caught by the coarse net only
     return verdict
+
+
+def recoverable(command: str, scope: Scope) -> bool:
+    """True only when `command` is nothing but plain pushes / deployments (with `.env` loaded or not), none of them
+    forced or deleting: what the user may run with one answer. Anything else, or anything unreadable, is not."""
+    j = _Judge(scope, command)
+    try:
+        parsed = parse(command)
+        j.assigned = parsed.assigned
+        loads, ships, safe = j.env_loads(parsed)
+        j.loading = {id(c) for c in loads}
+        for c in parsed.calls:
+            j.call(c)
+    except (OSError, ValueError):
+        return False
+    return bool(ships) and safe and not parsed.unknown \
+        and all(v.category in ("push", "deploy") for v in j.found)
 
 
 def loads_env(command: str, scope: Scope) -> bool:

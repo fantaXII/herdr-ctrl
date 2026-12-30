@@ -29,6 +29,7 @@ class Actor:
     kind: str  # "user" | "orch" | "agent" | "foreign"
     name: str | None = None
     tab: str | None = None
+    unknown: str | None = None  # why the caller could not be told (then: an "agent", the least privilege)
 
     def __str__(self) -> str:
         return self.name or "user"
@@ -105,13 +106,53 @@ def registered_member(session: str, pane: str) -> dict | None:
     return _load_registry().get(f"{session}|{pane}")
 
 
+# A herdr server started from such a shell puts the service above every pane. Nothing tells a real herdr server from one
+# an agent starts or names so, so that stays blocked and the message says how to get out.
+UNKNOWN = ("이 opencode 셸이 어느 agent의 것인지 확인하지 못해 조회 명령만 됩니다 ({}). 사용자라면 터미널이나 UI에서 실행하고, "
+           "터미널에서도 이 안내가 나오면 herdr를 일반 터미널에서 다시 띄우세요. agent라면 하려던 일을 결과에 적고 다른 일을 계속하세요")
+
+
+def _unknown(why: str) -> Actor:
+    return Actor("agent", "opencode(미확인)", None, UNKNOWN.format(why))
+
+
+def _session_actor(ctx, sessions: set) -> Actor:
+    """The caller in a shell of the shared 2.x service: by its session, never by its pane (which is that of whoever
+    started the service). A subagent's session is its parent's agent."""
+    from . import oc2, oc2bridge
+    from .up import load_sessions
+    if len(sessions) != 1:
+        return _unknown("세션 id가 없거나 여러 개입니다")
+    ours = {rec["id"]: name for name, rec in load_sessions(ctx.project).items()}
+    sid = next(iter(sessions))
+    found = sid if sid in ours else oc2bridge.owner_session(oc2.current_service(), sid, ours)
+    m = ctx.cfg.member(ours[found]) if found else None
+    if m is None or m.type == "shell":
+        return _unknown("이 프로젝트에 등록된 세션이 아닙니다")
+    return Actor("orch" if m.type == "orch" else "agent", m.name, m.tab)
+
+
 def current_actor(ctx) -> Actor:
     """Who is calling hctrl? Decided by the herdr pane we run in, looked up in the private registry.
 
     - pane not managed by any hctrl project → a person (user)
     - pane managed by THIS project → that member (shell panes are people → user)
     - pane managed by ANOTHER project → "foreign": refused for anything privileged
+    - a shell of opencode 2.x's shared service → by its session id instead (the pane means nothing there)
     """
+    from . import autoticket
+    sessions = autoticket.service_shell()
+    if sessions is not None:
+        return _session_actor(ctx, sessions)
+    actor = _pane_actor(ctx)
+    if actor.kind == "user" and autoticket.left_service():
+        from .ocadapter import is_v2
+        if is_v2(ctx.project):
+            return _unknown("opencode 서비스에서 떨어져 나온 프로세스입니다")
+    return actor
+
+
+def _pane_actor(ctx) -> Actor:
     ident = pane_identity()
     if ident is None:
         return Actor("user")
@@ -441,6 +482,8 @@ def check_scope(ctx, actor: Actor, targets: list[str]) -> None:
     """Who may give work to `targets` (send / run / loop). Uses no budget."""
     if actor.kind == "foreign":
         raise ScopeError("다른 프로젝트의 agent 창에서는 이 프로젝트를 조작할 수 없습니다")
+    if actor.unknown:
+        raise ScopeError(actor.unknown)
     if actor.kind == "agent":
         raise ScopeError("작업 agent는 hctrl send/run으로 다른 agent에게 지시할 수 없습니다")
     if actor.kind != "orch":
@@ -513,6 +556,8 @@ def guard(ctx, actor: Actor, command: str, targets: list[str] | None = None,
         return
     if actor.kind == "foreign":
         raise ScopeError(f"다른 프로젝트의 agent 창에서는 'hctrl {command}'를 사용할 수 없습니다")
+    if actor.unknown:
+        raise ScopeError(actor.unknown)
     if actor.kind == "agent":
         raise ScopeError(f"작업 agent는 'hctrl {command}'를 사용할 수 없습니다")
     if targets is None:
@@ -539,6 +584,9 @@ def ask(ctx, tab_name: str, text: str) -> None:
     if tab.orchestrator is None:
         raise RuntimeError(f"탭 '{tab.name}'에는 orchestrator가 없습니다 (orchestrator: none). "
                            f"정해진 순서 실행은 hctrl run <flow>를 쓰세요")
+    from . import relay
+    if relay.is_answer(text):  # typed into the window it would be taken for the user's answer there
+        raise RuntimeError("답 형식의 글은 orchestrator 창에 보내지 않습니다. 터미널에서는 `hctrl answer <id> allow|deny|<번호>`를 쓰세요")
     name = orch_name(tab.name)
     from .up import clear_pending_brief, live_agent_status, pending_brief_path
     st = live_agent_status(ctx, name)  # adopts an orchestrator started by hand in its pane

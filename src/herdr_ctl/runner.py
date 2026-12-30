@@ -18,7 +18,7 @@ from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status,
 from .project import Project
 from .selfcmd import self_cmd
 from .state import LockBusy, State, acquire, proc_start, read_json, release, same_process_alive, write_json
-from . import explicit, llmwait, review, snapshot
+from . import explicit, llmwait, relay, review, snapshot
 from . import loop as loops
 from . import unattended as ua
 
@@ -1065,7 +1065,11 @@ class Runner:
                         what = self._dialog_summary(name)
                         why = "hctrl이 처리하지 않는 승인 요청입니다" if handled else "승인 대기 중입니다"
                         self._set_approval_wait(step, what or name)
-                        self._notify("승인 대기", f"agent '{name}': {why}. 화면에서 직접 처리하세요" + (f" — {what}" if what else ""))
+                        where = "화면에서 직접 처리하세요"
+                        m = self.ctx.cfg.member(name)
+                        if m is not None and relay.window(self.ctx, self.ctx.cfg.tab(m.tab)):
+                            where = "orchestrator 창에 요청 목록이 보이면 거기서, 아니면 그 agent 창에서 답하세요"
+                        self._notify("승인 대기", f"agent '{name}': {why}. {where}" + (f" — {what}" if what else ""))
                 if time.time() > deadline + (self._q_wait - w0):
                     return "timeout", "시간 초과 (질문/승인 대기 중)"
                 time.sleep(ua.poll_s())
@@ -1187,8 +1191,11 @@ class Runner:
         body = "\n".join(lines[1:]).strip()[:ua.MAX_TEXT] or "(내용 없음)"
         if decision:
             body = f"결정 필요:\n{decision}"[:ua.MAX_TEXT]
+        extra = {"decision": True} if decision else {}
+        if tab and relay.window(self.ctx, tab) and ua.effective_mode(self.ctx, tab) == "off":
+            extra["to"] = "user"  # listed in the orchestrator's window, answered there with `q…: 답`
         q = ua.create(self.project, "text", name, tab.name if tab else "?", run=self.rec["id"],
-                      step=step["index"], question=body, file=str(qfile), **({"decision": True} if decision else {}))
+                      step=step["index"], question=body, file=str(qfile), **extra)
         ua.audit(self.project, "asked", q)
         who = "orchestrator 또는 사용자" if tab and ua.effective_mode(self.ctx, tab) != "off" else "사용자"
         self._notify(f"질문 {q['id']}", f"{name}: {body[:200]}\n답({who}): hctrl answer {q['id']} \"...\"")
@@ -1200,6 +1207,7 @@ class Runner:
         tab = self.ctx.cfg.tab(q["tab"])
         clock = ua.AnswerClock(self.ctx, tab) if tab else None
         was_on = bool(tab) and ua.effective_mode(self.ctx, tab) != "off"
+        stays = bool(tab) and tab.orchestrator is not None and not was_on  # left open for the user, however long
         last = time.time()
         try:
             while True:
@@ -1212,7 +1220,9 @@ class Runner:
                 self._set_question(step, q["id"])
                 if tab and was_on and ua.effective_mode(self.ctx, tab) == "off":
                     return None  # the run stops as blocked; the question stays pending for the user (hctrl answer + resume)
-                if clock is None:
+                if stays:
+                    pass
+                elif clock is None:
                     if time.time() > q["created"] + 300.0:
                         return None
                 else:
@@ -1379,7 +1389,7 @@ class Runner:
                 step["question"] = q["id"]
                 return "blocked", (f"질문 {q['id']}에 답이 없어 멈췄습니다. "
                                    f"hctrl answer {q['id']} \"...\" 후 hctrl resume {self.rec['id']}")
-            blocked, err = self._deliver_text_answer(step, name, out, q, answer, deadline_)
+            blocked, err = self._deliver_text_answer(step, name, out, q, answer, deadline + (self._q_wait - w_base))
             if err:
                 return err
 
@@ -1878,7 +1888,7 @@ class Runner:
                 with review.lock(self.project, rid):
                     snapshot.snapshot(self.review["root"], store)
             except (snapshot.SnapshotError, OSError) as e:
-                return "blocked", f"변경을 읽지 못해 검토를 시작하지 않았습니다: {e}. {review.commands(rid)}"
+                return "blocked", f"변경을 읽지 못해 검토를 시작하지 않았습니다: {e}. {review.commands(rid, self.ctx.project)}"
         from .orchestrator import orch_job_span
         step["review_wait"] = n
         self._save()
@@ -1893,7 +1903,7 @@ class Runner:
         if status == "blocked":
             if (review.load(self.project, rid)["rounds"][str(n)]).get("gave_up"):
                 self.rec["end_reason"] = "no_review"
-            err = f"{err}. {review.commands(rid)}"
+            err = f"{err}. {review.commands(rid, self.ctx.project)}"
         return status, err
 
     def _run_step(self, step: dict, prev: Path | None) -> str:
@@ -2048,7 +2058,9 @@ class Runner:
             self._save()
             return "failed"
         try:
+            w_base = self._q_wait
             answer = (q["answer"] or {}).get("text") if q["status"] == "answered" else self._await_text_answer(step, q)
+            deadline += self._q_wait - w_base
             if answer is None:
                 status, err = "blocked", f"질문 {q['id']}에 아직 답이 없습니다 (hctrl answer {q['id']} \"...\")"
             else:
@@ -2167,10 +2179,10 @@ class _ReviewIO:
             if brief:
                 clear_pending_brief(ctx, self.orch)
         except (HerdrError, OSError) as e:
-            self.r._notify("검토 안내 실패", f"{e}. {review.commands(self.rid)}")
+            self.r._notify("검토 안내 실패", f"{e}. {review.commands(self.rid, self.r.ctx.project)}")
 
     def notify(self, message: str) -> None:
-        self.r._notify("검토 대기", f"{message}. {review.commands(self.rid)}")
+        self.r._notify("검토 대기", f"{message}. {review.commands(self.rid, self.r.ctx.project)}")
 
 
 def _install_sigterm(runner: Runner) -> None:

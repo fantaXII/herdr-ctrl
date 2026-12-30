@@ -13,7 +13,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
-from . import approval, review, snapshot
+from . import approval, relay, review, snapshot
 from .config import Config, Flow, TabCfg, fail_target
 from .orchestrator import Actor, check_scope, enforce, record_orch_job
 from .runner import (
@@ -335,9 +335,11 @@ def _refuse_after_gave_up(ctx: Ctx, tab: str) -> None:
     why = gave_up(ctx.project, runs[-1]["id"]) if runs else None
     if why:
         rid = runs[-1]["id"]
+        how = (f"`hctrl resume {rid} --detach`를 실행해 사용자에게 승인 요청을 올리거나, 사용자가 직접 hctrl loop {tab}을 "
+               "실행해야 합니다" if relay.windowed(ctx.project, tab) else
+               f"사용자가 hctrl verdict {rid} pass|fail 또는 hctrl resume {rid}을 하거나, 직접 hctrl loop {tab}을 실행해야 합니다")
         raise Refused(f"탭 '{tab}'의 마지막 loop {rid}의 검토가 사용자에게 넘어가 있어 새 loop를 시작하지 않습니다 ({why}). "
-                      "새 loop는 변경 기준이 지금 상태가 되어 안 본 변경이 검토에서 빠집니다. 사용자가 "
-                      f"hctrl verdict {rid} pass|fail 또는 hctrl resume {rid}을 하거나, 직접 hctrl loop {tab}을 실행해야 합니다")
+                      f"새 loop는 변경 기준이 지금 상태가 되어 안 본 변경이 검토에서 빠집니다. {how}")
 
 
 # ------------------------------------------------------------ start
@@ -357,7 +359,8 @@ def start(ctx: Ctx, actor: Actor, flow: Flow, same_folder: bool = False,
         if actor.kind == "orch":
             _refuse_after_gave_up(ctx, tab.name)  # before approval and enforce: nothing is spent
         approved = actor.kind == "orch" and approval.unattended_now(ctx, tab)
-        if approved and (why := approval.refusal(approval.load(ctx.project, tab.name), str(path), task, tab.name)):
+        if approved and (why := approval.refusal(approval.load(ctx.project, tab.name), str(path), task, tab.name,
+                                              relay.window(ctx, tab))):
             raise Refused(why)  # before enforce: a refusal uses no budget
         with _review_base(ctx, tab, flow) as base:
             enforce(ctx, actor, targets, None)

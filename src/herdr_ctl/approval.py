@@ -66,8 +66,10 @@ def needs_approval(mode: str, mode_record: dict | None, user_at: float) -> bool:
     return bool(st.get("ended")) and user_at <= float(st.get("since") or 0)
 
 
-def refusal(approval: dict | None, path: str, text: str, tab: str) -> str | None:
+def refusal(approval: dict | None, path: str, text: str, tab: str, windowed: bool = False) -> str | None:
     how = f"사용자가 `hctrl task {tab} --approve` 또는 설정 화면의 [작업 승인]을 해야 합니다"
+    if windowed:  # the orchestrator's own command puts the question into its window (relayapprove)
+        how = f"`hctrl task {tab} --approve`를 실행하면 사용자에게 승인 요청이 올라갑니다"
     if not approval:
         return f"무인 중에는 승인된 작업만 시작합니다. 승인 기록이 없습니다: {path}. {how}"
     if approval.get("state") == "used":

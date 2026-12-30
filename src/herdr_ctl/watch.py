@@ -75,7 +75,7 @@ def detect(ctx: Ctx, tab: str | None = None) -> list[Change]:
             if old is None:
                 changes.append(Change(m.name, "add", f"새 {m.type} (탭 {t.name})"))
                 continue
-            diffs = [k for k in ("kind", "model", "effort", "fallback_model", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "pre", "auto", "oc", "ocask", "ocperm", "agy", "sl",
+            diffs = [k for k in ("kind", "model", "effort", "fallback_model", "primary_agent", "args", "permission", "type", "tab", "cwd", "hook", "pre", "auto", "oc", "ocask", "ocperm", "agy", "sl", "relay",
                                  "tab_cwd", "worktree")
                      if old.get(k) != new.get(k)
                      and not (k in ("tab_cwd", "worktree") and "v" not in old)]  # pre-upgrade: never recorded
@@ -1464,6 +1464,14 @@ def watch_loop(project, h, interval: float = 2.0, iterations: int | None = None,
                         say(project, line)
             except Exception as e:  # noqa: BLE001 - never stop watching for it
                 log_line(project, f"[hctrl watch] agy 무인 응답 점검 실패: {e}")
+        try:
+            cfg_, _ = check_file(project.config_path)
+            if cfg_ is not None:
+                from .relay import notify as relay_notify
+                for line in relay_notify(Ctx(project, cfg_, h, State(project))):
+                    say(project, line)
+        except Exception as e:  # noqa: BLE001 - never stop watching for it
+            log_line(project, f"[hctrl watch] 사용자 답 대기 알림 실패: {e}")
         if time.monotonic() - orch_llm_at >= orchresume.check_interval_s():
             orch_llm_at = time.monotonic()
             try:

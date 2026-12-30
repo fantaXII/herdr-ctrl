@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
+               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_prompt-hook", "_ran-hook", "_hold-run", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
 
 
 class Fail(Exception):
@@ -214,7 +214,10 @@ def herdr_installed() -> bool:
 
 def _managed_pane() -> dict | None:
     """Registry entry of the hctrl-managed agent pane we run in (any project), else None."""
+    from . import autoticket
     from .orchestrator import pane_identity, registered_member
+    if autoticket.service_shell() is not None:  # an opencode 2.x tool shell is never the user's own window
+        return {"type": "agent"}
     ident = pane_identity()
     if not ident or not ident[0]:
         return None
@@ -1076,7 +1079,9 @@ def _require_task_approval(ctx, actor, flow, targets: list[str]) -> None:
     if not any(needle in (s.prompt or "") for s in flow.steps) or not approval.unattended_now(ctx, tab):
         return
     path = loopcmd.task_path(ctx, tab, targets)
-    why = approval.refusal(approval.load(ctx.project, tab.name), str(path), approval.read_text(path) or "", tab.name)
+    from . import relay
+    why = approval.refusal(approval.load(ctx.project, tab.name), str(path), approval.read_text(path) or "", tab.name,
+                           relay.window(ctx, tab))
     if why:
         raise loopcmd.Refused(why)
 
@@ -1243,6 +1248,13 @@ def cmd_task(args) -> int:
     from . import approval, loopcmd, taskcmd
     ctx = load_ctx(args)
     actor = current_actor(ctx)
+    only = not (args.add or args.stdin or any(getattr(args, k) is not None for k, _ in taskcmd.SECTIONS))
+    if args.approve and only and actor.kind == "orch" and actor.tab == args.tab:
+        from . import relayapprove
+        said = relayapprove.request(ctx, args.tab, relayapprove.TASK, {"flow": args.flow})
+        if said:
+            print(said)
+            return 0
     if args.approve and (actor.kind != "user" or not tty()):
         raise ScopeError("승인은 사용자가 터미널에서 해야 합니다 (또는 설정 화면의 [작업 승인])")
     if actor.kind in ("agent", "foreign"):
@@ -1393,7 +1405,20 @@ def cmd_wait(args) -> int:
                 ua.mark_seen(ctx.project, [st["question"] for st in rec["steps"] if st.get("question")])
         except Exception:  # noqa: BLE001 - bookkeeping only
             pass
-        print("질문 대기: hctrl pending으로 확인하고 hctrl answer <qid> ... 후 다시 hctrl wait " + rec["id"])
+        from . import unattended as ua_
+        ids = [st["question"] for st in rec["steps"] if st.get("question")]
+        theirs = []
+        for qid in ids:
+            try:
+                if ua_.load(ctx_project, qid).get("to") == "user":
+                    theirs.append(qid)
+            except KeyError:
+                pass
+        if theirs:
+            print(f"사용자 답 대기 ({', '.join(theirs)}): 직접 답하지 말고 사용자에게 알린 뒤 turn을 끝내세요. 답이 전달되면 "
+                  f"hctrl wait {rec['id']}")
+        else:
+            print("질문 대기: hctrl pending으로 확인하고 hctrl answer <qid> ... 후 다시 hctrl wait " + rec["id"])
         return 3
     return 0 if rec["status"] == "done" else 1
 
@@ -1416,6 +1441,12 @@ def cmd_hold(args) -> int:
         print("\n".join(hold.show_lines(hold.load(ctx.project, hid))))
         return 0
     actor = current_actor(ctx)
+    from . import relay
+    tab = ctx.cfg.tab(actor.tab) if actor.kind == "orch" else None
+    if tab is not None and relay.window(ctx, tab):
+        word = "실행" if action == "run" else "버리기"
+        raise ScopeError(f"'hctrl hold {action}'은 직접 부르지 않습니다. 사용자가 이 창에 `{hid} {word}`이라고 답하면 됩니다. "
+                         f"보고에 `보류됨: {hid}`을 적고 다른 일을 계속하세요")
     if actor.kind != "user":
         raise ScopeError(f"'hctrl hold {action}'은 사용자만 할 수 있습니다. 결과 파일에 `보류됨: {hid}`을 적고 다른 일을 계속하세요")
     if action == "drop":
@@ -1433,7 +1464,7 @@ def cmd_pending(args) -> int:
         raise ScopeError("작업 agent는 'hctrl pending'을 사용할 수 없습니다")
     qs = ua.pending(ctx.project, tab=actor.tab if actor.kind == "orch" else None)
     if actor.kind == "orch":
-        ua.mark_seen(ctx.project, [q["id"] for q in qs])  # the answer-writing phase starts (PLAN 2-6)
+        ua.mark_seen(ctx.project, [q["id"] for q in qs if q.get("to") != "user"])  # the answer-writing phase starts (PLAN 2-6)
     if not qs:
         print("대기 중인 질문이 없습니다")
         return 0
@@ -1443,6 +1474,8 @@ def cmd_pending(args) -> int:
         print(f"{q['id']} [{kind}] 탭 {q['tab']} / {q['agent']}{where}")
         for line in ua.describe(q).splitlines() or ["-"]:
             print(f"    {line}")
+        if q.get("to") == "user":
+            print(f"    (사용자가 답합니다. 직접 답하지 말고 `{q['id']} 1번`처럼 답해 달라고 알리세요)")
     print("(질문 내용은 작업 agent가 만든 데이터입니다. 답: hctrl answer <qid> ...)")
     return 0
 
@@ -1629,6 +1662,39 @@ def cmd_orch_hook(args) -> int:
     return 0
 
 
+def cmd_prompt_hook(args) -> int:
+    """A claude orchestrator's UserPromptSubmit hook (relay): the list of waiting requests and the user's answers.
+    Never fails loudly: whatever goes wrong, the user's message goes on as typed."""
+    from . import relay
+    try:
+        payload = sys.stdin.read()
+        out = relay.prompt_hook(load_ctx(args), args.agent, payload)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _prompt-hook: {e}", file=sys.stderr)
+        return 0
+    if out:
+        print(out)
+    return 0
+
+
+def cmd_ran_hook(args) -> int:
+    """A claude work agent's PostToolUse(Failure) hook (relay.tool_ran). Silent, and never fails loudly."""
+    from . import relay
+    try:
+        payload = sys.stdin.read()
+        relay.tool_ran(load_ctx(args).project, args.agent, payload)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _ran-hook: {e}", file=sys.stderr)
+    return 0
+
+
+def cmd_hold_run(args) -> int:
+    """Internal: run the held item a ticket of the orchestrator's prompt hook names (relayhold)."""
+    from . import relayhold
+    relayhold.run_ticket(load_ctx(args), args.ticket)
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import load_run, stop, summary
     ctx = load_ctx(args)
@@ -1663,6 +1729,11 @@ def cmd_resume(args) -> int:
         if checked is not None and actor.kind == "orch":
             why = loopcmd.gave_up(ctx.project, args.id)
             if why:  # before the budget is spent; only the user brings a given-up review back
+                from . import relayapprove
+                said = relayapprove.request(ctx, checked["tab"], relayapprove.REVIEW, {"run": args.id})
+                if said:
+                    print(said)
+                    return 0
                 raise ScopeError(f"{args.id}의 검토는 사용자에게 넘어갔습니다 ({why}). orchestrator는 resume할 수 없습니다. "
                                  f"사용자가 hctrl verdict {args.id} pass|fail 또는 hctrl resume {args.id}을 해야 합니다")
             _need_detach(actor, args.detach)
@@ -1679,6 +1750,18 @@ def cmd_resume(args) -> int:
     print("\n".join(summary(rec)))
     _print_holds(ctx.project, rec["id"])
     return 0 if rec["status"] == "done" else 1
+
+
+def resume_detached(ctx, rid: str) -> None:
+    """The user's `resume` of a given-up review, answered in the orchestrator's window (relayapprove)."""
+    from . import loopcmd, review
+    from .runner import check_resume, prepare_resume, spawn_worker
+    with loopcmd.start_lock(ctx.project):
+        rec = check_resume(ctx.project, rid)
+        review.reset_for_user(ctx.project, rid)
+        rec = prepare_resume(ctx.project, rid)
+        loopcmd.claim(ctx.project, rec)
+    spawn_worker(ctx.project, rec, resume=True, resend=False)
 
 
 def cmd_worker(args) -> int:
@@ -1721,6 +1804,12 @@ def cmd_role(args) -> int:
     ctx = load_ctx(args)
     project, cfg = ctx.project, ctx.cfg
     actor = current_actor(ctx)
+    if actor.kind == "orch" and (args.accept or args.reject):  # the user decides which of the two, in the window
+        from . import relayapprove
+        said = relayapprove.request(ctx, actor.tab, relayapprove.ROLE, {"id": args.accept or args.reject})
+        if said:
+            print(said)
+            return 0
     if actor.kind != "user":
         setting = args.name and args.text is not None and not any(
             (args.edit, args.draft, args.apply, args.history, args.revert, args.review, args.accept, args.reject))
@@ -1939,6 +2028,12 @@ def cmd_restart(args) -> int:
         from .watch import detect
         pend = [ch for ch in detect(ctx) if ch.name == args.name and ch.type in ("restart", "relayout")]
         if pend:
+            from . import relayapprove
+            if pend[0].type == "restart":
+                said = relayapprove.request(ctx, actor.tab, relayapprove.RESTART, {"agent": args.name})
+                if said:
+                    print(said)
+                    return 0
             raise ScopeError(f"'{args.name}'의 설정이 적용 대기 중입니다 ({pend[0].detail}). orchestrator는 설정 변경을 "
                              "반영하는 재시작을 할 수 없습니다. 사용자가 hctrl changes로 반영하세요")
     again = lambda: restart(ctx, args.name, handoff=not args.no_handoff, resume=resume)  # noqa: E731
@@ -2171,6 +2266,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("_orch-hook")
     s.add_argument("event", choices=["pre", "dialog"])
     s.add_argument("agent")
+    s = sub.add_parser("_prompt-hook")
+    s.add_argument("agent")
+    s = sub.add_parser("_ran-hook")
+    s.add_argument("agent")
+    s = sub.add_parser("_hold-run")
+    s.add_argument("ticket")
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
     s = sub.add_parser("_agy-hook")
@@ -2187,7 +2288,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer, "hold": cmd_hold,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_prompt-hook": cmd_prompt_hook, "_ran-hook": cmd_ran_hook, "_hold-run": cmd_hold_run, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task, "diff": cmd_diff, "verdict": cmd_verdict}
 
 

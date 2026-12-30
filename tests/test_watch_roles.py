@@ -273,7 +273,9 @@ def test_orchestrator_cannot_self_approve_or_manage(cli_env, monkeypatch, capsys
     ctx = cli_env
     monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member("x-orch")["pane_id"])
     assert hctrl(ctx, "role", "x1", "결제만") == 0
-    for args in (["role", "--accept", "1"], ["role", "--reject", "1"], ["role", "--review"],
+    for args in (["role", "--accept", "1"], ["role", "--reject", "1"]):
+        assert hctrl(ctx, *args) == 0, args  # only asks the user in the window
+    for args in (["role", "--review"],
                  ["role", "x1", "--revert", "1"], ["role", "x1", "--edit"], ["role", "x1", "--draft"],
                  ["up"], ["down"], ["changes", "--yes"], ["ask", "X", "x"],
                  ["restart", "y1"], ["restart", "x-orch"]):

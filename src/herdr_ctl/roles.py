@@ -313,6 +313,19 @@ def render_agent_brief(project: Project, cfg: Config, m: Member, handoff: Path |
     return path
 
 
+# claude orchestrators take the user's answers in their own window (relay.py): every one started from now on has the hook
+ORCH_WINDOW_RULES = [
+    ("- 사용자는 이 창에서 답하고 실행은 hctrl이 합니다. 무인 모드가 꺼져 있으면 질문·승인에 당신이 답하지 말고 전달만 합니다 "
+    "(의견은 말해도 되지만 답으로 보내지 않습니다)."),
+    ("- 사용자에게 `!` 명령이나 터미널 입력을 시키지 않습니다. 보류한 명령은 번호를 알려 주고 이 창에 `h0001 실행`(또는 "
+    "`h0001 버리기`)이라고 쓰면 된다고 안내합니다."),
+    ("- 사용자만 정할 수 있는 승인(무인 작업 시작 `hctrl task <탭> --approve`, 역할 제안 `hctrl role --accept <번호>`, 사용자에게 "
+    "넘어온 검토 `hctrl resume <run-id> --detach`, 적용 대기 설정의 `hctrl restart <agent>`)은 그 명령을 실행하면 이 창에 승인 "
+    "요청이 올라갑니다. 요청을 올렸다고만 알리고 답을 기다립니다."),
+    ("- hctrl이 답할 목록을 보여 준 턴에는 사용자에게 번호로 고르는 질문을 하지 않습니다."),
+]
+
+
 def orchestrator_rules_path(project: Project, tab: TabCfg) -> Path:
     return project.flow_dir / f"orchestrator-{tab.name}.md"
 
@@ -364,6 +377,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "- 직접 코드를 수정하지 않습니다.",
         "- push·배포·삭제는 직접 하지 않고 작업 agent에게 맡깁니다. push·배포는 사용자가 명시했을 때만 지시합니다.",
         "- 결과의 `보류됨:` 항목은 다시 지시하지 말고, 끝날 때 번호와 함께 사용자에게 보고합니다. `hctrl hold run`·`drop`은 사용자만 합니다.",
+        *(ORCH_WINDOW_RULES if (orch.kind or "claude") == "claude" else []),
         "- timeout이 났다고 같은 지시를 다시 보내지 않습니다. `hctrl wait`가 timeout이면 먼저 `hctrl status`를 보고 판단하세요 "
         "(working이 이어지면 진행 중이고 '마지막 변화'가 오래되면 멈춤 의심입니다). 오래 지속되면 사용자에게 보고하고, 재전송은 금지입니다. "
         "LLM 오류로 멈춘 agent는 hctrl이 알아서 이어서 하라고 다시 지시합니다 (같은 지시 재전송이 아님).",

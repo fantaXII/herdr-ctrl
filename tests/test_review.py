@@ -225,7 +225,8 @@ def test_reject_counts_strike(cx, hctrl):
         assert (round_of(cx, rid)["strikes"], round_of(cx, rid)["rejects"]) == (n, n) and round_of(cx, rid)["told_at"]
     code, _, err = hctrl("verdict", rid, "pass", actor=ORCH)
     assert code == 1 and "사용자에게 넘어갔습니다" in err and round_of(cx, rid)["gave_up"]
-    assert "사용자에게 넘어갔습니다" in hctrl("verdict", rid, "fail", "x", actor=ORCH)[2]
+    code, out, _ = hctrl("verdict", rid, "fail", "x", actor=ORCH)  # nothing is judged: the user is asked in the window
+    assert code == 0 and "승인 요청" in out and not round_of(cx, rid)["verdict"]
     assert hctrl("verdict", rid, "pass")[0] == 0  # the user needs to read nothing
 
 
@@ -324,8 +325,8 @@ def test_orch_resume_refused_after_gave_up(cx, hctrl):
     rid = opened(cx, hctrl)
     review.update(cx.project, rid, lambda r: r["rounds"]["1"].update(gave_up="검토 답 없음"))
     R.save_run(cx.project, {**R.load_run(cx.project, rid), "status": "blocked", "pid": None})
-    code, _, err = hctrl("resume", rid, "--detach", actor=ORCH)
-    assert code == 1 and "orchestrator는 resume할 수 없습니다" in err and round_of(cx, rid)["gave_up"]
+    code, out, _ = hctrl("resume", rid, "--detach", actor=ORCH)  # nothing is resumed: the user is asked in the window
+    assert code == 0 and "승인 요청" in out and round_of(cx, rid)["gave_up"]
     assert R.load_run(cx.project, rid)["status"] == "blocked"
 
 

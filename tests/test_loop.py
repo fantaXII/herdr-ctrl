@@ -494,6 +494,7 @@ def test_decision_of_a_judge_comes_before_its_verdict(lx):
 
 def test_unanswered_decision_blocks_then_resumes(lx):
     lx.cfg.tab("X").policy["answer_timeout"] = 0.05
+    lx.cfg.tab("X").orchestrator = None  # with one, a question stays open for the user instead of blocking the run
     lx.h.on_prompt["x1"] = says("결정 필요: DB는?", "정함", "마무리")
     lx.h.on_prompt["x2"] = says(PASS)
     rec = run(lx, "dev-loop")
@@ -506,6 +507,7 @@ def test_unanswered_decision_blocks_then_resumes(lx):
 
 def test_resume_reads_a_finished_result_for_decisions(lx, monkeypatch):
     lx.cfg.tab("X").policy["answer_timeout"] = 0.05
+    lx.cfg.tab("X").orchestrator = None  # with one, a question stays open for the user instead of blocking the run
     lx.h.on_prompt["x1"] = says("구현함")
     lx.h.on_prompt["x2"] = says("결정 필요: 범위는?", status="timeout")
     rec = run(lx, "dev-loop")

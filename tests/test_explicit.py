@@ -169,7 +169,7 @@ def say(ctx, source, text, target=None, actor=USER, tab="X"):
     return explicit.record_user(ctx, actor, ctx.cfg.tab(tab), source, text, target=target)
 
 
-def test_an_ask_speaks_for_the_whole_tab_and_ends_with_the_next_text(live):
+def test_an_ask_speaks_for_the_whole_tab_until_it_is_taken_back(live):
     assert not ex(live)
     say(live, "ask", "test 통과하면 push까지 해줘")
     assert ex(live, "x1") and ex(live, "x2") and ex(live, "x-orch")
@@ -179,6 +179,8 @@ def test_an_ask_speaks_for_the_whole_tab_and_ends_with_the_next_text(live):
     typed(live, "x-orch", [])
     assert ex(live)
     say(live, "ask", "상태 알려줘")
+    assert ex(live)  # a text that speaks of neither does not take it back
+    say(live, "ask", "잠깐 멈춰")
     assert not ex(live)
 
 

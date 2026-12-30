@@ -78,6 +78,13 @@ def until(cond, timeout=5.0):
     raise AssertionError("condition not met")
 
 
+def old_orch(ctx):
+    """An orchestrator started before the prompt hook (relay.py): what is the user's stays at the agent's window."""
+    ctx.state.data["applied"]["x-orch"].pop("relay")
+    ctx.state.save()
+    return ctx
+
+
 # ------------------------------------------------------------------ config
 def base(**tab):
     t = {"orchestrator": {"kind": "claude"}, "agents": {"a1": {"kind": "claude"}}}
@@ -172,7 +179,7 @@ def test_hook_injected_only_for_claude_workers(tmp_path):
     assert entry["matcher"] == "*"  # always `*`: the runtime mode decides per request (PLAN 2-2)
     hook = entry["hooks"][0]
     assert "_perm-hook x1" in hook["command"] and str(ctx.project.root) in hook["command"]
-    assert hook["timeout"] == 24 * 3600 + 3600  # longest interval + margin: a late answer must still find the hook alive
+    assert hook["timeout"] == 7 * 24 * 3600  # the user may be away: a late answer must still find the hook alive
 
 
 def test_hook_matcher_approve_and_off(tmp_path):
@@ -310,6 +317,7 @@ def test_choice_answer_forms():
     ("Write", {"content": "x"}, "경로가 없습니다"),
 ])
 def test_hook_policy_escalates_to_user(actx, tool, tinput, why):
+    old_orch(actx)
     out = ua.run_hook(actx, "x1", payload(tool, tinput, cwd=str(actx.project.root)))
     assert out == ""
     assert not ua.pending(actx.project)
@@ -329,19 +337,21 @@ def test_hook_policy_secure_dir_and_inside_paths(actx):
 
 
 def test_hook_falls_through(actx, tmp_path):
+    old_orch(actx)
     assert ua.run_hook(actx, "x1", "not json") == ""
     assert ua.run_hook(actx, "x1", json.dumps({"hook_event_name": "PreToolUse"})) == ""
     assert ua.run_hook(actx, "x-orch", payload("Bash", {"command": "ls"})) == ""  # orchestrator itself
     assert ua.run_hook(actx, "y1", payload("Bash", {"command": "ls"})) == ""      # tab without unattended
     assert ua.run_hook(actx, "nobody", payload("Bash", {"command": "ls"})) == ""
     assert ua.run_hook(actx, "x1", payload("AskUserQuestion", {"questions": "x"})) == ""
-    q = make(tmp_path / "q", "questions")
+    q = old_orch(make(tmp_path / "q", "questions"))
     assert q.cfg.tab("X").unattended == "questions"
     assert ua.run_hook(q, "x1", payload("Bash", {"command": "ls"})) == ""  # approvals stay with the user
     assert not ua.pending(actx.project) and not ua.pending(q.project)
 
 
 def test_hook_timeout_and_screen_handled(actx, monkeypatch):
+    old_orch(actx)
     actx.cfg.tab("X").policy["answer_timeout"] = 0.1
     actx.h.agents["x1"].status = "blocked"
 
@@ -360,6 +370,63 @@ def test_hook_timeout_and_screen_handled(actx, monkeypatch):
     assert ua.run_hook(actx, "x1", payload("Bash", {"command": "ls"}), sleep=human_answers_on_screen) == ""
     q = ua.all_questions(actx.project)[-1]
     assert q["status"] == "expired" and "화면" in q["closed_reason"]
+
+
+def _record(path, *rows):
+    with open(path, "a", encoding="utf-8") as f:
+        for role, part in rows:
+            f.write(json.dumps({"type": role, "message": {"role": role, "content": [part]}}) + "\n")
+
+
+def _use(tid, command="git push"):
+    return "assistant", {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": command}}
+
+
+def _result(tid):
+    return "user", {"type": "tool_result", "tool_use_id": tid, "content": "The user doesn't want to proceed", "is_error": True}
+
+
+def test_refused_at_the_agent_window_before_blocked_was_seen_is_closed(actx, tmp_path):
+    """herdr never reports `blocked` here and nothing ran: the call's result in the conversation closes the request."""
+    log = tmp_path / "t.jsonl"
+    _record(log, _use("t0"), _result("t0"), _use("t1"))  # an earlier identical call, then the one asked about
+    data = json.loads(payload("Bash", {"command": "git push"}))
+    data["transcript_path"] = str(log)
+    rounds = []
+
+    def refuse_on_the_third_round(_):
+        rounds.append(1)
+        assert len(rounds) < 50, "the refused request was not closed"
+        q = ua.all_questions(actx.project)[-1]
+        assert q["status"] == "pending"  # neither the earlier result nor an unrelated one closes it
+        if len(rounds) == 1:
+            _record(log, _use("o1", "ls"), _result("o1"))
+        if len(rounds) == 3:
+            _record(log, _result("t1"))
+    assert ua.run_hook(actx, "x1", json.dumps(data), sleep=refuse_on_the_third_round) == ""
+    q = ua.all_questions(actx.project)[-1]
+    assert len(rounds) == 3 and q["status"] == "expired" and not ua.pending(actx.project)
+
+
+def test_call_watch_says_no_when_it_cannot_tell(tmp_path):
+    from herdr_ctl.relay import CallWatch
+    log = tmp_path / "t.jsonl"
+    assert not CallWatch(None, "Bash", {"command": "git push"}).decided()
+    assert not CallWatch(str(log), "Bash", {"command": "git push"}).decided()  # no file
+    _record(log, _use("t1"), _use("t2"))
+    watch = CallWatch(str(log), "Bash", {"command": "git push"})
+    _record(log, _result("t1"))
+    assert not watch.decided()  # an identical one still waits: which dialog is open cannot be told
+    _record(log, _result("t2"))
+    assert watch.decided()
+
+
+def test_request_is_closed_when_the_agent_that_asked_is_gone(actx, monkeypatch):
+    parents = iter([100, 100, 1])  # at the start, one round, then the hook is an orphan
+    monkeypatch.setattr(ua.os, "getppid", lambda: next(parents))
+    assert ua.run_hook(actx, "x1", payload("Bash", {"command": "git push"}), sleep=lambda _: None) == ""
+    q = ua.all_questions(actx.project)[-1]
+    assert q["status"] == "expired" and "끝나" in q["closed_reason"]
 
 
 def test_dead_hook_question_expires(actx):
@@ -484,6 +551,7 @@ def test_text_question_off_mode_user_answers(tmp_path, monkeypatch):
 def test_text_question_without_an_unattended_mode_still_ends_blocked_after_the_answer_time(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
     ctx = make(tmp_path, "off")
+    object.__setattr__(ctx.cfg.tab("X"), "orchestrator", None)  # with one, the question stays open
     ctx.cfg.tab("X").policy["answer_timeout"] = 0.1
     ctx.h.on_prompt["x1"] = question_then_result()
     rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))  # nobody is expected to answer in time: as before
@@ -549,7 +617,7 @@ def test_blocked_without_hook_question_waits_for_user_on_screen(actx):
         out = Path(OUT_RE.search(text).group(1))
 
         def user_approves_on_screen():
-            until(lambda: any("화면에서 직접" in body for _, body in actx.h.notifications))
+            until(lambda: any("그 agent 창에서 답하세요" in body for _, body in actx.h.notifications))
             out.write_text("결과\n")
             a.status = "working"
         in_thread(user_approves_on_screen)
@@ -694,6 +762,7 @@ def test_stop_during_question(actx):
 def test_stop_closes_the_question_of_a_run_that_ended_blocked(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
     ctx = make(tmp_path, "off")
+    object.__setattr__(ctx.cfg.tab("X"), "orchestrator", None)  # with one, the question stays open
     ctx.cfg.tab("X").policy["answer_timeout"] = 0.1
     ctx.h.on_prompt["x1"] = question_then_result()
     rec = execute(ctx, create_run(ctx.project, ctx.cfg.flows["one"]))
@@ -785,8 +854,17 @@ def test_cli_perm_hook_reads_stdin(cli_env, monkeypatch, capsys):
     ctx = cli_env
     monkeypatch.setenv("HERDR_PANE_ID", ctx.state.member("x1")["pane_id"])  # runs inside the worker pane
     monkeypatch.setattr("sys.stdin", io.StringIO(payload("Bash", {"command": "git push"})))
+
+    def user_refuses():  # in the orchestrator's window: the request is the user's and the hook waits for it
+        until(lambda: ua.pending(ctx.project), timeout=20)
+        q = ua.pending(ctx.project)[-1]
+        assert q["to"] == "user" and q["relayable"]
+        ua.answer(ctx, USER, q["id"], "deny")
+    answering = threading.Thread(target=user_refuses, daemon=True)
+    answering.start()
     assert hctrl(ctx, "_perm-hook", "x1") == 0
-    assert capsys.readouterr().out == ""
+    answering.join(5)
+    assert decision(capsys.readouterr().out)["behavior"] == "deny"
     monkeypatch.setattr("sys.stdin", io.StringIO("garbage"))
     assert hctrl(ctx, "_perm-hook", "x1") == 0
 
@@ -882,6 +960,7 @@ def test_flow_work_runs_shell_command_is_auto_denied(actx, cmd):
     "cat .herdr-flow/work/a.md; git push origin main",
 ])
 def test_mixed_flow_shell_command_still_goes_to_the_user(actx, cmd):
+    old_orch(actx)
     out = ua.run_hook(actx, "x1", payload("Bash", {"command": cmd}, cwd=str(actx.project.root)))
     assert out == "" and not _auto_denied(actx)
     assert json.loads(ua.audit_path(actx.project).read_text().splitlines()[-1])["event"] == "escalated"
@@ -889,6 +968,7 @@ def test_mixed_flow_shell_command_still_goes_to_the_user(actx, cmd):
 
 
 def test_auto_deny_stops_after_three_in_ten_minutes(actx):
+    old_orch(actx)
     p = payload("Bash", {"command": "cat .herdr-flow/work/x/task.md"}, cwd=str(actx.project.root))
     for _ in range(3):
         assert json.loads(ua.run_hook(actx, "x1", p))["hookSpecificOutput"]["decision"]["behavior"] == "deny"
@@ -911,15 +991,16 @@ def test_auto_denies_older_than_ten_minutes_do_not_count(actx):
 
 def test_auto_deny_not_in_questions_mode_and_not_for_file_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
-    ctx = make(tmp_path / "a", "questions")
+    ctx = old_orch(make(tmp_path / "a", "questions"))
     p = payload("Bash", {"command": "cat .herdr-flow/work/x/task.md"}, cwd=str(ctx.project.root))
     assert ua.run_hook(ctx, "x1", p) == "" and not _auto_denied(ctx)
-    ctx2 = make(tmp_path / "b", "approve")
+    ctx2 = old_orch(make(tmp_path / "b", "approve"))
     w = payload("Write", {"file_path": ".herdr-flow/work/x/task.md", "content": "x"}, cwd=str(ctx2.project.root))
     assert ua.run_hook(ctx2, "x1", w) == "" and not _auto_denied(ctx2)
 
 
 def test_auto_deny_reaches_opencode_and_agy_translations(actx):
+    old_orch(actx)
     from herdr_ctl import agyresp
     from herdr_ctl import ocadapter as oa
     from herdr_ctl.oc2bridge import Bridge  # noqa: F401  (the v2 path shares OpenCodeV2.from_decision)

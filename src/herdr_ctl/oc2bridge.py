@@ -134,6 +134,24 @@ def wanted(project: Project, cfg) -> bool:
     return cfg is not None and bool(work_agents(cfg) or orch_agents(cfg) or plain_agents(cfg)) and is_v2(project)
 
 
+def owner_session(svc, sid: str, ours: dict) -> str | None:
+    """The session of ours that `sid` is, or descends from (a subagent's): None when there is none or it cannot be read."""
+    for _ in range(PARENT_DEPTH):
+        if sid in ours:
+            return sid
+        if svc is None:
+            return None
+        try:
+            res = svc.request("GET", f"/api/session/{sid}", timeout=PARENT_TIMEOUT_S)
+        except OcError:
+            return None
+        info = res.get("data", res) if isinstance(res, dict) else None
+        sid = info.get("parentID") if isinstance(info, dict) else None
+        if not isinstance(sid, str) or not sid:
+            return None
+    return None
+
+
 def session_map(project: Project, cfg) -> dict[str, str]:
     """{session id: agent name} of the sessions whose requests are judged (sessions.json, written when oc2 starts them):
     every opencode work agent, and every orchestrator but an `ask` one (its approvals are all the user's)."""
@@ -341,10 +359,13 @@ class Bridge:
         ours = session_map(self.project, cfg)
         if sid in ours:
             return ours[sid]
-        if "action" not in props:  # a subagent's question stays with the user
-            return None
         root = self._root(sid, ours)
-        return ours.get(root) if root else None
+        name = ours.get(root) if root else None
+        if name is None or "action" in props:
+            return name
+        m = cfg.member(name)  # a subagent's question: ours only where the user can answer it in the orchestrator's window
+        tab = cfg.tab(m.tab) if m else None
+        return name if tab is not None and self._relays(cfg, tab, m) else None
 
     def _root(self, sid: str, ours: dict) -> str | None:
         """The session `sid` descends from: the first of ours going up, else the top one. None when it cannot be read
@@ -386,7 +407,8 @@ class Bridge:
         if kind == "question":
             if m.type == "orch":
                 return  # the orchestrator asks the user
-            if (props.get("metadata") or {}).get("kind") != "question" or self._mode(cfg, tab) == "off":
+            if (props.get("metadata") or {}).get("kind") != "question" or (
+                    self._mode(cfg, tab) == "off" and not self._relays(cfg, tab, m)):
                 return  # the dialog stays on the screen (the same rule run_hook applies; saves a process)
         with self._lock:
             if rid in self.handled:
@@ -400,6 +422,8 @@ class Bridge:
         if directory is None:
             directory = (self.ctx(cfg).state.member(name) or {}).get("cwd")
         if kind == "question":
+            if self._relays(cfg, tab, m):
+                props = {**props, "hctrl_relay": True}
             t = threading.Thread(target=self._decide, args=(kind, props, directory, name), daemon=True)
         else:  # in its own thread: git and the message read must not hold up the other sessions
             t = threading.Thread(target=self._permission, args=(props, directory, name, cfg), daemon=True)
@@ -410,6 +434,11 @@ class Bridge:
     def _mode(self, cfg, tab) -> str:
         from . import unattended as ua
         return ua.effective_mode(self.ctx(cfg), tab)
+
+    def _relays(self, cfg, tab, m) -> bool:
+        """May the user answer this agent's requests in the orchestrator's window?"""
+        from . import relay
+        return relay.active(self.ctx(cfg), tab, m)
 
     def _forget(self, rid: str) -> None:
         """Left unanswered on purpose: judge it again when it is read again (the mode may have changed by then)."""
@@ -439,8 +468,11 @@ class Bridge:
         if res is not None:
             self._reply("permission", props, name, res)
         elif tab is not None and tab.orchestrator is not None and m is not None and m.type != "orch" \
-                and self._mode(cfg, tab) == "approve":
-            self._decide("permission", props, directory, name)  # someone else decides: the unattended way
+                and (self._relays(cfg, tab, m) or self._mode(cfg, tab) == "approve"):
+            if self._relays(cfg, tab, m):
+                props = {**props, "hctrl_relay": True, "hctrl_command": self._tool_input(props)[0]
+                         if props.get("action") == "shell" else None}
+            self._decide("permission", props, directory, name)  # someone else decides: the user or the unattended way
         else:
             self._forget(rid)
 
@@ -578,6 +610,33 @@ class Bridge:
                 proc.kill()
             except OSError:
                 pass
+        if isinstance(rid, str) and rid not in self.replied:
+            self._answered_elsewhere(rid)
+
+    # ---- requests the user answers in the orchestrator's window
+    def _relayed(self, rid: str) -> list[dict]:
+        from . import unattended as ua
+        return [q for q in ua.all_questions(self.project) if q.get("request_id") == rid]
+
+    def _close_relayed(self, q: dict, reason: str, tell: bool) -> None:
+        """End the record. `tell`: the orchestrator's window names it (the user had answered, or must go elsewhere)."""
+        from . import unattended as ua
+
+        def close(c):
+            if c.get("status") == "expired":
+                return False
+            c.update(status="expired", closed_reason=reason, **({"at_window": True} if tell else {}))
+        cur = ua.update(self.project, q["id"], close)
+        if cur and cur.get("closed_reason") == reason:
+            ua.audit(self.project, "handled_on_screen", cur, via="bridge")
+
+    def _answered_elsewhere(self, rid: str) -> None:
+        """Answered or cancelled at the agent's screen. A form's own reply also comes back as this event: by then the
+        record says `resolved` and is left alone."""
+        from . import relay
+        for q in self._relayed(rid):
+            if q["status"] in ("pending", "answered"):
+                self._close_relayed(q, relay.handled_reason(q["agent"]), q["status"] == "answered")
 
     def _reply(self, kind: str, props: dict, name: str, res: dict) -> None:
         sid, rid, svc = props["sessionID"], props["id"], self.svc
@@ -608,12 +667,19 @@ class Bridge:
                 return
             log(self.project, f"{name} {kind} {rid}: 응답 {res.get('decision') or ('답변' if 'answer' in res else '거절')}")
         except OcError as e:
+            from . import relay
+            typed = [q for q in self._relayed(rid) if q["status"] == "resolved" and q.get("answered_by") == "user"]
             if e.status in (404, 409):
                 log(self.project, f"{name} {kind} {rid}: 사람이 먼저 처리했습니다 ({e.status})")
+                for q in typed:
+                    self._close_relayed(q, relay.handled_reason(name), True)
             else:
                 log(self.project, f"{name} {kind} {rid}: 응답 실패 {e}")
-                self._forget(rid)  # still open: read and answered again shortly
-                self.unsent = True
+                for q in typed:  # not asked again: the window says where to answer
+                    self._close_relayed(q, f"전달하지 못했습니다. {name} 창에서 답해 주세요", True)
+                if not typed:
+                    self._forget(rid)  # still open: read and answered again shortly
+                    self.unsent = True
 
     def _record_llm(self, typ: str, data: dict, cfg) -> None:
         """What an LLM failure looked like (hctrl's auto-resume reads it through OpenCodeV2.llm_status)."""
@@ -702,24 +768,35 @@ class Bridge:
 
     def pending(self, svc: Service, cfg) -> None:
         """Requests that are already open when we (re)connect: asked before the bridge ran, or while the stream was down."""
+        found, complete = set(), True
         for sid in session_map(self.project, cfg):
             for kind, path in (("permission", "permission"), ("question", "form")):
                 try:
                     res = svc.request("GET", f"/api/session/{sid}/{path}")
                 except OcError:
+                    complete = False
                     continue
                 for item in (res.get("data") if isinstance(res, dict) else None) or []:
                     if isinstance(item, dict):
+                        found.add(item.get("id"))
                         self._request(kind, item, None, cfg)
         # a subagent's requests belong to a session we do not know: the list per folder has them
         for directory in self._folders(cfg):
-            try:
-                res = svc.request("GET", "/api/permission/request", query={"location[directory]": directory})
-            except OcError:
-                continue
-            for item in (res.get("data") if isinstance(res, dict) else None) or []:
-                if isinstance(item, dict):
-                    self._request("permission", item, directory, cfg)
+            for kind, path in (("permission", "/api/permission/request"), ("question", "/api/form")):
+                try:
+                    res = svc.request("GET", path, query={"location[directory]": directory})
+                except OcError:
+                    complete = False
+                    continue
+                for item in (res.get("data") if isinstance(res, dict) else None) or []:
+                    if isinstance(item, dict):
+                        found.add(item.get("id"))
+                        self._request(kind, item, directory, cfg)
+        if complete:  # what is open there is all there is: a record of anything else was answered while we were away
+            from . import unattended as ua
+            for q in ua.pending(self.project):
+                if q.get("request_id") and q["request_id"] not in found:
+                    self._answered_elsewhere(q["request_id"])
 
     def _folders(self, cfg) -> list[str]:
         """The folders our agents' sessions work in (a subagent's session is created in its parent's)."""

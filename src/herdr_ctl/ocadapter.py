@@ -523,13 +523,30 @@ class OpenCodeV2(_AdapterBase):
             if not items:
                 return None
             return {"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion",
-                    "tool_input": {"questions": items}, "cwd": directory}
-        tool = self.TOOLS.get(props.get("action"))
+                    "tool_input": {"questions": items}, "cwd": directory,
+                    **({"request_id": props.get("id")} if props.get("hctrl_relay") else {})}
+        action = props.get("action")
+        tool = self.TOOLS.get(action)
         res = props.get("resources")
-        if tool is None or not isinstance(res, list) or len(res) != 1 or not isinstance(res[0], str) or not res[0]:
+        one = isinstance(res, list) and len(res) == 1 and isinstance(res[0], str) and bool(res[0])
+        common = {"hook_event_name": "PermissionRequest", "cwd": directory}
+        if not props.get("hctrl_relay"):  # nobody but the orchestrator to ask: only what it may decide
+            if tool is None or not one:
+                return None
+            return {**common, "tool_name": tool[0], "tool_input": {tool[1]: res[0]}}
+        common["request_id"] = props.get("id")
+        texts = [r for r in res if isinstance(r, str) and r] if isinstance(res, list) else []
+        command = props.get("hctrl_command")
+        if action == "shell":
+            shown = command or "\n".join(texts)
+            if not shown:
+                return None
+            return {**common, "tool_name": "Bash", "tool_input": {"command": shown}, **({} if one else {"user_only": True})}
+        if tool and one:
+            return {**common, "tool_name": tool[0], "tool_input": {tool[1]: res[0]}}
+        if not isinstance(action, str) or not action:
             return None
-        return {"hook_event_name": "PermissionRequest", "tool_name": tool[0], "tool_input": {tool[1]: res[0]},
-                "cwd": directory}
+        return {**common, "tool_name": action, "tool_input": {"resources": texts}, "user_only": True}
 
     @staticmethod
     def from_decision(kind: str, out: str, props: dict | None = None) -> dict:

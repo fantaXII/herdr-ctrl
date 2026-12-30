@@ -60,6 +60,7 @@ class FakeStream:
         self.sessions: dict = {}  # session -> info (its last turn's outcome)
         self.messages: dict = {}  # session -> [messages]
         self.folder_pending: list = []  # open requests of every session of the folder
+        self.folder_forms: list = []
         self.tool_messages: dict = {}  # message id -> one message (the tool call of a permission request)
         me = self
 
@@ -106,6 +107,8 @@ class FakeStream:
                 found = None
                 if path == "/api/permission/request":
                     parts, found = [], me.folder_pending
+                elif path == "/api/form":
+                    parts, found = [], me.folder_forms
                 if len(parts) == 3 and parts[1] == "message":
                     found = me.tool_messages.get(parts[2])
                 elif parts and parts[1:] == ["message"]:

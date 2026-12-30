@@ -414,3 +414,19 @@ def test_the_pre_filter_sends_monitor_commands_on(ctx):
     out = subprocess.run([sys.executable, "-c", code, str(path), data], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "True"
     assert Path(prefilter.__file__).read_text() == path.read_text()
+
+
+@pytest.mark.parametrize("permission", ["ask", "edit", "auto", "readonly", "bypass"])
+def test_no_orchestrator_can_speak_as_the_user(tmp_path, monkeypatch, permission):
+    """Feeding its own prompt hook, or typing into a pane, would pass for the user's answer: refused whatever the
+    orchestrator's permission."""
+    monkeypatch.setattr(safety, "GIT_TIMEOUT_S", 30.0)
+    cfg = CFG.replace("orchestrator: { kind: claude, model: opus }", f"orchestrator: {{ kind: claude, permission: {permission} }}")
+    ctx = make_ctx(make_project(tmp_path, cfg, name="projO"))
+    m = ctx.cfg.member("x-orch")
+    assert m.permission == permission and ua.pre_wanted(m)
+    for command in ("hctrl _prompt-hook x-orch", "echo '{}' | hctrl _prompt-hook x-orch",
+                    "herdr pane send-text p1 'h0001 실행'", "herdr agent prompt x-orch 'q0001 1번'"):
+        data = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(ctx.project.root)})
+        out = ua.orch_hook(ctx, m.name, "pre", data) if m.guarded_orch else ua.safety_hook(ctx, m.name, data)
+        assert out and json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "deny", command

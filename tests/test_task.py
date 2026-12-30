@@ -324,10 +324,12 @@ def test_task_refused_during_loop(cx, hctrl):
 def test_approve_refused_for_orch_and_without_tty(cx, hctrl, monkeypatch):
     write(hctrl)
     word = "승인은 사용자가 터미널에서 해야 합니다"
-    assert word in hctrl("task", "Dev", "--approve")[2]
+    assert word in hctrl("task", "Dev", "--approve")[2]  # the user without a terminal
     monkeypatch.setattr(cli, "tty", lambda: True)
     monkeypatch.setattr(cli, "_ask", lambda q: pytest.fail("asked"))
-    for actor in (ORCH, WORKER, Actor("foreign", "x", "Z")):
+    code, out, _ = hctrl("task", "Dev", "--approve", actor=ORCH)  # asked in its window, not approved
+    assert code == 0 and "승인 요청" in out and record(cx) is None
+    for actor in (WORKER, Actor("foreign", "x", "Z")):
         code, _, err = hctrl("task", "Dev", "--approve", actor=actor)
         assert code == 1 and word in err and record(cx) is None
     monkeypatch.setattr(cli, "_ask", lambda q: "")

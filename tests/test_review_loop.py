@@ -203,8 +203,8 @@ def test_worker_prompts_a_resting_orch_and_gives_up(env, monkeypatch):
     prompts = env.ctx.h.agents["dev-orch"].prompts
     assert rec["status"] == "blocked" and rec["end_reason"] == "no_review" and len(prompts) == 4
     assert all(p.startswith(f"[hctrl] {rid} 1/3회차 검토 대기입니다.") for p in prompts)
-    assert env.round()[1]["gave_up"] and f"hctrl verdict {rid} pass|fail" in rec["steps"][2]["error"]
-    assert any("hctrl verdict" in body for _, body in env.ctx.h.notifications)
+    assert env.round()[1]["gave_up"] and f"hctrl resume {rid} --detach" in rec["steps"][2]["error"]
+    assert any(f"hctrl resume {rid}" in body for _, body in env.ctx.h.notifications)
     assert "검토 답 없음" in (R.run_dir(env.ctx.project, rid) / "summary.md").read_text()
 
 
@@ -281,7 +281,8 @@ def test_user_resume_after_gave_up(env, monkeypatch):
 
 def test_orch_resume_allowed_after_user_verdict(env, monkeypatch):
     rid = give_up(env, monkeypatch)
-    assert "orchestrator는 resume할 수 없습니다" in env.hctrl("resume", rid, "--detach", actor=ORCH)[2]
+    code, out, _ = env.hctrl("resume", rid, "--detach", actor=ORCH)  # the user is asked in the window instead
+    assert code == 0 and "승인 요청" in out
     env.ok("verdict", rid, "pass", actor=USER)
     env.ok("resume", rid, "--detach")
     assert env.ended()["status"] == "done"

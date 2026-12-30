@@ -58,12 +58,13 @@ def settings_of(ctx, name):
 
 
 # ------------------------------------------------------------------ settings
+RAN = ("PostToolUse", "PostToolUseFailure")  # beside a claude orchestrator (relay.py)
 @pytest.mark.parametrize("name, events, asks", [
-    ("c1", {"PermissionRequest", "PreToolUse"}, False),
-    ("c2", {"PermissionRequest"}, False),  # ask: the user's to approve; the unattended hook is unchanged
-    ("c3", {"PermissionRequest", "PreToolUse"}, False),
+    ("c1", {"PermissionRequest", "PreToolUse", *RAN}, False),
+    ("c2", {"PermissionRequest", *RAN}, False),  # ask: the user's to approve; the unattended hook is unchanged
+    ("c3", {"PermissionRequest", "PreToolUse", *RAN}, False),
     ("y1", {"PreToolUse"}, False),
-    ("x-orch", {"PermissionRequest", "PreToolUse"}, True),  # readonly: both, by its own command (test_orch_guard.py)
+    ("x-orch", {"PermissionRequest", "PreToolUse", "UserPromptSubmit"}, True),  # readonly: both, by its own command (test_orch_guard.py)
 ])
 def test_which_hooks_an_agent_gets(ctx, name, events, asks):
     data = settings_of(ctx, name)
@@ -81,7 +82,7 @@ def test_the_statusline_and_fallback_keys_sit_beside_the_hooks(ctx):
     path = ua.build_claude_settings(ctx, ctx.cfg.tab("X"), m)
     data = json.loads(statusline.claude_settings(ctx, m, path, None).read_text())
     assert {"hooks", "statusLine", "fallbackModel"} <= set(data)
-    assert set(data["hooks"]) == {"PermissionRequest", "PreToolUse"}
+    assert set(data["hooks"]) == {"PermissionRequest", "PreToolUse", *RAN}
     [pre] = data["hooks"]["PreToolUse"]
     assert pre["matcher"] == safety.CLAUDE_TOOLS and pre["hooks"][0]["timeout"] == ua.PRE_HOOK_TIMEOUT_S
     assert ua.PRE_LIMIT_S < ua.PRE_OUTER_S < ua.PRE_HOOK_TIMEOUT_S

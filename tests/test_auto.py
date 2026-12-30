@@ -11,7 +11,7 @@ from herdr_ctl.orchestrator import Actor, LimitExceeded, ScopeError, enforce, st
 from herdr_ctl.runner import create_run, execute
 from conftest import make_ctx
 from test_unattended import (ASK, CFG, AGENT_X1, ORCH_X, USER, actx, cli_env, decision, hctrl,  # noqa: F401
-                             hook_async, in_thread, make, payload, question_then_result, until)
+                             hook_async, in_thread, make, old_orch, payload, question_then_result, until)
 
 
 def tab(ctx):
@@ -40,7 +40,7 @@ def test_no_runtime_file_means_off_whatever_config_says(actx):
 
 def test_config_edit_cannot_raise_the_mode(tmp_path):
     """An acceptEdits work agent can edit config.yaml: the hook, the runner and `answer` must not follow it."""
-    ctx = make(tmp_path, "off")
+    ctx = old_orch(make(tmp_path, "off"))
     ctx.project.config_path.write_text(textwrap.dedent(CFG.replace("@MODE@", "approve")))
     c2 = fresh(ctx)
     assert c2.cfg.tab("X").unattended == "approve"
@@ -53,7 +53,7 @@ def test_config_edit_cannot_raise_the_mode(tmp_path):
     with pytest.raises(ScopeError, match="off"):
         ua.answer(c2, ORCH_X, p["id"], "allow")
     # same for questions-mode: config says approve, permissions still go to the user
-    ctx = make(tmp_path / "q", "questions")
+    ctx = old_orch(make(tmp_path / "q", "questions"))
     ctx.project.config_path.write_text(textwrap.dedent(CFG.replace("@MODE@", "approve")))
     c3 = fresh(ctx)
     ctx.h.agents["x1"].status = "blocked"
@@ -157,7 +157,7 @@ def test_flood_guard_off_for_this_interval(actx):
 
 # ------------------------------------------------------------- 2-2 hook always installed, off mid-wait
 def test_hook_off_passes_and_on_works_without_restart(tmp_path):
-    ctx = make(tmp_path, "off")
+    ctx = old_orch(make(tmp_path, "off"))
     ctx.h.agents["x1"].status = "blocked"
     assert ua.run_hook(ctx, "x1", payload("Bash", {"command": "npm test"})) == ""
     assert ua.all_questions(ctx.project) == []
@@ -169,7 +169,7 @@ def test_hook_off_passes_and_on_works_without_restart(tmp_path):
 
 
 def test_questions_mode_hook_only_takes_ask_user_question(tmp_path):
-    ctx = make(tmp_path, "questions")
+    ctx = old_orch(make(tmp_path, "questions"))
     ctx.h.agents["x1"].status = "blocked"
     assert ua.run_hook(ctx, "x1", payload("Bash", {"command": "ls"})) == ""
     t, box, q = hook_async(ctx, "x1", payload("AskUserQuestion", ASK))
@@ -179,6 +179,7 @@ def test_questions_mode_hook_only_takes_ask_user_question(tmp_path):
 
 
 def test_off_while_waiting_expires_the_question_at_once(actx):
+    old_orch(actx)
     actx.h.agents["x1"].status = "blocked"
     ua.start_interval(actx, tab(actx), "user", "approve", for_s=600)
     t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "npm test"}))
@@ -190,6 +191,7 @@ def test_off_while_waiting_expires_the_question_at_once(actx):
 
 
 def test_downgrade_to_questions_closes_a_waiting_permission(actx):
+    old_orch(actx)
     actx.h.agents["x1"].status = "blocked"
     t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "npm test"}))
     ua.start_interval(actx, tab(actx), "user", "questions", for_s=600)  # approve -> questions
@@ -253,11 +255,12 @@ def test_late_wait_ends_when_a_person_handles_the_dialog(actx):
     actx.h.agents["x1"].status = "working"  # the person pressed a key on the screen
     t.join(5)
     cur = ua.load(actx.project, q["id"])
-    assert box["out"] == "" and cur["status"] == "expired" and "화면" in cur["closed_reason"]
+    assert box["out"] == "" and cur["status"] == "expired" and "x1 창에서 이미 처리" in cur["closed_reason"]
 
 
 def test_late_wait_ends_when_the_interval_ends(actx):
     tab(actx).policy["answer_timeout"] = 0.1
+    old_orch(actx)
     actx.h.agents["x1"].status = "blocked"
     ua.start_interval(actx, tab(actx), "user", "approve", for_s=600)
     t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
@@ -299,6 +302,7 @@ def test_work_phase_timeout_also_only_escalates(actx):
 def test_idle_orchestrator_that_has_seen_it_hands_over_after_the_grace(actx, monkeypatch):
     monkeypatch.setenv("HC_ORCH_IDLE_S", "0.2")
     tab(actx).policy.update(answer_timeout=60.0, answer_work_timeout=60.0)
+    old_orch(actx)
     actx.h.agents["x1"].status = "blocked"
     actx.h.agents["x-orch"].status = "idle"
     t, box, q = hook_async(actx, "x1", payload("Bash", {"command": "ls"}))
@@ -480,7 +484,7 @@ def test_orchestrator_starts_with_ask_rule_and_the_plugin(tmp_path):
     assert ctx.project.root not in __import__("pathlib").Path(settings).parents
     data = json.loads(open(settings).read())
     assert data.pop("statusLine")["type"] == "command"  # the statusLine wrapper (hctrl statusline) rides in the same file
-    assert set(data.pop("hooks")) == {"PreToolUse", "PermissionRequest"}  # a readonly orchestrator (test_orch_guard.py)
+    assert set(data.pop("hooks")) == {"PreToolUse", "PermissionRequest", "UserPromptSubmit"}  # a readonly orchestrator (test_orch_guard.py)
     assert data == {"permissions": {"ask": ua.ASK_RULES + ua.FILE_ASK_RULES}}
     assert "Bash(hctrl auto on:*)" in ua.ASK_RULES and len(ua.ASK_RULES) == 2  # one prefix per command name
     plugin = __import__("pathlib").Path(args[args.index("--plugin-dir") + 1])
@@ -557,7 +561,7 @@ def test_agent_restart_paths_do_not_copy_config_into_the_runtime_mode(tmp_path, 
     """A work agent edits config.yaml (unattended: approve) and exits; the watcher's restart() or the orchestrator's
     `hctrl restart <worker>` starts it again. The mode in force must stay off."""
     from herdr_ctl.watch import restart
-    ctx = make(tmp_path, "off")
+    ctx = old_orch(make(tmp_path, "off"))
     for a in ctx.h.agents.values():
         a.status = "idle"
     write_cfg(ctx, "approve")
@@ -588,6 +592,10 @@ def test_orchestrator_restart_command_path_keeps_the_mode_and_refuses_config_cha
     ctx.project.config_path.write_text(ctx.project.config_path.read_text().replace(
         "x1: { kind: claude, model: sonnet, role: \"구현\" }", "x1: { kind: claude, model: opus, role: \"구현\", args: [\"--add-dir\", \"/tmp\"] }"))
     capsys.readouterr()
+    assert hctrl(ctx, "restart", "x1", "--no-handoff") == 0  # nothing restarted: the user is asked in the window
+    assert "승인 요청 q0001" in capsys.readouterr().out
+    ctx.state.data["applied"]["x-orch"].pop("relay")  # a window that takes no answers: refused as before
+    ctx.state.save()
     assert hctrl(ctx, "restart", "x1", "--no-handoff") == 1
     assert "적용 대기" in capsys.readouterr().err
     monkeypatch.delenv("HERDR_PANE_ID")

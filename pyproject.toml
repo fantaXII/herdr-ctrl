@@ -21,5 +21,9 @@ herdr_ctl = ["*.html", "builtin_templates/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# a test that never ends (a hook waiting for the user's answer) dumps every stack and stops the run instead of hanging;
+# generous: the slowest opt-in live tests take a few minutes each
+faulthandler_timeout = 600
+faulthandler_exit_on_timeout = true
 pythonpath = ["src"]
 markers = ["live: needs a real herdr binary (creates and deletes a throwaway session)"]

@@ -283,8 +283,14 @@ def guidance(ctx, run: dict) -> str:
 
 
 # ------------------------------------------------------------ the verdict
-def commands(rid: str) -> str:
+def commands(rid: str, project=None) -> str:
     """What the user does next with a review that nobody answered."""
+    if project is not None:
+        from . import relay
+        rec = get(project, rid)
+        if rec and relay.windowed(project, rec["tab"]):
+            return (f"orchestrator에게 `hctrl resume {rid} --detach`를 실행하라고 하면 창에 승인 요청이 올라오고 "
+                    f"`q… 1번`(통과)/`2번: 고칠 점`으로 답합니다 (변경 보기: hctrl diff {rid})")
     return f"직접 판정: hctrl diff {rid} → hctrl verdict {rid} pass|fail '…' → hctrl resume {rid}"
 
 
@@ -315,6 +321,13 @@ def verdict(ctx, actor, rid: str, word: str, text: str, to: str | None) -> str:
     if run.get("status") in ("done", "failed"):
         raise none
     orch = actor.kind == "orch"
+    cur = current(load(project, rid))
+    if orch and cur and cur[1].get("gave_up") and not cur[1].get("verdict"):
+        # outside the lock: what it shows takes the lock itself
+        from . import relayapprove
+        said = relayapprove.request(ctx, rec["tab"], relayapprove.REVIEW, {"run": rid})
+        if said:
+            return said
     with lock(project, rid):
         rec = load(project, rid)
         cur = current(rec)
@@ -339,11 +352,11 @@ def verdict(ctx, actor, rid: str, word: str, text: str, to: str | None) -> str:
             except (snapshot.SnapshotError, OSError) as e:
                 if word == "pass":
                     give_up(f"변경을 읽지 못했습니다: {e}")
-                    raise loopcmd.Refused(f"변경을 읽지 못해 통과시키지 않습니다: {e}. {commands(rid)}") from e
+                    raise loopcmd.Refused(f"변경을 읽지 못해 통과시키지 않습니다: {e}. {commands(rid, ctx.project)}") from e
         if word == "pass" and orch:
             if task_changed(rec) and approval.unattended_now(ctx, ctx.cfg.tab(actor.tab)):
                 give_up("무인 중에 task.md가 바뀌었습니다")
-                ctx.h.notify(f"hctrl {rid}: 검토를 사용자에게", f"무인 중에 task.md가 바뀌었습니다. {commands(rid)}")
+                ctx.h.notify(f"hctrl {rid}: 검토를 사용자에게", f"무인 중에 task.md가 바뀌었습니다. {commands(rid, ctx.project)}")
                 raise loopcmd.Refused("무인 중에 task.md가 바뀌어 통과시키지 않습니다. 사용자가 확인합니다")
             left = snapshot.unseen(found, rec["seen"], rec["ignore"])
             if left:

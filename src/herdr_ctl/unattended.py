@@ -26,10 +26,11 @@ from .project import Project, state_home
 from .selfcmd import self_cmd
 from .state import file_lock, lock_holder, proc_start, read_json, same_process_alive, write_json
 
-KINDS = ("text", "choice", "permission")
+KINDS = ("text", "choice", "permission", "approval")  # approval: relayapprove
 OPEN = ("pending", "answered")
 QUESTION_HEAD_RE = re.compile(r"^\s*#{1,6}\s*QUESTION\b", re.IGNORECASE)
 HOOK_EVENT = "PermissionRequest"
+PERM_HOOK_TIMEOUT_S = 7 * 24 * 3600  # the user may be away for days; claude documents no upper limit
 PRE_VERSION = 2  # the PreToolUse hook's part of a claude fingerprint
 # the pre-filter's own limit < the `timeout` around it < claude's hook timeout: a hook claude gives up on lets the call
 # run, so the judgement must end in a refusal before that (measured times: docs/hctrl_nonstop.md §9.10)
@@ -129,7 +130,7 @@ def load(project: Project, qid: str) -> dict:
 
 def refresh(project: Project, q: dict) -> dict:
     """An open hook question whose hook process died can no longer be answered: expire it."""
-    if q.get("status") in OPEN and q.get("hook_pid") and \
+    if q.get("status") in OPEN and q.get("hook_pid") and not q.get("request_id") and \
             not same_process_alive(q["hook_pid"], q.get("hook_start")):
         def expire(c):
             if c.get("status") not in OPEN:
@@ -175,7 +176,7 @@ def expire_for_run(project: Project, run_id: str, reason: str) -> None:
 
 def describe(q: dict) -> str:
     """One-paragraph human/LLM-readable description of a question (content is data, not orders)."""
-    if q["kind"] == "text":
+    if q["kind"] in ("text", "approval"):
         return (q.get("question") or "").strip()
     if q["kind"] == "choice":
         lines = []
@@ -307,11 +308,21 @@ def expire_tab_questions(project: Project, tab: str, reason: str, include_answer
         def fn(c):
             if c.get("status") not in (OPEN if include_answered else ("pending",)):
                 return False
-            c.update(status="expired", closed_reason=reason)
+            if c.get("status") == "pending" and c.get("to") == "user":
+                return False  # already the user's: it keeps waiting
+            if c.get("status") == "pending" and c.get("relayable"):
+                _to_user(c)  # answered in the orchestrator's window from now on
+            else:
+                c.update(status="expired", closed_reason=reason)
             done["x"] = True
         update(project, q["id"], fn)
         n += bool(done)
     return n
+
+
+def _to_user(c: dict) -> None:
+    c["to"] = "user"
+    c.pop("seen_at", None)
 
 
 def end_interval(ctx, tab, reason: str, by: str = "system", include_answered: bool = False) -> bool:
@@ -905,15 +916,22 @@ def parse_answer(q: dict, text: str, json_answers: str | None = None) -> dict:
 def answer(ctx, actor, qid: str, text: str, json_answers: str | None = None) -> dict:
     from .orchestrator import ScopeError, consume_answer
     q = load(ctx.project, qid)
+    if q["kind"] == "approval":  # only what the user types in the window carries it out
+        raise ScopeError(f"{qid}은 사용자가 orchestrator 창에 `{qid} 1번`처럼 답하는 요청입니다")
     if q["status"] != "pending":
         raise RuntimeError(f"질문 {qid}은 이미 {q['status']} 상태입니다"
                            + (f" ({q['closed_reason']})" if q.get("closed_reason") else ""))
     tab = ctx.cfg.tab(q["tab"])
+    if actor.unknown:
+        raise ScopeError(actor.unknown)
     if actor.kind in ("agent", "foreign"):
         raise ScopeError("작업 agent는 질문에 답할 수 없습니다")
     if actor.kind == "orch":
         if tab is None or actor.tab != tab.name:
             raise ScopeError("다른 탭의 질문에는 답할 수 없습니다")
+        if q.get("to") == "user" and not (q["kind"] == "text" and effective_mode(ctx, tab) != "off"):  # the user types it; the prompt hook delivers it without the model
+            raise ScopeError(f"{qid}은 사용자가 답할 요청입니다. 직접 답하지 마세요. 사용자가 이 창에 "
+                             f"`{qid} 1번`이라고 답하면 됩니다")
         mode = effective_mode(ctx, tab)
         if mode == "off":
             raise ScopeError(f"탭 {tab.name}의 무인 모드가 off입니다. 사용자가 답해야 합니다")
@@ -942,7 +960,7 @@ def answer(ctx, actor, qid: str, text: str, json_answers: str | None = None) -> 
 
 
 # -------------------------------------------------------------------- hook
-HOOK_VERSION = 2  # part of the claude work agents' fingerprint: agents started without the always-on hook restart once
+HOOK_VERSION = 3  # 3: PostToolUse, 7 days. part of the claude work agents' fingerprint: agents started without the always-on hook restart once
 
 
 # ---- orchestrator side (PLAN 2-4): the confirmation dialog for `hctrl auto on` and the /hctrl:auto command
@@ -1000,8 +1018,17 @@ def _perm_hook(ctx, m) -> dict:
     """The PermissionRequest hook of claude work agent `m`. Installed whatever the mode is: `hctrl auto on` switches the
     mode later without a restart, and run_hook decides per request from the runtime mode file."""
     env, hctrl = _hctrl_sh(ctx, "_perm-hook", m.name)
-    timeout = int(MAX_INTERVAL_S + 3600)  # the longest interval + margin: a late answer must still find the hook alive
-    return {"type": "command", "command": f"{env} {hctrl}", "timeout": timeout}
+    return {"type": "command", "command": f"{env} {hctrl}", "timeout": PERM_HOOK_TIMEOUT_S}
+
+
+def _ran_hook(ctx, m) -> dict:
+    """PostToolUse(Failure) of a claude work agent: closes a request answered at its own window (relay.tool_ran). The
+    shell line starts hctrl only for an agent that has had one."""
+    from . import relay
+    env, hctrl = _hctrl_sh(ctx, "_ran-hook", m.name)
+    mark = shlex.quote(str(relay.marker(ctx.project, m.name)))
+    return {"type": "command", "command": f"[ -e {mark} ] || exit 0; {env} {hctrl} || true",
+            "timeout": relay.HOOK_TIMEOUT_S}
 
 
 def pre_wanted(m) -> bool:
@@ -1085,6 +1112,9 @@ def build_claude_settings(ctx, tab, m) -> Path | None:
     data: dict = {}
     if hook_wanted(tab, m):
         data["hooks"] = {HOOK_EVENT: [{"matcher": "*", "hooks": [_perm_hook(ctx, m)]}]}
+        if tab.orchestrator.kind in (None, "claude"):
+            ran = [{"matcher": "*", "hooks": [_ran_hook(ctx, m)]}]
+            data["hooks"].update(PostToolUse=ran, PostToolUseFailure=ran)
     if m.guarded_orch:  # every tool: what may run is told apart by the judge, not by the matcher
         data["hooks"] = {event: [{"matcher": "*", "hooks": [
             {"type": "command", "command": orch_hook_command(ctx, m, word), "timeout": PRE_HOOK_TIMEOUT_S}]}]
@@ -1094,6 +1124,14 @@ def build_claude_settings(ctx, tab, m) -> Path | None:
         write_deploy_commands(ctx.project, ctx.cfg.deploy_commands)
         data.setdefault("hooks", {})["PreToolUse"] = [{"matcher": safety.CLAUDE_TOOLS, "hooks": [
             {"type": "command", "command": pre_hook_command(ctx, m), "timeout": PRE_HOOK_TIMEOUT_S}]}]
+    if m.type == "orch" and m.kind == "claude" and tab is not None:  # the user's answers typed into this window
+        from . import relay
+        env, hctrl = _hctrl_sh(ctx, "_prompt-hook", m.name)
+        entry = {"type": "command", "command": f"{env} {hctrl} || true", "timeout": relay.HOOK_TIMEOUT_S}
+        hooks = data.setdefault("hooks", {})
+        hooks["UserPromptSubmit"] = [{"hooks": [entry]}]
+        if not m.guarded_orch:  # a guarded one's judge sees every tool already (orch_hook asks relay there)
+            hooks.setdefault("PreToolUse", []).append({"matcher": relay.SCHEDULE_TOOLS, "hooks": [entry]})
     if m.type == "orch" and m.kind == "claude":
         data["permissions"] = {"ask": ASK_RULES + (FILE_ASK_RULES if m.guarded_orch else [])}
     if not data:
@@ -1141,6 +1179,9 @@ def orch_hook(ctx, agent: str, event: str, payload: str) -> str:
     what = command or str(given.get("file_path") or given.get("notebook_path") or given.get("path") or tool)
     message = explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, shell=command is not None)
     if event == "pre":
+        from . import relay
+        if message is None and tool in relay.SCHEDULE_TOOLS.split("|") and relay.answerlike(given):
+            return _deny("PreToolUse", relay.SCHEDULE_REFUSAL)
         return ORCH_JUDGE_PASS if message is None else _deny("PreToolUse", message)
     if message is None:
         if verdict.category == "handoff":
@@ -1199,7 +1240,9 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
     if m is None or tab is None or m.type != "agent" or m.kind not in kinds:
         return ""
     mode = effective_mode(ctx, tab)
-    if mode == "off":
+    from . import relay
+    relayable = relay.active(ctx, tab, m)  # the user may answer in the orchestrator's window
+    if mode == "off" and not relayable:
         return ""
     pane = os.environ.get("HERDR_PANE_ID")
     rec = ctx.state.member(agent) or {}
@@ -1211,11 +1254,17 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
         if not _valid_choice_input(tinput):
             return ""
         kind = "choice"
+        to = "user" if mode == "off" else "orch"
     else:
-        if mode != "approve" or not isinstance(tool, str):
+        if not isinstance(tool, str) or (mode != "approve" and not relayable):
             return ""
         kind = "permission"
-        why = policy_escalation(ctx, tab, tool, tinput, data.get("cwd"))
+        # user_only: a request an orchestrator is never asked to decide (opencode: another action, several commands)
+        decides = mode == "approve" and not data.get("user_only")
+        if data.get("user_only") and not relayable:
+            return ""
+        to = "orch" if decides else "user"
+        why = policy_escalation(ctx, tab, tool, tinput, data.get("cwd")) if decides else None
         if why and flow_path_only(ctx, tab, tool, tinput, data.get("cwd"), why) \
                 and recent_auto_denies(ctx.project, agent) < AUTO_DENY_MAX:
             audit(ctx.project, "auto_denied", {"agent": agent, "tab": tab.name, "tool_name": tool}, reason=why)
@@ -1224,16 +1273,34 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
                               ensure_ascii=False)
         if why:
             audit(ctx.project, "escalated", {"agent": agent, "tab": tab.name, "tool_name": tool}, reason=why)
-            ctx.h.notify(f"hctrl: {agent} 승인 요청 → 사용자", f"{why}. 화면에서 직접 처리하세요")
-            return ""
+            if not relayable:
+                ctx.h.notify(f"hctrl: {agent} 승인 요청 → 사용자", f"{why}. 화면에서 직접 처리하세요")
+                return ""
+            to = "user"
     holder = lock_holder(ctx.project, agent) or {}
+    watch = relay.CallWatch(data.get("transcript_path"), tool, tinput)  # before the request can be seen and refused
+    if relayable:
+        mark = relay.marker(ctx.project, agent)
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+    # opencode 2.x: the request outlives the bridge and this process, so its record does too and is taken up again
+    request_id = data.get("request_id") if relayable else None
+    parent = os.getppid()
+    mine_now = {"hook_pid": os.getpid(), "hook_start": proc_start(os.getpid())}
+    earlier = next((x for x in all_questions(ctx.project) if x.get("request_id") == request_id and x["agent"] == agent
+                    and x["status"] in OPEN), None) if request_id else None
     # one write only: once the record exists it can be answered at any moment
     text = describe({"kind": kind, "tool_name": tool, "tool_input": tinput})
-    q = create(ctx.project, kind, agent, tab.name, tool_name=tool, tool_input=tinput, question=text,
-               run=holder.get("owner"), hook_pid=os.getpid(), hook_start=proc_start(os.getpid()))
-    audit(ctx.project, "asked", q)
-    ctx.h.notify(f"hctrl: 질문 {q['id']} ({agent})",
-                 f"{q['question'][:200]}\n답: hctrl answer {q['id']} … (orchestrator 또는 사용자)")
+    if earlier:
+        q = update(ctx.project, earlier["id"], lambda c: c.update(mine_now)) or earlier
+    else:
+        q = create(ctx.project, kind, agent, tab.name, tool_name=tool, tool_input=tinput, question=text,
+                   run=holder.get("owner"), to=to, relayable=relayable, cwd=data.get("cwd"), **mine_now,
+                   **({"request_id": request_id} if request_id else {}))
+        audit(ctx.project, "asked", q)
+        how = (f"orchestrator 창에서 답하세요 ({q['id']})" if to == "user"
+               else f"답: hctrl answer {q['id']} … (orchestrator 또는 사용자)")
+        ctx.h.notify(f"hctrl: 질문 {q['id']} ({agent})", f"{q['question'][:200]}\n{how}")
     clock = AnswerClock(ctx, tab)
     grace_end = q["created"] + hook_grace_s()
     seen_blocked = False
@@ -1254,34 +1321,58 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
         return fn
 
     while True:
+        if os.getppid() != parent:
+            if not request_id:  # the agent that asked has ended or was restarted: its dialog is gone
+                update(ctx.project, q["id"], close(f"{agent}이(가) 끝나 이 요청은 닫혔습니다"))
+            return ""  # the bridge is gone: the record waits for the next one
         cur = update(ctx.project, q["id"], deliver) or {}
         if "json" in out:
             audit(ctx.project, "delivered", cur)
             return out["json"]
         if cur.get("status") != "pending":
             return ""
+        mine = cur.get("to") == "user"  # the user's: no mode and no clock ends the wait
         now_mode = effective_mode(ctx, tab)  # re-read every round: `hctrl auto off` ends the wait at once
-        if now_mode == "off" or (kind == "permission" and now_mode != "approve"):
+        if not mine and (now_mode == "off" or (kind == "permission" and now_mode != "approve")):
+            if relayable:
+                update(ctx.project, q["id"], lambda c: _to_user(c) if c.get("status") == "pending" else False)
+                continue
             cur = update(ctx.project, q["id"], close("무인 모드 off" if now_mode == "off" else "무인 모드 변경")) or {}
             if cur.get("status") == "expired":
                 audit(ctx.project, "mode_closed", cur, reason=cur.get("closed_reason"))
                 return ""
             continue  # it was answered meanwhile: deliver it
-        res = clock.check(cur)
+        if relayable and time.time() >= q["created"] + PERM_HOOK_TIMEOUT_S - 60:
+            # end before claude ends us: the dialog stays, and the orchestrator's window says where it is
+            def give_up(c):
+                if c.get("status") != "pending":
+                    return False
+                c.update(status="expired", closed_reason=f"대기 시간이 지났습니다. {agent} 창에서 답해 주세요", at_window=True)
+            cur = update(ctx.project, q["id"], give_up) or {}
+            if cur.get("at_window"):
+                audit(ctx.project, "timeout", cur, phase="훅 제한 시간")
+                ctx.h.notify(f"hctrl: 질문 {q['id']} 시간 초과", f"{agent} 창에서 답해 주세요")
+                return ""
+            continue
+        res = None if mine else clock.check(cur)
         if res:
+            if res[2] and relayable:
+                update(ctx.project, q["id"], lambda c: _to_user(c) if c.get("status") == "pending" else False)
+                continue
             if res[2]:
                 timed_out = res[:2]  # the orchestrator saw it and went idle: nobody will answer
                 break
             if not cur.get("escalated_at"):
                 escalate_late(ctx, tab, cur, res[0])  # once; keeps waiting
-        if time.time() >= grace_end:
+        if time.time() >= grace_end and not request_id:  # (2.x: the bridge sees an answer at the screen itself)
             try:
                 st = agent_status(ctx.h, agent)
             except HerdrError:
                 st = "blocked"
             seen_blocked = seen_blocked or st == "blocked"
-            if seen_blocked and st is not None and st != "blocked":  # a human answered on screen
-                cur = update(ctx.project, q["id"], close("화면에서 직접 처리됨")) or {}
+            if watch.decided() or (seen_blocked and st is not None and st != "blocked"):  # a human answered on screen
+                cur = update(ctx.project, q["id"], close(relay.handled_reason(agent) if relayable
+                                                         else "화면에서 직접 처리됨")) or {}
                 if cur.get("status") == "expired":
                     audit(ctx.project, "handled_on_screen", cur)
                     return ""

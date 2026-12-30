@@ -253,7 +253,7 @@ def test_status_wait_and_run_end_name_the_open_holds(ctx, capsys, monkeypatch):
     assert "열린 보류" not in "\n".join(status(ctx))
     acquire(p, "x1", "j0001")
     put(p, ctx.h)
-    assert "열린 보류 1건: h0001 (처리: hctrl hold run h0001)" in status(ctx)
+    assert "열린 보류 1건: h0001 (처리: orchestrator 창에 `h0001 실행` 또는 `h0001 버리기`)" in status(ctx)
     assert "열린 보류" not in "\n".join(status(ctx, "Y"))
     rec = {"id": "j0001", "flow": "send", "status": "done", "steps": [], "current": 0}
     save_run(p, rec)

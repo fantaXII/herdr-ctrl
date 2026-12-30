@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .project import Project
-from .safety import _git
+from .safety import _git, is_env_path
 from .state import (
     file_lock,
     lock_holder,
@@ -163,9 +164,10 @@ def record(project: Project, h, *, tab: str, agent: str, command: str, cwd: str,
     except Exception as e:  # noqa: BLE001 - the refusal must stand, whatever went wrong here
         return Recorded(None, error=f"{type(e).__name__}: {e}")
     if h is not None:
+        from . import relay
         try:
             h.notify(f"hctrl: 보류 {item['id']} ({agent})",
-                     f"{reason} — {brief(command)}\n처리: hctrl hold run {item['id']}")
+                     f"{reason} — {brief(command)}\n처리: {relay.hold_how(project, tab, item['id'])}")
         except Exception as e:  # noqa: BLE001 - a lost notice does not undo the record
             print(f"[hctrl] 보류 알림 실패: {e}", file=sys.stderr)
     return Recorded(item["id"], new=True)
@@ -190,7 +192,8 @@ def note(project: Project, tab: str | None = None, run_id: str | None = None) ->
     if not open_:
         return ""
     ids = ", ".join(i["id"] for i in open_)
-    return f"열린 보류 {len(open_)}건: {ids} (처리: hctrl hold run {open_[0]['id']})"
+    from . import relay
+    return f"열린 보류 {len(open_)}건: {ids} (처리: {relay.hold_how(project, open_[0]['tab'], open_[0]['id'])})"
 
 
 def list_lines(project: Project, tab: str | None = None, everything: bool = False) -> list[str]:
@@ -251,7 +254,7 @@ def _claim(project: Project, shown: dict) -> dict:
     with _lock(project):
         item = load(project, shown["id"])
         _runnable(item)
-        if (item["command"], item["cwd"]) != (shown["command"], shown["cwd"]):
+        if (item["command"], item["cwd"], item["finished"]) != (shown["command"], shown["cwd"], shown["finished"]):
             raise HoldError(f"{item['id']}의 내용이 확인하는 동안 바뀌었습니다. 다시 실행하세요")
         pid = os.getpid()
         item.update(state=RUNNING, runner={"pid": pid, "start": proc_start(pid)}, exit_code=None, summary=None,
@@ -271,16 +274,110 @@ def _finish(project: Project, hid: str, code: int, tail: str) -> None:
         _save(project, item)
 
 
+# ------------------------------------------------------------- .env values
+MASK_MIN = 8
+_ENV_LINE = re.compile(r"\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_.]*\s*=(.*)")
+HIDDEN = "(.env 값을 가릴 수 없어 출력을 보이지 않습니다)"
+
+
+def secrets(command: str, cwd: str) -> list[str] | None:
+    """The values of the `.env*` files a command may load: those in `cwd` and in the folders it names (`cd x`,
+    `. x/.env`). Longest first; None when they cannot all be read (then nothing of the output may be shown)."""
+    folders, named = {cwd}, []
+    for word in re.split(r"[\s;&|()<>]+", command):
+        word = word.strip("\"'")
+        if ".env" in word and ("$" in word or "`" in word):
+            return None  # which file is loaded cannot be told
+        if not word:
+            continue
+        path = os.path.join(cwd, os.path.expanduser(word))
+        if os.path.isdir(path):
+            folders.add(path)
+        elif is_env_path(word, cwd):
+            named.append(path)
+            folders.add(os.path.dirname(path))
+    values: set[str] = set()
+    try:
+        files = set(named)
+        for folder in folders:
+            files |= {e.path for e in os.scandir(folder) if e.is_file() and is_env_path(e.name, folder)}
+        for f in files:
+            for line in Path(f).read_text(encoding="utf-8").splitlines():
+                m = _ENV_LINE.fullmatch(line)
+                if not m:
+                    continue
+                raw = m[1].strip()
+                if raw[:1] in ("'", '"'):
+                    end = raw.find(raw[0], 1)
+                    if end < 0:
+                        return None  # a value over several lines
+                    values.add(raw[1:end])
+                else:
+                    values |= {raw, raw.split(" #")[0].strip()}
+    except (OSError, UnicodeError):
+        return None
+    return sorted((v for v in values if len(v) >= MASK_MIN), key=len, reverse=True)
+
+
+def mask(text: str, values: list[str]) -> str:
+    for v in values:
+        text = text.replace(v, "***")
+    return text
+
+
+PROMPT_WAIT_S = 0.5
+
+
+def _may_continue(held: bytes, values: list[str]) -> bool:
+    """Does `held` end in the beginning of a value (whose rest may still come)?"""
+    for v in values:
+        raw = v.encode()
+        if any(held.endswith(raw[:n]) for n in range(1, len(raw))):
+            return True
+    return False
+
+
 def execute(command: str, cwd: str, out=None) -> tuple[int, str]:
-    """Run exactly `command` in `cwd`, passing its output on as it comes; (exit code, the last of the output)."""
+    """Run exactly `command` in `cwd`, passing its output on as it comes (by line when `.env` values must be masked);
+    (exit code, the last of the output)."""
     out = out or sys.stdout
-    tail = b""
+    values = secrets(command, cwd)
+    tail, pending = "", b""
+
+    def emit(data: bytes):
+        nonlocal tail
+        text = mask(data.decode(errors="replace"), values or [])
+        out.write(text)
+        out.flush()
+        tail = (tail + text)[-OUTPUT_TAIL:]
+
     with subprocess.Popen(["bash", "-c", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
-        for chunk in iter(lambda: os.read(p.stdout.fileno(), 4096), b""):
-            out.write(chunk.decode(errors="replace"))
-            out.flush()
-            tail = (tail + chunk)[-OUTPUT_TAIL:]
-    return p.returncode, tail.decode(errors="replace").strip()
+        fd = p.stdout.fileno()
+        while True:
+            # a line held back for masking that nothing more follows (a `Password: ` prompt) is shown after a moment,
+            # unless its end may be the start of a value
+            if pending and not select.select([fd], [], [], PROMPT_WAIT_S)[0] and not _may_continue(pending, values):
+                emit(pending)
+                pending = b""
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            if values is None:
+                continue
+            if not values:
+                emit(chunk)
+                continue
+            done, newline, rest = (pending + chunk).rpartition(b"\n")  # a value never spans lines
+            pending = rest
+            if newline:
+                emit(done + newline)
+    if values is None:
+        out.write(HIDDEN + "\n")
+        return p.returncode, HIDDEN
+    if pending:
+        emit(pending)
+    return p.returncode, tail.strip()
 
 
 def run(project: Project, hid: str, confirm, yes: bool = False, say=print) -> int:

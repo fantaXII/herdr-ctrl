@@ -72,9 +72,9 @@ def fingerprint(project: Project, m: Member) -> dict:
         elif ad is not None and m.type == "agent":
             # 2.x session rules (1: ask for dangerous calls; a restart PATCHes them in). The user's deploy commands are
             # part of the rules.
-            fp["ocperm"] = [2, *m.deploy]  # 2: release-it, semantic-release
+            fp["ocperm"] = [3, *m.deploy]  # 3: `hctrl _…`, HERDR_PANE_ID, OPENCODE_SESSION_ID; 2: release-it, semantic-release
         elif ad is not None and m.permission != "ask":  # the orchestrator's (1: read allow list, asks, handoff file)
-            fp["ocperm"] = [2, *m.deploy]  # 2: release-it, semantic-release
+            fp["ocperm"] = [3, *m.deploy]  # 3: `hctrl _…`, HERDR_PANE_ID, OPENCODE_SESSION_ID; 2: release-it, semantic-release
     if m.type == "agent" and m.kind == "claude" and m.hooked:
         from .unattended import HOOK_VERSION
         fp["hook"] = HOOK_VERSION  # the always-on PermissionRequest hook; the mode itself is runtime state, not part of the fingerprint
@@ -86,6 +86,9 @@ def fingerprint(project: Project, m: Member) -> dict:
                 fp["autoon"] = 1  # its hook also judges how `hctrl auto on` is spelled
     if m.type == "orch" and m.kind == "claude":
         fp["auto"] = 5  # 5: readonly starts in auto mode behind hctrl's hooks. The `hctrl auto on` ask rules (4: one prefix, no --project form; 3 had --project * rules, 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
+    if m.type == "orch" and m.kind == "claude":
+        from .relay import VERSION as RELAY_VERSION
+        fp["relay"] = RELAY_VERSION  # the prompt hook that takes the user's answers (absent in older state: one restart)
     if m.guarded_orch:
         fp["guard"] = 1  # this start has the hooks that make `auto` safe (unattended.orch_permission_refusal reads it)
     if m.type == "orch" and m.kind == "opencode":

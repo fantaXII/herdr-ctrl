@@ -15,8 +15,11 @@ from pathlib import Path
 import pytest
 
 from herdr_ctl.herdr import Herdr
-from livehelp import wait_ready
+from livehelp import run_detached, wait_ready
 
+# conftest's autouse fixture points CLAUDE_CONFIG_DIR / XDG_DATA_HOME at empty temp dirs: claude started with those has no
+# login, and its installer rewrites the user's ~/.local/bin/claude link into the temp dir. Taken at collection, before it.
+REAL_ENV = dict(os.environ)
 REPO = Path(__file__).resolve().parents[1]
 SRC = str(REPO / "src")
 
@@ -43,9 +46,10 @@ flows:
 
 
 def hctrl(root, *args, timeout=300):
-    env = dict(os.environ, PYTHONPATH=SRC, HC_CONFIG_HOME=str(root / ".cfghome"), HC_READY_GRACE_S="8")
-    return subprocess.run([sys.executable, "-m", "herdr_ctl.cli", "--project", str(root), *args],
-                          capture_output=True, text=True, env=env, timeout=timeout, cwd=str(root))
+    env = dict(REAL_ENV, PYTHONPATH=SRC, HC_CONFIG_HOME=str(root / ".cfghome"), HC_READY_GRACE_S="8")
+    # detached: this pytest may run inside a herdr pane (see livehelp.run_detached)
+    rc, out, err = run_detached([sys.executable, "-m", "herdr_ctl.cli", "--project", str(root), *args], env, root, timeout)
+    return subprocess.CompletedProcess(args, rc, out, err)
 
 
 def test_real_claude_agent_flow():

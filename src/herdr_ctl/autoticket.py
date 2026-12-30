@@ -58,6 +58,28 @@ def opencode_shell(ancestors=None, environ=None, tty: bool | None = None) -> set
     return None
 
 
+def service_shell(ancestors=None, environ=None) -> set | None:
+    """None unless the shared 2.x service is above us (`opencode serve`, or its pty daemon, which may outlive it); else
+    the session ids carried below it. What it carries itself (and what is above it) is whoever started it: a shell
+    inherits that too, so it says nothing about the caller."""
+    environ = os.environ if environ is None else environ
+    below = [environ]
+    for command, env in (_ancestors() if ancestors is None else ancestors):
+        words = _words(command)
+        if words and ("serve" in words[1:] or os.path.basename(words[0]) == "opencode-pty"):
+            return {e[SESSION_ENV] for e in below if e.get(SESSION_ENV)} - {env.get(SESSION_ENV)}
+        below.append(env)
+    return None
+
+
+def left_service(ancestors=None, environ=None, tty: bool | None = None) -> bool:
+    """A session id, no terminal and no opencode above: a process that may have left the service's process tree."""
+    environ = os.environ if environ is None else environ
+    tty = sys.stdin is not None and sys.stdin.isatty() if tty is None else tty
+    above = list(_ancestors() if ancestors is None else ancestors)
+    return bool(environ.get(SESSION_ENV)) and not tty and not any(_words(c) for c, _ in above)
+
+
 def _words(command: str) -> list[str]:
     """The words of an opencode process's command line, else []."""
     words = command.split("\0")

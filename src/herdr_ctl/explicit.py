@@ -1,8 +1,8 @@
 """Did the user ask for this push / deployment in their latest request (docs/hctrl_nonstop.md §3.6)?
 
 What the user typed is read from hctrl's own record of `hctrl ask` / `hctrl send` (``<secure_dir>/human-<tab>.jsonl``)
-and from the conversation (``ctxlimit.human_messages``). Only the newest such text counts, and only when a word for
-push or deployment is used as a request. Anything that cannot be read, or is unsure, is "not asked": the command then
+and from the conversation (``ctxlimit.human_messages``). Only the last text that speaks of a push or deployment counts
+(``granting``: for two hours, until a word to stop or an interrupted turn), and only when the word is used as a request. Anything that cannot be read, or is unsure, is "not asked": the command then
 goes on the hold list.
 
 The records hold what the user typed, so they stay in secure_dir: never log, quote or notify them.
@@ -28,6 +28,7 @@ KEEP = 20  # records per tab
 SENT_KEEP = 100  # slash prompts hctrl sent
 TEXT_MAX = 100_000  # a longer request is not read (cutting it could drop the "don't")
 READ_LIMIT_S = 10.0
+GRANT_S = 2 * 3600.0  # how long what the user said keeps allowing (no success is counted: a release pushes more than once)
 SAME_MESSAGE_S = (120.0, 10.0)  # a conversation row this long before / after its ask/send record is that message
 
 
@@ -294,8 +295,41 @@ def _valid(ctx, tab, anchor: str) -> list[dict]:
     return out
 
 
+_CANCEL_RE = re.compile(r"멈춰|멈추|중단|취소|그만|하지\s*(?:는|도)?\s*(?:마|말)|\b(?:stop|cancel|abort|don'?t|do\s+not|"
+                        r"hold\s+off)\b", re.IGNORECASE)
+_KEEP_GOING_RE = re.compile(r"(?:멈추|중단하)지\s*(?:말고|마(?:세요|라)?|않게)|\b(?:don'?t|do\s+not)\s+stop\b", re.IGNORECASE)
+INTERRUPTED = "[Request interrupted by user"
+
+
+def _mentions(text: str, deploy) -> bool:
+    return any(re.search(target, c, re.IGNORECASE) for c in _clauses(text, deploy) for target in _TARGETS.values())
+
+
+def granting(found: list, deploy=(), now: float | None = None) -> str | None:
+    """Of the user's texts [(time, text)], the one that may still allow a push / deployment: the last that speaks of
+    one, unless something after it takes it back (a word to stop, an interrupted turn) or it is too old. Texts that
+    speak of neither are passed over, answers to the window's requests and holds included."""
+    from . import relay
+    from .orchestrator import unwrap_pasted
+    now = time.time() if now is None else now
+    for at, text in sorted(found, key=lambda x: x[0], reverse=True):
+        typed = unwrap_pasted(text).strip()
+        if typed.startswith(INTERRUPTED):
+            return None
+        if typed == "보류" or relay.is_answer(typed):
+            continue
+        if not typed:  # too long to be read: it may hold the "don't"
+            return None
+        if _mentions(text, deploy):
+            return text if now - at <= GRANT_S else None
+        if _CANCEL_RE.search(_KEEP_GOING_RE.sub(" ", " ".join(_clauses(text, deploy)))):
+            return None
+    return None
+
+
 def latest(ctx, tab, member) -> str | None:
-    """The newest text the user typed that speaks for `member`, None when there is none or it cannot be told."""
+    """The text the user typed that may allow `member` to push / deploy (`granting`), None when there is none or it
+    cannot be told."""
     from . import ctxlimit
     from .orchestrator import unwrap_pasted
     start = since(ctx.project)
@@ -312,7 +346,7 @@ def latest(ctx, tab, member) -> str | None:
         h = _hash(unwrap_pasted(text))
         if not any(r.get("hash") == h and -after <= r["ts"] - at <= before for r in rows):
             found.append((at, text))
-    return max(found, key=lambda x: x[0])[1] if found else None
+    return granting(found, ctx.cfg.deploy_commands)
 
 
 class Explicit:

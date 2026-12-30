@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from herdr_ctl.herdr import Herdr
+from herdr_ctl.herdr import Herdr, HerdrError
 from livehelp import run_detached, wait_ready
 
 # conftest's autouse fixture points CLAUDE_CONFIG_DIR / XDG_DATA_HOME at empty temp dirs; the real agents here need the
@@ -142,13 +142,20 @@ def live_off(tmp_path):
         teardown_live(h, session, root)
 
 
+def screen_of(h, name, lines=20):
+    """For a failure message: herdr refuses to read far back while a dialog is open."""
+    try:
+        return h.agent_read(name, lines=lines)
+    except HerdrError as e:
+        return str(e)
+
+
 def ask_and_answer(hctrl, h, prompt, kind, answer):
     r = hctrl("send", "x1", prompt, "--detach")
     assert r.returncode == 0, r.stderr
     rid = r.stdout.strip().splitlines()[-1]
     r = hctrl("wait", rid, "--timeout", "240")
-    screen = h.agent_read("x1", lines=40)
-    assert r.returncode == 3, r.stdout + r.stderr + "\n--- pane ---\n" + screen
+    assert r.returncode == 3, r.stdout + r.stderr + "\n--- pane ---\n" + screen_of(h, "x1")
     r = hctrl("pending")
     m = re.search(r"(q\d{4}) \[" + kind + r"\]", r.stdout)
     assert m, r.stdout
@@ -200,19 +207,22 @@ def wait_agent(h, name, states, timeout=120.0):
 
 
 def blocked_for_the_user(hctrl, h, root, fname):
-    """The request reaches the user: the hook prints nothing, the dialog stays, no question is registered."""
+    """The request reaches the user: the dialog stays, and it is listed as the user's (the orchestrator's window takes
+    the answer); nobody but the user decides it."""
     r = hctrl("send", "x1", PERM_TASK.format(f=fname), "--detach")
     assert r.returncode == 0, r.stderr
     rid = r.stdout.strip().splitlines()[-1]
     wait_agent(h, "x1", ("blocked",))
-    time.sleep(8)  # longer than the hook grace: a question would exist by now
-    assert "대기 중인 질문이 없습니다" in hctrl("pending").stdout, hctrl("pending").stdout
+    time.sleep(8)  # longer than the hook grace
+    listed = hctrl("pending").stdout
+    assert "사용자가 답합니다" in listed, listed
     assert not (root / fname).exists()
     h.agent_send_keys("x1", "esc")  # the user declines on screen
     wait_agent(h, "x1", ("idle", "done"))
     hctrl("stop", rid)
     time.sleep(2)
     wait_agent(h, "x1", ("idle", "done"))
+    assert "대기 중인 질문이 없습니다" in hctrl("pending").stdout, hctrl("pending").stdout  # declined on screen: closed
 
 
 def test_runtime_switch_without_restart(live_off):
