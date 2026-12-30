@@ -328,11 +328,12 @@ def granting(found: list, deploy=(), now: float | None = None) -> str | None:
 
 
 def _typed_talk(ctx, tab, anchor: str, talk: list, unverified: list | None = None) -> list:
-    """opencode 2.x with the window plugin: only what was typed into the window counts as the user's words. An
+    """opencode 2.x with the window plugin, agy with the window hooks: only what was typed into the window counts as the user's words. An
     unverified text can still cancel; one that would have allowed something is noted in `unverified`."""
-    from . import octui
+    from . import agywin, octui
     from .orchestrator import unwrap_pasted
-    typed = octui.typed_only(ctx.project, anchor) if tab.orchestrator and tab.orchestrator.kind == "opencode" else None
+    mod = {"opencode": octui, "agy": agywin}.get(tab.orchestrator.kind) if tab.orchestrator else None
+    typed = mod.typed_only(ctx.project, anchor) if mod else None
     if typed is None:
         return talk
     out = []

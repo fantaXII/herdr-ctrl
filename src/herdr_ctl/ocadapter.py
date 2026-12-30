@@ -306,7 +306,7 @@ class OpenCodeV1(_AdapterBase):
         hook = [*self_cmd(), "--project", str(p.root), "_oc-hook", m.name]
         # pypath goes IN FRONT of the PYTHONPATH the agent inherited (a guard/sitecustomize there must stay)
         cfg = {"agent": m.name, "hook": hook, "pypath": str(PKG_PARENT), "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
-               "window": (tab.orchestrator.kind or "claude") in ("claude", "opencode"),
+               "window": (tab.orchestrator.kind or "claude") in ("claude", "opencode", "agy"),
                "llm_file": str(self.llm_path(p, m.name)), "ready_file": str(self.ready_path(p, m.name)),
                "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
         return PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))

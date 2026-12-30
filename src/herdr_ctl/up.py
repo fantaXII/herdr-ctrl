@@ -89,6 +89,9 @@ def fingerprint(project: Project, m: Member) -> dict:
     if m.type == "orch" and m.kind == "claude":
         from .relay import VERSION as RELAY_VERSION
         fp["relay"] = RELAY_VERSION  # the prompt hook that takes the user's answers (absent in older state: one restart)
+    if m.type == "orch" and m.kind == "agy":
+        from .agywin import VERSION as AGYWIN_VERSION
+        fp["relay"] = AGYWIN_VERSION  # the hooks that take the user's answers (absent in older state: one restart)
     if m.guarded_orch:
         fp["guard"] = 1  # this start has the hooks that make `auto` safe (unattended.orch_permission_refusal reads it)
     if m.type == "orch" and m.kind == "opencode":
@@ -649,6 +652,58 @@ def _agy_screen(h, pane_id: str, ansi: bool = False) -> str:
         return ""
 
 
+def agy_input_wait_s() -> float:
+    return float(os.environ.get("HC_AGY_INPUT_WAIT_S", "20"))
+
+
+AGY_PROBE = "~~"
+
+
+def wait_agy_input(ctx: Ctx, m: Member, pane_id: str) -> bool:
+    """`agent start` returns before agy reads what is typed, also after its input box is drawn: a prompt sent then loses
+    its beginning and stays in the box. Type a mark until it shows, then take it back (bounded; then send as before).
+    A box in which a person has typed something gets no mark, and only a box holding nothing but the mark is erased.
+    True when such a person's text was seen."""
+    if m.kind != "agy":
+        return False
+    from . import agy
+    end = time.time() + agy_input_wait_s()
+    while True:
+        screen = _agy_screen(ctx.h, pane_id)
+        if agy.input_ready(screen):
+            break
+        if time.time() >= end or not screen.strip():
+            return False
+        time.sleep(0.3)
+
+    def only_marks() -> int:  # how many characters of the mark sit alone in the box
+        box = agy.box_text(_agy_screen(ctx.h, pane_id)) or ""
+        return len(box) if box and set(box) <= set(AGY_PROBE) else 0
+
+    typed = False
+    while time.time() < end and not only_marks():
+        if agy.input_has_text(_agy_screen(ctx.h, pane_id, ansi=True)):  # not the placeholder: a person's words
+            return True
+        try:
+            ctx.h.pane_send_text(pane_id, AGY_PROBE)
+        except HerdrError:
+            return False
+        typed = True
+        time.sleep(0.5)
+    if not typed:
+        return False
+    for _ in range(3):  # marks sent while agy was not reading may still arrive
+        n = only_marks()
+        if not n:
+            break
+        try:
+            ctx.h.pane_send_keys(pane_id, *["backspace"] * n)
+        except HerdrError:
+            break
+        time.sleep(0.5)
+    return False
+
+
 def dismiss_agy_notice(ctx: Ctx, m: Member, pane_id: str) -> None:
     """agy draws a dismissable notice over its first screen ("Auto is now the default agent mode … esc to dismiss"): send
     Escape (up to 3 times) until it is gone, so the first prompt is not taken by it."""
@@ -665,19 +720,48 @@ def dismiss_agy_notice(ctx: Ctx, m: Member, pane_id: str) -> None:
         time.sleep(min(0.4, submit_check_s()))
 
 
-def resend_enter_if_unsent(ctx: Ctx, m: Member, pane_id: str, text: str = "") -> None:
+def resend_enter_if_unsent(ctx: Ctx, m: Member, pane_id: str, text: str = "", draft: bool = False) -> None:
     """agy: when the prompt just sent still sits in the input box (an Enter eaten by a screen that was just closing), press
-    Enter once more."""
+    Enter once more. `draft`: a person's text was in the box before the send, so nothing is pressed.
+
+    An orchestrator's Enter sends what is there as the user's own words unless it starts with "[hctrl]": a prompt whose
+    beginning was lost is erased and sent once more instead."""
     if m.kind != "agy":
         return
     from . import agy
     time.sleep(submit_check_s())
     screen = _agy_screen(ctx.h, pane_id, ansi=True)
-    if agy.input_has_text(screen):  # what is in the box is the instruction just sent (the box was free before it)
-        try:
+    if not agy.input_has_text(screen):
+        return
+    try:
+        if not draft and (m.type != "orch" or agy.input_holds(screen, text)):
             ctx.h.pane_send_keys(pane_id, "Enter")
-        except HerdrError:
-            pass
+            return
+        if not draft and _erase_own_piece(ctx, pane_id, screen, text):
+            ctx.h.agent_prompt(m.name, text, wait=False)
+            time.sleep(submit_check_s())
+            screen = _agy_screen(ctx.h, pane_id, ansi=True)
+            if not agy.input_has_text(screen):
+                return
+            if agy.input_holds(screen, text):
+                ctx.h.pane_send_keys(pane_id, "Enter")
+                return
+        ctx.h.notify(f"hctrl: {m.name} 시작 안내가 전송되지 않았습니다",
+                     "입력창에 남은 글이 있어 누르지 않았습니다. 그 창에서 글을 확인해 보내거나 지우세요. "
+                     f"안내가 필요하면 hctrl restart {m.name}")
+    except HerdrError:
+        pass
+
+
+def _erase_own_piece(ctx: Ctx, pane_id: str, screen: str, sent: str) -> bool:
+    """Erase the box when what it holds is a piece of `sent` (long enough not to be a person's word). True when empty."""
+    from . import agy
+    box = agy.box_text(screen)
+    if not box or len(box) < 12 or box not in "".join(sent.split()):
+        return False
+    ctx.h.pane_send_keys(pane_id, *["backspace"] * len(sent))  # the box holds nothing else; more do nothing
+    time.sleep(submit_check_s())
+    return not agy.input_has_text(_agy_screen(ctx.h, pane_id, ansi=True))
 
 
 def brief_prompt(brief: Path | str) -> str:
@@ -780,6 +864,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         if m.kind == "claude" else None
     args = agent_args(launch, start_brief, settings, handoff_file=ctx.project.handoff_dir / f"{m.name}.md", plugin_dir=plugin,
                       opencode_v2=v2, statusline=sl_line)
+    if m.type == "orch" and m.kind == "agy":
+        from . import agywin
+        args += agywin.launch_args(ctx, m)
     if v2:
         from . import oc2
         args = oc2.launch_args(session_id, args)
@@ -836,10 +923,11 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
             ctx.state["attention"][m.name] = reason
             ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
             return reason
+        draft = wait_agy_input(ctx, m, pane_id)
         dismiss_agy_notice(ctx, m, pane_id)
         try:
             h.agent_prompt(m.name, prompt, wait=False)
-            resend_enter_if_unsent(ctx, m, pane_id, prompt)
+            resend_enter_if_unsent(ctx, m, pane_id, prompt, draft)
         except HerdrError:
             if prompt_brief_target and ctx.state.member(m.name) is not None:
                 ctx.state["members"][m.name]["pending_brief"] = prompt_brief_target

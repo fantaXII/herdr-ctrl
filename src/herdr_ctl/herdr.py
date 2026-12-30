@@ -319,6 +319,9 @@ class Herdr:
         return [p.get("name") or "" for p in info.get("foreground_processes") or []
                 if p.get("pid") != info.get("shell_pid")]
 
+    def pane_shell_pid(self, pane_id: str) -> int | None:
+        return self.call("pane", "process-info", "--pane", pane_id).get("process_info", {}).get("shell_pid")
+
     def pane_foreground_pids(self, pane_id: str) -> list[int]:
         """Pids of the pane's foreground processes other than its shell."""
         info = self.call("pane", "process-info", "--pane", pane_id).get("process_info", {})

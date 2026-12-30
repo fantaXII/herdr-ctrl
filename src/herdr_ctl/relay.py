@@ -11,7 +11,7 @@ import os
 import re
 import time
 
-from . import octui
+from . import agywin, octui
 from . import unattended as ua
 from .config import orch_name
 from .herdr import HerdrError, agent_status
@@ -52,10 +52,12 @@ def window(ctx, tab) -> bool:
     """Does the tab's orchestrator window take the user's answers: a claude orchestrator started with the prompt hook,
     or an opencode one whose plugin is running (octui)?"""
     o = tab.orchestrator if tab else None
-    if o is None or (o.kind or "claude") not in ("claude", "opencode"):
+    if o is None or (o.kind or "claude") not in ("claude", "opencode", "agy"):
         return False
     if not (ctx.state.data.get("applied") or {}).get(o.name, {}).get("relay"):
         return False
+    if o.kind == "agy":
+        return agywin.ready(ctx.project, o.name) is not None
     return (o.kind or "claude") == "claude" or octui.ready(ctx.project, o.name) is not None
 
 
@@ -64,7 +66,10 @@ def windowed(project, tab: str) -> bool:
     from .state import State
     try:
         rec = (State(project).data.get("applied") or {}).get(orch_name(tab), {})
-        return bool(rec.get("relay")) and ("ocask" not in rec or octui.ready(project, orch_name(tab)) is not None)
+        name = orch_name(tab)
+        if "agy" in rec:
+            return bool(rec.get("relay")) and agywin.ready(project, name) is not None
+        return bool(rec.get("relay")) and ("ocask" not in rec or octui.ready(project, name) is not None)
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -367,6 +372,7 @@ def deliver(project, tab: str, items: list) -> list[dict] | str:
     return [cur for cur, _ in now]
 
 
+PASS_ON = "평소처럼 처리하세요"
 NO_QUESTION = " 이 턴에서 사용자에게 번호로 고르는 질문을 하지 마세요."
 
 
@@ -411,7 +417,7 @@ def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None
                 return None
             why = _which(qs)
             return (f"[hctrl] 아무것도 전달하지 않았습니다. {why}",
-                    f"사용자의 이 글은 기다리는 요청에 전달되지 않았습니다({why}). 당신이 물은 것에 대한 답이면 평소처럼 처리하세요.")
+                    f"사용자의 이 글은 기다리는 요청에 전달되지 않았습니다({why}). 당신이 물은 것에 대한 답이면 {PASS_ON}.")
     relayhold.forget(project, tab)
     done = items if isinstance(items, str) else deliver(project, tab, items)
     if isinstance(done, str):
@@ -630,6 +636,18 @@ def _tell_opencode(ctx, tab, name: str, new: list, stuck: list, held: list) -> l
     return [f"[hctrl watch] {name}: 사용자 답 대기 알림 ({', '.join(ids)})"]
 
 
+def _skip_survey(ctx, name: str, pane: str) -> bool:
+    """agy's feedback question would keep every notice waiting (the line above it reads as unsent text): skip it."""
+    from . import agy
+    try:
+        if agent_status(ctx.h, name) == "working" or not agy.survey_popup(ctx.h.pane_read(pane, lines=40, source="visible")):
+            return False
+        ctx.h.pane_send_text(pane, "0")
+    except HerdrError:
+        return False
+    return True
+
+
 def notify(ctx) -> list[str]:
     """Watcher: a new request -> one line into the orchestrator's window, which makes its hook show the list. Waits
     while the orchestrator works or the user has unsent text there. Returns lines to show."""
@@ -649,6 +667,8 @@ def notify(ctx) -> list[str]:
         if tab.orchestrator.kind == "opencode" and (ctx.state.data.get("applied") or {}).get(name, {}).get("relay"):
             said += _tell_opencode(ctx, tab, name, new, stuck, held)
             continue
+        if pane and tab.orchestrator.kind == "agy" and _skip_survey(ctx, name, pane):
+            continue  # the notice goes in on the next round
         try:
             if not pane or agent_status(ctx.h, name) not in ("idle", "done") \
                     or draft_in_pane(ctx.h, pane, tab.orchestrator.kind or "claude"):

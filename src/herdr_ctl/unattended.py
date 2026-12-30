@@ -1112,7 +1112,7 @@ def build_claude_settings(ctx, tab, m) -> Path | None:
     data: dict = {}
     if hook_wanted(tab, m):
         data["hooks"] = {HOOK_EVENT: [{"matcher": "*", "hooks": [_perm_hook(ctx, m)]}]}
-        if tab.orchestrator.kind in (None, "claude"):
+        if tab.orchestrator.kind in (None, "claude", "agy"):
             ran = [{"matcher": "*", "hooks": [_ran_hook(ctx, m)]}]
             data["hooks"].update(PostToolUse=ran, PostToolUseFailure=ran)
     if m.guarded_orch:  # every tool: what may run is told apart by the judge, not by the matcher

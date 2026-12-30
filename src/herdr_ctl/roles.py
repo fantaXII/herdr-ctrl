@@ -317,7 +317,7 @@ def _has_window(project: Project, orch) -> bool:
     if (orch.kind or "claude") == "opencode":
         from . import octui
         return octui.supported(project)
-    return (orch.kind or "claude") == "claude"
+    return (orch.kind or "claude") in ("claude", "agy")
 
 
 # claude and opencode orchestrators take the user's answers in their own window (relay.py, octui.py)

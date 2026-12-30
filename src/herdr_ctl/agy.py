@@ -242,6 +242,53 @@ def dismissable_notice(screen: str) -> bool:
     return any(ln.lstrip("┃│| ").startswith("esc to dismiss") for ln in tail)
 
 
+def _input_box(plain_lines: list[str], borders: list[int]) -> tuple[int, int] | None:
+    """The lines of the two borders around the input box: the lowest pair whose text starts with `>`. A status line may draw
+    rules of its own below the box."""
+    for top, bottom in zip(reversed(borders[:-1]), reversed(borders[1:])):
+        first = next((ln for ln in plain_lines[top + 1:bottom] if ln.strip()), "")
+        if first.lstrip().startswith(">"):
+            return top, bottom
+    return None
+
+
+def input_ready(screen: str) -> bool:
+    """Has agy drawn its input box? Before that, what is sent to the terminal is lost in part."""
+    lines = [_ANSI_RE.sub("", ln) for ln in screen.splitlines()]
+    return _input_box(lines, [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]) is not None
+
+
+def input_holds(screen: str, sent: str) -> bool:
+    """Is what sits in the input box (a part of) `sent`: hctrl's own text, not something a person is writing?"""
+    box, sent = box_text(screen), "".join(sent.split())
+    if box is None or (sent.startswith("[hctrl]") and not box.startswith("[hctrl]")):
+        return False  # a cut piece without the mark would count as the user's own words
+    return len(box) >= 12 and box in sent
+
+
+def box_text(screen: str) -> str | None:
+    """What the input box shows, without whitespace and the `>`; None when there is no box."""
+    lines = [_ANSI_RE.sub("", ln) for ln in screen.splitlines()]
+    pair = _input_box(lines, [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)])
+    if pair is None:
+        return None
+    return "".join("".join(lines[pair[0] + 1:pair[1]]).split()).lstrip(">")
+
+
+SURVEY_QUESTION = "How's the CLI experience so far?"
+SURVEY_CHOICES_RE = re.compile(r"^\s*\[1\] Good\s+\[2\] Fine\s+\[3\] Bad\s+\[0\] Skip\s*$")
+
+
+def survey_popup(screen: str) -> bool:
+    """agy's feedback question stands where the input box was (`0` skips it). Only the box itself counts: its two lines
+    next to each other with nothing after them that starts with `>` (the input box) and no dialog on the screen."""
+    lines = [_ANSI_RE.sub("", ln) for ln in screen.splitlines()]
+    at = next((i for i in range(len(lines) - 1, 0, -1) if SURVEY_CHOICES_RE.match(lines[i])), None)
+    if at is None or SURVEY_QUESTION not in lines[at - 1]:
+        return False
+    return not any(ln.startswith(">") for ln in lines[at + 1:]) and parse_dialog(screen) is None and not trust_prompt(screen)
+
+
 def input_has_text(screen: str) -> bool:
     """True when the input box holds text typed and not sent. The box is the `> ` block above the last `─` border (the footer
     is the last line). When ANSI escapes are present, muted (dim / gray) placeholder spans inside the box are stripped; in
@@ -251,9 +298,11 @@ def input_has_text(screen: str) -> bool:
     has_ansi = "\x1b" in screen
     plain_lines = [_ANSI_RE.sub("", ln) for ln in raw_lines] if has_ansi else raw_lines
     borders = [i for i, ln in enumerate(plain_lines) if BORDER_RE.match(ln)]
-    if len(borders) < 2:
+    pair = _input_box(plain_lines, borders)
+    if pair is None:
         return False
-    box = [without_placeholder(ln) for ln in raw_lines[borders[-2] + 1:borders[-1]]] if has_ansi else plain_lines[borders[-2] + 1:borders[-1]]
+    top, bottom = pair
+    box = [without_placeholder(ln) for ln in raw_lines[top + 1:bottom]] if has_ansi else plain_lines[top + 1:bottom]
     nonempty = [ln for ln in box if ln.strip()]
     first = nonempty[0] if nonempty else None
     if first is None or not first.lstrip().startswith(">"):
@@ -263,7 +312,7 @@ def input_has_text(screen: str) -> bool:
         return False
     if len(nonempty) == 1 and _is_mode_hint(text):
         return False
-    footer = next((ln.strip() for ln in plain_lines[borders[-1] + 1:] if ln.strip()), "")
+    footer = next((ln.strip() for ln in plain_lines[bottom + 1:] if ln.strip()), "")
     if footer.startswith("? for shortcuts"):
         return False
     return True
