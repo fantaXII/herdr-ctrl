@@ -1,8 +1,10 @@
 # 사용자 창구를 orchestrator 하나로 (plan)
 
-상태: **구현함(v2.48.0)**. 실제 동작은 README의 "orchestrator 창에서 답하기"를 본다. 아래 §3~§6은 설계 때의 글이고, 다르게 만든 것은 다음과 같다.
+상태: **구현함(v2.48.0, opencode orchestrator와 1.x 작업 agent는 v2.49.0)**. 실제 동작은 README의 "orchestrator 창에서 답하기"를 본다. 아래 §3~§6은 설계 때의 글이고, 다르게 만든 것은 다음과 같다.
 
-- 되는 범위는 claude orchestrator + claude·opencode 2.x 작업 agent다. opencode·agy orchestrator 탭, opencode 1.x·agy 작업 agent는 각 창에서 답한다(**다음 일**).
+- 되는 범위는 claude·opencode(1.x·2.x) orchestrator + claude·opencode(1.x·2.x) 작업 agent다. agy orchestrator 탭과 agy 작업 agent는 각 창에서 답한다(**다음 일**).
+- opencode orchestrator는 §4 표의 `hctrl answer` 방식이 아니라 TUI plugin을 쓴다. plugin이 Enter를 가로채 `hctrl _oc-prompt`에 묻고, 답이면 모델에 보내지 않는다. 목록은 watcher가 파일로 주고 plugin이 모델 호출 없이 보인다. id 없는 `1번`은 plugin이 "목록이 화면에 보인 뒤 다른 Enter가 없었다"고 알리고, orchestrator의 마지막 답에 번호 질문이 없음을 읽었을 때만 인정한다.
+- 한계(opencode orchestrator): 긴 붙여넣기는 입력창에 요약만 보여 답·허락으로 보지 않는다. 제출 키를 바꾸면 가져가지 못한다. herdr가 복원한 pane은 재시작 전까지 창구가 꺼진다.
 - 답은 메시지 전체가 답 형식일 때만 인정한다. id 없는 `1번`은 목록을 보여 준 바로 다음 글일 때만이다.
 - 보류(§3 A)는 `h0001 실행`/`h0001 버리기`/`보류`. 되돌릴 수 없거나 판정할 수 없는 명령은 내용을 보여 주고 한 번 더 받는다. 실행은 분리한 프로세스가 하고 결과를 창에 보여 준다.
 - 다른 승인(§3 C)은 orchestrator가 그 명령을 실행하면 `q…` 요청이 되고 `1번`/`2번`으로 답한다. 내용이 바뀌면 옛 답은 쓰지 않는다. 역할 편집, 검토 끄기, `init`·`up`·`down`·`tab`은 열지 않았다.
@@ -158,7 +160,7 @@ agent의 창 ─ 요청 ─▶ hctrl이 q id로 기록 ─▶ watcher가 orchest
 
 **구현(v2.48.0).** 안 "다"를 만료 시간만으로 넣었다(`explicit.granting`). push·배포를 언급한 마지막 글이 2시간 동안 유효하고, 뒤의 취소어(멈춰·중단·취소·그만·하지 마·stop·cancel·don't 등, "멈추지 말고"는 제외)나 `[Request interrupted by user…]`가 있으면 무효다. 창의 답(`q… 1번`, `h… 실행`, `보류`)과 언급 없는 글은 건너뛴다. **성공해도 소진하지 않는다**: 한 번의 release가 브랜치 push, 태그 push, 배포를 여러 명령으로 나눠 하므로 소진하면 중간에 막힌다. 강제 push·태그·원격 가지 삭제는 그대로 보류다. 한계: "다른 작업은 하지 마"처럼 push와 무관한 "하지 마"도 취소로 본다(안전한 쪽).
 
-**전달 범위(v2.48.0).** claude orchestrator 탭의 claude 작업 agent와 opencode 2.x 작업 agent(bridge: 셸·파일·그 밖의 action·선택 질문, 하위 agent 포함). opencode 1.x와 agy 작업 agent, 글로 쓰는 form, orchestrator가 opencode·agy인 탭은 지금처럼 각 창에서 답한다(claude orchestrator 탭에서는 "w1 창에서 기다립니다"로 알린다).
+**전달 범위(v2.48.0).** claude orchestrator 탭의 claude 작업 agent와 opencode 2.x 작업 agent(bridge: 셸·파일·그 밖의 action·선택 질문, 하위 agent 포함). opencode 1.x와 agy 작업 agent, 글로 쓰는 form, orchestrator가 opencode·agy인 탭은 지금처럼 각 창에서 답한다(v2.49.0에서 opencode 1.x 작업 agent와 opencode orchestrator 탭을 더했다)(claude orchestrator 탭에서는 "w1 창에서 기다립니다"로 알린다).
 
 ### I. `hctrl auto on` 확인 (고침: v2.47.1)
 
@@ -166,11 +168,11 @@ agent의 창 ─ 요청 ─▶ hctrl이 q id로 기록 ─▶ watcher가 orchest
 
 ## 4. CLI별 차이 (orchestrator 쪽)
 
-| | claude | opencode 2.x | agy |
+| | claude | opencode (v2.49.0) | agy |
 |---|---|---|---|
-| 목록 표시 | `UserPromptSubmit` `systemMessage` (40줄 실측) | 플러그인·서비스로 모델 없이 보이는 방법 **확인 못 함**. 우선 `hctrl pending` 출력(모델이 옮겨 적음) | 확인 못 함 |
-| 답 전달 | 훅이 직접 | `hctrl answer <qid>` + 대화 기록 확인 | 같음 |
-| 사용자 글 읽기 | 대화 jsonl | 서비스 API(`explicit`이 이미 씀) | transcript(이미 씀) |
+| 목록 표시 | `UserPromptSubmit` `systemMessage` (40줄 실측) | TUI plugin이 모델 호출 없이 (2.x synthetic, 1.x `noReply`) | 확인 못 함 |
+| 답 전달 | 훅이 직접 | plugin이 `hctrl _oc-prompt`로 (pane 프로세스 확인) | 같음 |
+| 사용자 글 읽기 | 대화 jsonl | 서비스 API·DB. 2.x의 허락 근거는 창에 친 글만 | transcript(이미 씀) |
 
 ## 5. 실패·자리 비움 때
 

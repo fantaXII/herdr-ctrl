@@ -313,7 +313,14 @@ def render_agent_brief(project: Project, cfg: Config, m: Member, handoff: Path |
     return path
 
 
-# claude orchestrators take the user's answers in their own window (relay.py): every one started from now on has the hook
+def _has_window(project: Project, orch) -> bool:
+    if (orch.kind or "claude") == "opencode":
+        from . import octui
+        return octui.supported(project)
+    return (orch.kind or "claude") == "claude"
+
+
+# claude and opencode orchestrators take the user's answers in their own window (relay.py, octui.py)
 ORCH_WINDOW_RULES = [
     ("- 사용자는 이 창에서 답하고 실행은 hctrl이 합니다. 무인 모드가 꺼져 있으면 질문·승인에 당신이 답하지 말고 전달만 합니다 "
     "(의견은 말해도 되지만 답으로 보내지 않습니다)."),
@@ -377,7 +384,7 @@ def render_orchestrator_rules(project: Project, cfg: Config, tab: TabCfg,
         "- 직접 코드를 수정하지 않습니다.",
         "- push·배포·삭제는 직접 하지 않고 작업 agent에게 맡깁니다. push·배포는 사용자가 명시했을 때만 지시합니다.",
         "- 결과의 `보류됨:` 항목은 다시 지시하지 말고, 끝날 때 번호와 함께 사용자에게 보고합니다. `hctrl hold run`·`drop`은 사용자만 합니다.",
-        *(ORCH_WINDOW_RULES if (orch.kind or "claude") == "claude" else []),
+        *(ORCH_WINDOW_RULES if _has_window(project, orch) else []),
         "- timeout이 났다고 같은 지시를 다시 보내지 않습니다. `hctrl wait`가 timeout이면 먼저 `hctrl status`를 보고 판단하세요 "
         "(working이 이어지면 진행 중이고 '마지막 변화'가 오래되면 멈춤 의심입니다). 오래 지속되면 사용자에게 보고하고, 재전송은 금지입니다. "
         "LLM 오류로 멈춘 agent는 hctrl이 알아서 이어서 하라고 다시 지시합니다 (같은 지시 재전송이 아님).",

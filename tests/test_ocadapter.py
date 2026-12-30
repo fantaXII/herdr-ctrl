@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from herdr_ctl import relay
 from herdr_ctl import cli
 from herdr_ctl import oc2
 from herdr_ctl import ocadapter as oa
@@ -57,13 +58,16 @@ def fake_opencode(tmp_path, monkeypatch):
     return install
 
 
-def live(tmp_path, mode="approve"):
+def live(tmp_path, mode="approve", window=False):
     project = make_project(tmp_path, CFG.replace("@MODE@", mode), name="projOC")
     ctx = make_ctx(project)
     up(ctx, start_watch=False)
     for a in ctx.h.agents.values():
         a.status = "idle"
         a.prompts.clear()
+    if not window:  # an orchestrator started before the window: what is the user's stays at the agent's screen
+        ctx.state.data["applied"]["x-orch"].pop("relay", None)
+        ctx.state.save()
     return ctx
 
 
@@ -154,7 +158,7 @@ def test_no_plugin_for_an_unsupported_opencode(tmp_path, fake_opencode):
 
 
 def test_fingerprint_marker_restarts_an_older_opencode_agent_once(tmp_path, fake_opencode):
-    ctx = live(tmp_path)
+    ctx = live(tmp_path, window=True)
     assert fingerprint(ctx.project, ctx.cfg.member("o1"))["oc"] == oa.ADAPTER_VERSION
     assert "oc" not in fingerprint(ctx.project, ctx.cfg.member("c1"))
     ctx.state["applied"]["o1"].pop("oc")
@@ -310,6 +314,39 @@ def test_a_person_handling_the_dialog_first_ends_the_wait(tmp_path, fake_opencod
     t.join(5)
     assert json.loads(box["out"]) == {}
     assert "화면" in ua.load(ctx.project, q["id"])["closed_reason"]
+
+
+def test_with_the_window_a_1x_request_waits_for_the_user_in_off_mode(tmp_path, fake_opencode, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    ctx = live(tmp_path, "off", window=True)
+    ctx.h.agents["o1"].status = "blocked"
+    t, box = hook_thread(ctx, payload("permission", perm("bash", ["ls"], {"command": "ls"})))
+    q = until(lambda: ua.pending(ctx.project))[0]
+    assert q["to"] == "user" and q["oc_request"] == "per_1"
+    relay.show(ctx.project, "X")
+    got = relay.take(ctx.project, "X", f"{q['id']} 1번", ctx=ctx, asked=False)
+    t.join(5)
+    assert "전달했습니다" in got[0] and json.loads(box["out"]) == {"reply": "once"}  # never "always"
+
+
+def test_a_1x_dialog_answered_on_screen_closes_its_request(tmp_path, fake_opencode, monkeypatch):
+    monkeypatch.setenv("HC_QUESTION_POLL_S", "0.02")
+    ctx = live(tmp_path, "off", window=True)
+    ctx.h.agents["o1"].status = "blocked"
+    t, box = hook_thread(ctx, payload("permission", perm("bash", ["ls"], {"command": "ls"})))
+    q = until(lambda: ua.pending(ctx.project))[0]
+    assert run_oc(ctx, payload("handled", {"id": "other"})) == {} and ua.pending(ctx.project)
+    assert run_oc(ctx, payload("handled", {"id": "per_1"})) == {}
+    t.join(5)
+    assert json.loads(box["out"]) == {} and "이미 처리" in ua.load(ctx.project, q["id"])["closed_reason"]
+
+
+def test_an_old_1x_plugin_is_not_asked_to_use_the_window(tmp_path, fake_opencode):
+    ctx = live(tmp_path, "off", window=True)
+    tab, m = ctx.cfg.tab("X"), ctx.cfg.member("o1")
+    assert relay.active(ctx, tab, m)
+    ctx.state.data["applied"]["o1"]["oc"] = 4
+    assert not relay.active(ctx, tab, m)
 
 
 def test_hook_never_raises_on_garbage_or_unsupported_version(tmp_path, fake_opencode):

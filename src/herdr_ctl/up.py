@@ -92,6 +92,8 @@ def fingerprint(project: Project, m: Member) -> dict:
     if m.guarded_orch:
         fp["guard"] = 1  # this start has the hooks that make `auto` safe (unattended.orch_permission_refusal reads it)
     if m.type == "orch" and m.kind == "opencode":
+        from .octui import VERSION as OCTUI_VERSION
+        fp["relay"] = OCTUI_VERSION  # the TUI plugin that takes the user's answers (absent in older state: one restart)
         fp["ocask"] = 5  # 5: the 1.x guard plugin refuses other spellings. the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
     if m.kind == "agy":
         fp["agy"] = 2  # the flags hctrl builds for agy (agy.permission_args): bump when they change (2: + the statusLine wrapper)
@@ -756,6 +758,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         armed = False
     else:
         armed = arm_pane_shell(ctx, m, pane_id, sealed)
+    if m.type == "orch" and m.kind == "opencode":
+        from . import octui
+        octui.arm(ctx, m, pane_id)
     from .unattended import build_claude_settings, plugin_dir
     tab = ctx.cfg.tab(m.tab)
     settings = build_claude_settings(ctx, tab, m) if tab else None

@@ -327,7 +327,26 @@ def granting(found: list, deploy=(), now: float | None = None) -> str | None:
     return None
 
 
-def latest(ctx, tab, member) -> str | None:
+def _typed_talk(ctx, tab, anchor: str, talk: list, unverified: list | None = None) -> list:
+    """opencode 2.x with the window plugin: only what was typed into the window counts as the user's words. An
+    unverified text can still cancel; one that would have allowed something is noted in `unverified`."""
+    from . import octui
+    from .orchestrator import unwrap_pasted
+    typed = octui.typed_only(ctx.project, anchor) if tab.orchestrator and tab.orchestrator.kind == "opencode" else None
+    if typed is None:
+        return talk
+    out = []
+    for at, text in talk:
+        if _hash(unwrap_pasted(text)) in typed:
+            out.append((at, text))
+        elif _CANCEL_RE.search(text):
+            out.append((at, "멈춰"))
+        elif unverified is not None and requested(text, ctx.cfg.deploy_commands):
+            unverified.append(at)
+    return out
+
+
+def latest(ctx, tab, member, unverified: list | None = None) -> str | None:
     """The text the user typed that may allow `member` to push / deploy (`granting`), None when there is none or it
     cannot be told."""
     from . import ctxlimit
@@ -337,6 +356,7 @@ def latest(ctx, tab, member) -> str | None:
     talk = ctxlimit.human_messages(ctx, anchor, whole=True)
     if start is None or talk is None or (talk and talk[-1][0] is None):
         return None
+    talk = _typed_talk(ctx, tab, anchor, talk, unverified)
     rows = _valid(ctx, tab, anchor)
     found = [(r["ts"], r["text"]) for r in rows if r["ts"] >= start and r.get("target") in (None, member.name)]
     before, after = SAME_MESSAGE_S
@@ -355,6 +375,7 @@ class Explicit:
     def __init__(self, ctx, tab, member):
         self.ctx, self.tab, self.member = ctx, tab, member
         self.granted = False
+        self.unverified: list = []
         self._kinds: set | None = None
 
     def _read(self) -> set:
@@ -362,7 +383,7 @@ class Explicit:
 
         def work():
             try:
-                text = latest(self.ctx, self.tab, self.member)
+                text = latest(self.ctx, self.tab, self.member, self.unverified)
                 out.append(requested(text, self.ctx.cfg.deploy_commands) if text else set())
             except Exception:  # noqa: BLE001 - unreadable is "not asked"
                 out.append(set())
@@ -413,6 +434,9 @@ def conclude(ctx, tab, member, verdict: safety.Verdict, what: str, cwd: str, sco
             rec = hold.record(ctx.project, ctx.h, tab=tab.name, agent=member.name, command=what, cwd=cwd,
                               reason=verdict.reason, cwd_exact=cwd_exact)
             message = hold.refusal(message, rec)
+            if getattr(scope.explicit, "unverified", None) and not scope.explicit.granted:
+                message += ("\n사용자 글 가운데 창에서 직접 친 것으로 확인되지 않은 글(긴 붙여넣기 등)은 허락의 근거가 아닙니다. "
+                            "허락이라면 창에 짧게 다시 써 달라고 알리세요.")
         try:
             unattended.audit(ctx.project, f"safety_{verdict.kind}", agent=member.name, tab=tab.name,
                              reason=verdict.reason, command=what[:500])
@@ -434,6 +458,8 @@ def carry_out(ctx, tab, name: str) -> list[dict]:
     try:
         rows = _valid(ctx, tab, name)
         talk = ctxlimit.human_messages(ctx, name, whole=True)
+        if talk:
+            talk = _typed_talk(ctx, tab, name, talk)
         if talk and talk[-1][0] is not None:
             at, text = talk[-1]
             h = _hash(unwrap_pasted(text))

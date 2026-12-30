@@ -319,6 +319,12 @@ class Herdr:
         return [p.get("name") or "" for p in info.get("foreground_processes") or []
                 if p.get("pid") != info.get("shell_pid")]
 
+    def pane_foreground_pids(self, pane_id: str) -> list[int]:
+        """Pids of the pane's foreground processes other than its shell."""
+        info = self.call("pane", "process-info", "--pane", pane_id).get("process_info", {})
+        return [p["pid"] for p in info.get("foreground_processes") or []
+                if p.get("pid") and p.get("pid") != info.get("shell_pid")]
+
     def pane_agent_argv(self, pane_id: str, kind: str) -> list[str] | None:
         """Arguments the agent CLI `kind` running in the pane's foreground was started with
         (without the program name). None when it is not running there or they cannot be read

@@ -892,7 +892,7 @@ opencode 2.x의 orchestrator(`readonly`, 기본값)는 승인 창을 기다리�
 
 ### orchestrator 창에서 답하기
 
-claude orchestrator 탭에서는 작업 agent의 질문과 승인 요청을 orchestrator 창에서 답할 수 있습니다. 목록은 hctrl이 창에 보여 주고, 사용자가 친 답을 hctrl이 모델을 거치지 않고 전달합니다. 메시지 전체가 아래 형식일 때만 답으로 봅니다.
+claude·opencode orchestrator 탭에서는 작업 agent의 질문과 승인 요청을 orchestrator 창에서 답할 수 있습니다. 목록은 hctrl이 창에 보여 주고, 사용자가 친 답을 hctrl이 모델을 거치지 않고 전달합니다. 메시지 전체가 아래 형식일 때만 답으로 봅니다.
 
 | 창에 쓰는 글 | 하는 일 |
 |---|---|
@@ -903,7 +903,9 @@ claude orchestrator 탭에서는 작업 agent의 질문과 승인 요청을 orch
 | `1번` | 목록이 방금 보였고 요청이 하나일 때 |
 | `h0001 실행` / `h0001 버리기` / `보류` | 보류한 명령 처리, 목록 보기 |
 
-- **되는 범위**: claude orchestrator + claude·opencode 2.x 작업 agent. opencode 1.x·agy 작업 agent와 opencode·agy orchestrator 탭은 각 창에서 답합니다. agent 창에서 직접 답하는 것은 어디서나 됩니다.
+- **되는 범위**: claude·opencode(1.x·2.x) orchestrator + claude·opencode(1.x·2.x) 작업 agent. agy 작업 agent와 agy orchestrator 탭은 각 창에서 답합니다. agent 창에서 직접 답하는 것은 어디서나 됩니다.
+- **opencode orchestrator**: hctrl이 TUI plugin을 함께 띄웁니다. 답 형식의 글은 Enter 때 plugin이 가져가 모델에 가지 않고, 목록과 결과는 모델 호출 없이 창에 보입니다. 2.x는 `cli.json`의 plugin을 함께 불러옵니다(시작할 때 읽으므로 바꾸면 재시작해야 반영됩니다). `cli.json`을 읽을 수 없거나 모르는 형태이거나, `OPENCODE_TUI_CONFIG`(1.x)·`OPENCODE_CLI_CONFIG_CONTENT`(2.x)를 직접 쓰고 있으면 창구를 켜지 않고 각 창에서 답합니다.
+- **opencode orchestrator의 한계**: 긴 붙여넣기(`[Pasted ~N lines]`)는 답으로도 push·배포 허락으로도 보지 않으니 짧게 쓰세요. 제출 키를 Enter가 아닌 것으로 바꾸면 답을 가져가지 못합니다. herdr가 pane을 복원하면 `hctrl restart <orchestrator>` 전까지 창구가 꺼집니다. `oh-my-openagent`처럼 TUI를 바꾸는 다른 plugin과의 조합은 확인하지 못했습니다. opencode 2.x의 push·배포 허락은 창에 직접 친 글만 근거로 씁니다.
 - 무인 모드가 꺼져 있으면 orchestrator는 답하지 않고 전달만 합니다.
 - 되돌릴 수 없거나 판정할 수 없는 보류 명령은 `h0001 실행`을 한 번 더 받습니다.
 - 무인 작업 시작 승인, 역할 제안 승인, 사용자에게 넘어온 검토, 적용 대기 설정의 재시작도 orchestrator가 그 명령을 실행하면 `q…` 요청으로 올라옵니다. 역할 편집, 검토 끄기, `up`·`down`·`tab`은 터미널이나 UI에서 합니다.

@@ -337,7 +337,8 @@ def _opencode_v1_human(sid: str) -> list[tuple] | None:
             part = json.loads(data)
         except ValueError:
             continue
-        if not isinstance(part, dict) or part.get("type") != "text" or part.get("synthetic") or not isinstance(part.get("text"), str):
+        if not isinstance(part, dict) or part.get("type") != "text" or part.get("synthetic") or part.get("ignored") \
+                or not isinstance(part.get("text"), str):
             continue
         if mid not in by:
             order.append(mid)

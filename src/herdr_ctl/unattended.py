@@ -1296,7 +1296,8 @@ def run_hook(ctx, agent: str, payload: str, sleep=time.sleep, kinds: tuple = ("c
     else:
         q = create(ctx.project, kind, agent, tab.name, tool_name=tool, tool_input=tinput, question=text,
                    run=holder.get("owner"), to=to, relayable=relayable, cwd=data.get("cwd"), **mine_now,
-                   **({"request_id": request_id} if request_id else {}))
+                   **({"request_id": request_id} if request_id else {}),
+                   **({"oc_request": data["oc_request"]} if data.get("oc_request") else {}))
         audit(ctx.project, "asked", q)
         how = (f"orchestrator 창에서 답하세요 ({q['id']})" if to == "user"
                else f"답: hctrl answer {q['id']} … (orchestrator 또는 사용자)")

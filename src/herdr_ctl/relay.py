@@ -11,6 +11,7 @@ import os
 import re
 import time
 
+from . import octui
 from . import unattended as ua
 from .config import orch_name
 from .herdr import HerdrError, agent_status
@@ -38,26 +39,32 @@ def active(ctx, tab, member) -> bool:
     must have been started with the prompt hook (the record of its last start, not today's config)."""
     if not window(ctx, tab):
         return False
-    if member.kind == "opencode":  # 2.x: the project's bridge carries the request and the answer
-        from .ocadapter import is_v2
-        return member.type == "agent" and is_v2(ctx.project)
+    if member.kind == "opencode":  # 2.x: the project's bridge carries the request and the answer; 1.x: its plugin
+        from .ocadapter import WINDOW_ADAPTER, opencode_major
+        major = opencode_major(ctx.project)
+        if member.type != "agent" or major not in (1, 2):
+            return False
+        return major == 2 or (ctx.state.data.get("applied") or {}).get(member.name, {}).get("oc", 0) >= WINDOW_ADAPTER
     return member.kind == "claude"
 
 
 def window(ctx, tab) -> bool:
-    """Does the tab's orchestrator window take the user's answers (a claude orchestrator started with the prompt hook)?"""
+    """Does the tab's orchestrator window take the user's answers: a claude orchestrator started with the prompt hook,
+    or an opencode one whose plugin is running (octui)?"""
     o = tab.orchestrator if tab else None
-    if o is None or (o.kind or "claude") != "claude":
+    if o is None or (o.kind or "claude") not in ("claude", "opencode"):
         return False
-    return bool((ctx.state.data.get("applied") or {}).get(o.name, {}).get("relay"))
+    if not (ctx.state.data.get("applied") or {}).get(o.name, {}).get("relay"):
+        return False
+    return (o.kind or "claude") == "claude" or octui.ready(ctx.project, o.name) is not None
 
 
 def windowed(project, tab: str) -> bool:
-    """``window`` for wording, where only the project is at hand: the tab's orchestrator was started with the prompt
-    hook (only a claude one gets the record)."""
+    """``window`` for wording, where only the project is at hand."""
     from .state import State
     try:
-        return bool((State(project).data.get("applied") or {}).get(orch_name(tab), {}).get("relay"))
+        rec = (State(project).data.get("applied") or {}).get(orch_name(tab), {})
+        return bool(rec.get("relay")) and ("ocask" not in rec or octui.ready(project, orch_name(tab)) is not None)
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -271,6 +278,9 @@ def _disarm(project, tab: str) -> None:
         write_json(_shown_path(project, tab), [])
 
 
+ASKED_RE = re.compile(r"[?？]|\d[ \t]*번|^[ \t]*(?:[1-9][.)]|[①-⑨])[ \t]", re.MULTILINE)
+
+
 def _asked_something(transcript: str | None) -> bool:
     """Did the orchestrator's last reply put a question or numbered choices to the user (then `1번` answers that)?
     False also when the transcript cannot be read: the context given with the list asks the model not to."""
@@ -291,7 +301,7 @@ def _asked_something(transcript: str | None) -> bool:
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
         if text.strip():
-            return bool(re.search(r"[?？]|\d[ \t]*번|^[ \t]*(?:[1-9][.)]|[①-⑨])[ \t]", text, re.MULTILINE))
+            return bool(ASKED_RE.search(text))
     return False
 
 
@@ -319,7 +329,7 @@ def _resolve(project, tab: str, items: list) -> list[tuple[dict, dict]] | str:
             return f"{qid}: orchestrator가 답하는 요청입니다"
         if q["kind"] == "approval" and not q.get("shown"):
             return f"{qid}: 아직 내용을 보여 드리지 않았습니다. 아래 목록을 보고 다시 답해 주세요"
-        if q.get("request_id") and not same_process_alive(q.get("hook_pid"), q.get("hook_start")):
+        if (q.get("request_id") or q.get("oc_request")) and not same_process_alive(q.get("hook_pid"), q.get("hook_start")):
             return f"{qid}: 지금은 전달할 수 없습니다. {q['agent']} 창에서 답해 주세요"  # no bridge: left as it is
         answer = _decide(q, n, why)
         if isinstance(answer, str):
@@ -360,7 +370,15 @@ def deliver(project, tab: str, items: list) -> list[dict] | str:
 NO_QUESTION = " 이 턴에서 사용자에게 번호로 고르는 질문을 하지 마세요."
 
 
-def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None) -> tuple[str | None, str] | None:
+def interrupted(project, tab: str) -> None:
+    """Something else went into the window: a bare `1번` and a dangerous hold's confirmation no longer count."""
+    from . import relayhold
+    _disarm(project, tab)
+    relayhold.forget(project, tab)
+
+
+def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None,
+         asked: bool | None = None) -> tuple[str | None, str] | None:
     """A prompt typed into the orchestrator's window: (what to show the user, what to tell the model), or None when
     it is none of hctrl's business. A bare `1번` counts only as the very next thing after the list was shown."""
     from . import relayhold
@@ -386,7 +404,7 @@ def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None
         return None
     if isinstance(items, list) and items[0][0] is None:
         armed = bool(read_json(_shown_path(project, tab), []))
-        if not armed or _asked_something(transcript):
+        if not armed or (_asked_something(transcript) if asked is None else asked):
             _disarm(project, tab)
             qs = waiting(project, tab)
             if not qs:  # it answers the orchestrator itself
@@ -582,6 +600,36 @@ def _scan_stuck(ctx, tab) -> list[str]:
 
 
 # -------------------------------------------------------------------- notice
+def _tell_opencode(ctx, tab, name: str, new: list, stuck: list, held: list) -> list[str]:
+    """The list goes to the plugin's file, not into the window: no model turn, whatever the orchestrator is doing. A
+    plugin that no longer runs cannot show it: the user is told where the requests wait."""
+    ids = [q["id"] for q in new] + stuck + held
+    if window(ctx, tab):
+        if stuck:
+            path = _stuck_path(ctx.project, tab.name)
+            recs = read_json(path, {})
+            for agent in stuck:
+                recs.setdefault(agent, {"since": time.time()})["told"] = True
+            write_json(path, recs)
+        text = show(ctx.project, tab.name)
+        if text:
+            octui.publish(ctx.project, name, text)
+        if held:
+            from . import relayhold
+            relayhold.noticed(ctx.project, tab.name, held)
+    else:
+        if not new:
+            return []
+        try:
+            ctx.h.notify("hctrl: 답을 기다립니다", f"{name} 창의 창구가 멈췄습니다. 각 agent 창에서 답하거나 "
+                         f"hctrl restart {name} 하세요 ({', '.join(ids)})")
+        except HerdrError:
+            return []
+    for q in new:
+        ua.update(ctx.project, q["id"], lambda c: c.update(told=time.time()))
+    return [f"[hctrl watch] {name}: 사용자 답 대기 알림 ({', '.join(ids)})"]
+
+
 def notify(ctx) -> list[str]:
     """Watcher: a new request -> one line into the orchestrator's window, which makes its hook show the list. Waits
     while the orchestrator works or the user has unsent text there. Returns lines to show."""
@@ -598,6 +646,9 @@ def notify(ctx) -> list[str]:
             continue
         name = orch_name(tab.name)
         pane = (ctx.state.member(name) or {}).get("pane_id")
+        if tab.orchestrator.kind == "opencode" and (ctx.state.data.get("applied") or {}).get(name, {}).get("relay"):
+            said += _tell_opencode(ctx, tab, name, new, stuck, held)
+            continue
         try:
             if not pane or agent_status(ctx.h, name) not in ("idle", "done") \
                     or draft_in_pane(ctx.h, pane, tab.orchestrator.kind or "claude"):

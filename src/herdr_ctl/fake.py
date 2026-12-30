@@ -233,6 +233,9 @@ class FakeHerdr:
         p = self._pane(pane_id)
         return not p.busy and not p.stray and not any(a.pane_id == pane_id for a in self.agents.values())
 
+    def pane_foreground_pids(self, pane_id):
+        return list(getattr(self, "foreground_pids", {}).get(pane_id, []))
+
     def pane_foreground_names(self, pane_id):
         p = self._pane(pane_id)
         names = [p.stray] if p.stray else []

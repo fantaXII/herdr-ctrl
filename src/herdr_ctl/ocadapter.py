@@ -27,14 +27,15 @@ import subprocess
 import time
 from pathlib import Path
 
-from .project import Project
+from .project import Project, state_home
 from .selfcmd import PKG_PARENT, self_cmd
 from .state import read_json, write_json
 
 LOOP_STALL, THINK_STALL = "unknown-finish", "reasoning-only"  # `stall` records of the 1.x plugin / 2.x bridge
 # 2.x gives these up as `execution.failed` without calling them retryable: a stream that broke off (measured, probe doc)
 STALL_ERRORS = ("provider.invalid-output", "provider.transport")
-ADAPTER_VERSION = 4  # part of the work agents' fingerprint: bump when the generated plugin changes
+ADAPTER_VERSION = 5  # part of the work agents' fingerprint: bump when the generated plugin changes (5: the window)
+WINDOW_ADAPTER = 5  # the first one whose plugin asks with the mode off and says when a dialog was answered on screen
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # permission kinds an orchestrator may decide (everything else, e.g. external_directory, webfetch, goes to the user)
 DECIDABLE = {"bash": "Bash", "edit": "Edit", "write": "Write", "patch": "Edit", "multiedit": "Edit"}
@@ -99,8 +100,13 @@ def adapter_for(project: Project, binary: str | None = None):
     return cls() if cls else None
 
 
+ASSUMED_MAJOR: int | None = None  # set by `_oc-prompt` / `_oc-guard`: their caller is that opencode's own plugin
+
+
 def opencode_major(project: Project | None = None, binary: str | None = None, run=subprocess.run) -> int | None:
     """Major version of the opencode on PATH (None when unknown). 2 = the basic-mode path of oc2.py."""
+    if ASSUMED_MAJOR and binary is None:
+        return ASSUMED_MAJOR
     try:
         return detect(project, binary, run).get("major")  # the version cache ignores the project
     except Exception:  # noqa: BLE001 - a version that cannot be read must never break config checks
@@ -300,6 +306,7 @@ class OpenCodeV1(_AdapterBase):
         hook = [*self_cmd(), "--project", str(p.root), "_oc-hook", m.name]
         # pypath goes IN FRONT of the PYTHONPATH the agent inherited (a guard/sitecustomize there must stay)
         cfg = {"agent": m.name, "hook": hook, "pypath": str(PKG_PARENT), "mode_file": str(p.secure_dir / f"unattended-{tab.name}.json"),
+               "window": (tab.orchestrator.kind or "claude") in ("claude", "opencode"),
                "llm_file": str(self.llm_path(p, m.name)), "ready_file": str(self.ready_path(p, m.name)),
                "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
         return PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
@@ -359,7 +366,9 @@ class OpenCodeV1(_AdapterBase):
         p = ctx.project
         block = (m.permission or "") == "auto"  # --auto answers every dialog itself: only the plugin can stop `hctrl auto on`
         cfg = {"block_auto_on": block, "think_stall": True, "ready_file": str(self.ready_path(p, m.name)),
-               "llm_file": str(self.llm_path(p, m.name)), "log_file": str(self.dir(p) / f"{m.name}-plugin.log")}
+               "llm_file": str(self.llm_path(p, m.name)), "log_file": str(self.dir(p) / f"{m.name}-plugin.log"),
+               "guard": [*self_cmd(), "--project", str(p.root), "_oc-guard", m.name, "--major", "1"], "pypath": str(PKG_PARENT),
+               "private": [str(p.secure_dir), str(state_home())]}
         path = self.orch_plugin_path(p, m)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         src = ORCH_PLUGIN_JS.replace("__RECORD__", RECORD_JS).replace("__CFG__", json.dumps(cfg))
@@ -643,6 +652,9 @@ def handle_hook(ctx, agent: str, text: str) -> str:
     try:
         data = json.loads(text)
         kind = data["kind"]
+        if kind == "handled":  # answered on screen: the plugin stopped the process that was waiting
+            _handled(ctx, agent, str((data.get("properties") or {}).get("id") or ""))
+            return "{}"
         if kind not in ("permission", "question"):
             return "{}"
         ad = adapter_for(ctx.project)
@@ -657,10 +669,27 @@ def handle_hook(ctx, agent: str, text: str) -> str:
                 ua.audit(ctx.project, "escalated", {"agent": agent, "tab": tab.name, "tool_name": perm},
                          reason=f"opencode 권한 종류 '{perm}'은 사용자가 처리합니다")
             return "{}"
+        common["oc_request"] = (data.get("properties") or {}).get("id")
         out = ua.run_hook(ctx, agent, json.dumps(common), kinds=("opencode",))
         return json.dumps(ad.from_decision(kind, out, data.get("properties") or {}), ensure_ascii=False)
     except Exception:  # noqa: BLE001 - any doubt: the user's dialog stays
         return "{}"
+
+
+def _handled(ctx, agent: str, request: str) -> None:
+    """Close the request a dialog of `agent` had (1.x): nothing waits for its answer any more."""
+    from . import relay
+    from . import unattended as ua
+
+    def close(c):
+        if c.get("status") != "pending":
+            return False
+        c.update(status="expired", closed_reason=relay.handled_reason(agent))
+    for q in ua.all_questions(ctx.project):
+        if request and q["agent"] == agent and q.get("oc_request") == request and q["status"] == "pending":
+            cur = ua.update(ctx.project, q["id"], close)
+            if cur:
+                ua.audit(ctx.project, "handled_on_screen", cur, via="opencode")
 
 
 AUTO_COMMAND = """사용자가 `/hctrl:auto`를 직접 실행했습니다. 무인 모드를 켜는 일만 합니다. 인자: $ARGUMENTS
@@ -876,15 +905,19 @@ export default {
 
     function cancel(id) {  // answered on screen (or by anyone else): stop waiting
       const p = waiting.get(id);
-      if (p) { waiting.delete(id); try { p.kill(); } catch {} }
+      if (!p) return;
+      waiting.delete(id);
+      try { p.kill(); } catch {}
+      if (CFG.window) Bun.spawn(CFG.hook, { stdin: new Blob([JSON.stringify({ kind: "handled", properties: { id } })]), stdout: "ignore", stderr: "ignore",
+        env: { ...process.env, PYTHONPATH: CFG.pypath + (process.env.PYTHONPATH ? ":" + process.env.PYTHONPATH : "") } });
     }
 
     return {
       event: async ({ event }) => {
         try {
           const t = event && event.type, p = (event && event.properties) || {};
-          if (t === "permission.asked" && modeOn()) void decide("permission", p);
-          else if (t === "question.asked" && modeOn()) void decide("question", p);
+          if (t === "permission.asked" && (CFG.window || modeOn())) void decide("permission", p);
+          else if (t === "question.asked" && (CFG.window || modeOn())) void decide("question", p);
           else if (t === "permission.replied" || t === "question.replied" || t === "question.rejected") cancel(p.requestID);
           else observe(t, p);
         } catch (e) { log("event failed: " + e); }
@@ -906,6 +939,7 @@ export default {
 # `hctrl auto off` and a mere mention inside quotes (echo, grep …) are fine.
 ORCH_PLUGIN_JS = r'''// generated by hctrl (unattended mode, opencode 1.x adapter, orchestrator). Rewritten at every start: do not edit.
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 const CFG = __CFG__;
 const log = (m) => { try { fs.appendFileSync(CFG.log_file, new Date().toISOString() + " " + m + "\n"); } catch {} };
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } };
@@ -1012,6 +1046,23 @@ function classify(cmd, depth = 0) {
   return res;
 }
 
+// what is worth asking hctrl about: a `_…` word, hctrl's private state, the caller's ids
+const GUARDED = /(^|[\s"'=.\\\/])_[a-z]|oc-tui|HERDR_PANE_ID|OPENCODE_SESSION_ID|\.herdr-flow/;
+// this process's word is what the window takes: no tool of the model may speak for it (hctrl reads the command)
+function guard(tool, args) {
+  if (!["bash", "edit", "write", "patch", "apply_patch", "multiedit"].includes(tool)) return;
+  const text = JSON.stringify(args);
+  if (!GUARDED.test(text) && !CFG.private.some((p) => text.includes(p))) return;
+  let out = null;
+  try {
+    const env = { ...process.env, PYTHONPATH: CFG.pypath + (process.env.PYTHONPATH ? ":" + process.env.PYTHONPATH : "") };
+    const p = spawnSync(CFG.guard[0], CFG.guard.slice(1), { env, input: JSON.stringify({ tool, args }), timeout: 15000, encoding: "utf8" });
+    if (p.status === 0) out = JSON.parse(p.stdout.trim().split("\n").pop());
+  } catch (e) { log("guard failed: " + e); }
+  if (!out && /_oc-|oc-tui/.test(text)) out = { refuse: "hctrl: 확인하지 못해 거절합니다 (hctrl 내부 상태)" };
+  if (out && out.refuse) { log("blocked " + tool + " by guard"); throw new Error(out.refuse); }
+}
+
 export default {
   id: "hctrl.orchestrator",
   server: async (input) => {
@@ -1024,6 +1075,7 @@ export default {
         } catch (e) { log("event failed: " + e); }
       },
       "tool.execute.before": async (input, output) => {
+        guard(input.tool, (output && output.args) || {});
         const args = JSON.stringify((output && output.args) || {});
         if (input.tool !== "bash" && /hctrl:auto/.test(args)) {
           log("blocked " + input.tool + " naming hctrl:auto");

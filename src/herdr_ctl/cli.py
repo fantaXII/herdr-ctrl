@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_prompt-hook", "_ran-hook", "_hold-run", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
+               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_prompt-hook", "_ran-hook", "_hold-run", "_oc-prompt", "_oc-guard", "_oc-hook", "_agy-hook", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
 
 
 class Fail(Exception):
@@ -1677,6 +1677,34 @@ def cmd_prompt_hook(args) -> int:
     return 0
 
 
+def cmd_oc_prompt(args) -> int:
+    """opencode orchestrator plugin (octui): is this Enter an answer? Whatever goes wrong, it goes on as typed."""
+    from . import ocadapter, octui
+    try:
+        payload = sys.stdin.read()
+        ocadapter.ASSUMED_MAJOR = args.major
+        out = octui.prompt(load_ctx(args), args.agent, payload, os.getppid())
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _oc-prompt: {e}", file=sys.stderr)
+        out = {"eat": False}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_oc_guard(args) -> int:
+    """opencode 1.x orchestrator plugin, before a tool runs (octui.guard)."""
+    from . import ocadapter, octui
+    try:
+        payload = sys.stdin.read()
+        ocadapter.ASSUMED_MAJOR = args.major
+        out = octui.guard(load_ctx(args), args.agent, payload)
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"hctrl _oc-guard: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def cmd_ran_hook(args) -> int:
     """A claude work agent's PostToolUse(Failure) hook (relay.tool_ran). Silent, and never fails loudly."""
     from . import relay
@@ -2272,6 +2300,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("agent")
     s = sub.add_parser("_hold-run")
     s.add_argument("ticket")
+    for hidden in ("_oc-prompt", "_oc-guard"):
+        s = sub.add_parser(hidden)
+        s.add_argument("agent")
+        s.add_argument("--major", type=int)
     s = sub.add_parser("_oc-hook")
     s.add_argument("agent")
     s = sub.add_parser("_agy-hook")
@@ -2288,7 +2320,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer, "hold": cmd_hold,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_prompt-hook": cmd_prompt_hook, "_ran-hook": cmd_ran_hook, "_hold-run": cmd_hold_run, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_prompt-hook": cmd_prompt_hook, "_ran-hook": cmd_ran_hook, "_hold-run": cmd_hold_run, "_oc-prompt": cmd_oc_prompt, "_oc-guard": cmd_oc_guard, "_agy-hook": cmd_agy_hook, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task, "diff": cmd_diff, "verdict": cmd_verdict}
 
 

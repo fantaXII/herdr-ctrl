@@ -8,9 +8,14 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import textwrap
 import time
+from pathlib import Path
 
 import pytest
 from livehelp import run_detached, wait_ready
@@ -44,8 +49,9 @@ class Window:
         self.h = Herdr(session=self.session)
 
     def hctrl(self, *args, timeout=400):
-        return run_detached([sys.executable, "-m", "herdr_ctl.cli", "--project", str(self.root), *args],
-                            self.env, self.root, timeout)
+        pyz = os.environ.get("HC_TEST_PYZ")  # the built zipapp instead of the source tree
+        how = [os.path.abspath(pyz)] if pyz else ["-m", "herdr_ctl.cli"]
+        return run_detached([sys.executable, *how, "--project", str(self.root), *args], self.env, self.root, timeout)
 
     def secure(self):
         return real_secure_dir(self.session, self.root)
@@ -210,3 +216,174 @@ def test_a_request_refused_at_the_agents_window_at_once_leaves_the_list(window, 
     print(closed["status"], closed.get("closed_reason"))
     assert closed["status"] == "expired"
     assert not (w.root / "live_refused.txt").exists()
+
+
+# ------------------------------------------------------------------ opencode orchestrator (2.x and 1.x, fake model)
+# No paid model: orchestrator and worker are opencode with scripts/fake_tool_llm.py. The throwaway herdr session, its
+# panes and hctrl all get their own XDG folders, so the user's opencode service, settings and database are not used.
+# 2.x is the `opencode` on PATH; 1.x runs only with HC_LIVE_OC1=<a 1.x executable>, which the session gets in front of
+# its PATH (with a HOME of its own, so the pane shell's startup files cannot put another `opencode` before it). 1.x
+# fetches its npm packages into an empty config folder at start, which can take longer than the test waits:
+# HC_LIVE_OC1_SEED=<a config folder it already filled> (package.json, node_modules) is copied in. The first turn
+# downloads tools and the model list into the cache folder: HC_LIVE_OC1_CACHE=<a filled .../cache/opencode> likewise.
+OC_CONFIG = """
+session: {session}
+tabs:
+  X:
+    orchestrator: {{ kind: opencode, model: fake/m1 }}
+    agents:
+      x1: {{ kind: opencode, model: fake/m1, role: "지시받은 명령만 실행" }}
+"""
+OTHER_PLUGIN = """import { writeFileSync } from "node:fs"
+export default { id: "users-own", setup() { writeFileSync(%s, "loaded") } }
+"""
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(params=[2, 1], ids=["2.x", "1.x"])
+def oc_window(monkeypatch, request):
+    major = request.param
+    exe = os.environ.get("HC_LIVE_OC1") if major == 1 else shutil.which("opencode", path=REAL_ENV.get("PATH"))
+    if major == 1 and not exe:
+        pytest.skip("set HC_LIVE_OC1=<opencode 1.x executable> to run it with 1.x")
+    _, version, _ = run_detached([exe or "opencode", "--version"], REAL_ENV, REPO, 60)
+    if not re.search(rf"(^|[^\d.])v?{major}\.\d+\.\d", version):
+        pytest.skip(f"opencode {major}.x is needed (found {version.strip() or 'none'})")
+    tmp_path = Path(tempfile.mkdtemp(prefix="hcoc-"))  # short: herdr's socket lives below XDG_CONFIG_HOME
+    llm, port = _free_port(), _free_port()
+    xdg = {f"XDG_{k}_HOME": str(tmp_path / k.lower()) for k in ("CONFIG", "DATA", "STATE", "CACHE")}
+    conf = tmp_path / "config" / "opencode"
+    (conf / "mine").mkdir(parents=True)
+    (conf / "mine" / "package.json").write_text('{"type": "module"}')
+    mine = OTHER_PLUGIN % json.dumps(str(tmp_path / "users-plugin"))
+    if major == 1:  # merged by opencode itself with the file hctrl points OPENCODE_TUI_CONFIG at
+        mine = mine.replace("setup() {", "tui: async () => {")
+        (conf / "tui.json").write_text(json.dumps({"plugin": [str(conf / "mine" / "tui.js")]}))
+    else:
+        (conf / "cli.json").write_text('{"plugins": ["./mine"]}')
+        (conf / "service.json").write_text(json.dumps({"port": port, "password": "live"}))
+    (conf / "mine" / "tui.js").write_text(mine)
+    (conf / "opencode.json").write_text(json.dumps({
+        "autoupdate": False, "share": "disabled", "model": "fake/m1",
+        "provider": {"fake": {"npm": "@ai-sdk/openai-compatible", "name": "fake",
+                              "options": {"baseURL": f"http://127.0.0.1:{llm}/v1", "apiKey": "x"},
+                              "models": {"m1": {"name": "m1", "tool_call": True}}}},
+        "permission": {"bash": {"*": "allow", "echo ask*": "ask"}}}))
+    for k, v in {**xdg, "OPENCODE_DISABLE_AUTOUPDATE": "1"}.items():
+        monkeypatch.setenv(k, v)  # this process's herdr calls find the same session folder
+    log = tmp_path / "llm.jsonl"
+    model = subprocess.Popen([sys.executable, str(REPO / "scripts" / "fake_tool_llm.py"), str(llm), str(log)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    w = Window.__new__(Window)
+    w.session = f"hctrl-un-{os.getpid()}-oc"
+    w.root = REPO / ".hctrl-livetest" / w.session
+    (w.root / ".herdr-flow").mkdir(parents=True)
+    w.config = w.root / ".herdr-flow" / "config.yaml"
+    w.config.write_text(textwrap.dedent(OC_CONFIG.format(session=w.session)))
+    w.env = {k: v for k, v in REAL_ENV.items() if not k.startswith(("HERDR_", "OPENCODE", "CLAUDE"))}
+    w.env.update(xdg, OPENCODE_DISABLE_AUTOUPDATE="1", PYTHONPATH="" if os.environ.get("HC_TEST_PYZ") else SRC, HC_CONFIG_HOME=str(tmp_path / "cfg"))
+    if major == 1:
+        seed = os.environ.get("HC_LIVE_OC1_SEED")
+        for name in ("package.json", "package-lock.json", "node_modules") if seed else ():
+            src = Path(seed) / name
+            if src.is_dir():
+                shutil.copytree(src, conf / name, symlinks=True)
+            elif src.is_file():
+                shutil.copy(src, conf / name)
+        cache = os.environ.get("HC_LIVE_OC1_CACHE")
+        for name in ("bin", "models.json") if cache else ():
+            src, to = Path(cache) / name, tmp_path / "cache" / "opencode" / name
+            to.parent.mkdir(parents=True, exist_ok=True)
+            if src.is_dir():
+                shutil.copytree(src, to, symlinks=True)
+            elif src.is_file():
+                shutil.copy(src, to)
+        (tmp_path / "bin").mkdir()
+        (tmp_path / "bin" / "opencode").symlink_to(Path(exe).resolve())
+        (tmp_path / "home").mkdir()
+        (tmp_path / "home" / ".bashrc").write_text(f'export PATH="{tmp_path}/bin:$PATH"\n')
+        w.env.update(HOME=str(tmp_path / "home"), PATH=f"{tmp_path}/bin:{w.env['PATH']}")
+    w.h = Herdr(session=w.session)
+    w.log, w.tmp, w.major = log, tmp_path, major
+    try:
+        rc, out, err = w.hctrl("up")
+        assert rc == 0, out + err
+        w.until(lambda: (w.secure() / "oc-tui" / "x-orch" / "ready.json").exists(),
+                f"the window plugin did not load\n{out}{err}")
+        ready = json.loads((w.secure() / "oc-tui" / "x-orch" / "ready.json").read_text())
+        assert ready["pid"] in w.h.pane_foreground_pids(w.h.agent_get("x-orch")["pane_id"])
+        assert f'"--major", "{major}"' in (w.secure() / "oc-tui" / "x-orch" / "plugin" / "core.js").read_text()
+        yield w
+    finally:
+        teardown_live(w.h, w.session, w.root)
+        try:  # the service of this test's own state folder
+            os.kill(json.loads((tmp_path / "state" / "opencode" / "service.json").read_text())["pid"], signal.SIGTERM)
+        except (OSError, ValueError, KeyError):
+            pass
+        model.kill()
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def test_an_opencode_orchestrators_window_takes_the_typed_answer(oc_window):
+    w = oc_window
+    assert (w.tmp / "users-plugin").exists()  # the user's own cli.json plugin still loads
+    rc, out, err = w.hctrl("send", "x1", "[CMD]echo ask-live > live_oc.txt[/CMD]", "--detach")
+    assert rc == 0, out + err
+    q = w.until(lambda: next(iter(w.pending()), None), "no request")
+    w.until(lambda: w.shown(q["id"]), "the list did not appear")
+    w.until(lambda: q["id"] in screen_of(w.h, "x-orch", 40), "the list is not on the orchestrator's screen", 30)
+    assert not (w.root / "live_oc.txt").exists()
+    pane = w.h.agent_get("x-orch")["pane_id"]
+    w.h.pane_send_text(pane, f"{q['id']} 1번")
+    time.sleep(1)
+    w.h.pane_send_keys(pane, "enter")
+    w.until(lambda: (w.root / "live_oc.txt").exists(), "the answer did not reach the worker", 60)
+    assert any(r["event"] == "answered" and r["id"] == q["id"] and r.get("via") == "orchestrator" for r in w.audit())
+    time.sleep(3)
+    assert "답을 기다리는" not in w.log.read_text() and f'{q["id"]} 1번' not in w.log.read_text()  # no model turn for it
+
+    # the model's own tool may not speak for the plugin
+    def typed(text):
+        w.h.pane_send_text(pane, text)
+        time.sleep(1)
+        w.h.pane_send_keys(pane, "enter")
+
+    wait_agent(w.h, "x-orch", ("idle", "done"), 60)
+    typed("[CMD]echo x | hctrl _oc-prompt x-orch[/CMD]")
+    w.until(lambda: "내부 명령" in w.log.read_text() or "\\ub0b4\\ubd80 \\uba85\\ub839" in w.log.read_text(),
+            "the tool call was not refused", 60)
+    # a new conversation in the same window
+    wait_agent(w.h, "x-orch", ("idle", "done"), 60)
+    typed("/new")
+    time.sleep(3)
+    for run in sorted((w.root / ".herdr-flow" / "runs").glob("j*")):  # the fake model writes no result file
+        w.hctrl("stop", run.name)
+    wait_agent(w.h, "x1", ("idle", "done"), 60)
+    rc, out, err = w.hctrl("send", "x1", "[CMD]echo ask-two > live_new.txt[/CMD]", "--detach")
+    assert rc == 0, out + err
+    q2 = w.until(lambda: next((x for x in w.pending() if x["id"] != q["id"]), None), "no second request", 60)
+    w.until(lambda: q2["id"] in screen_of(w.h, "x-orch", 40), "the list is not on the new session's screen", 30)
+    typed("1번")
+    w.until(lambda: (w.root / "live_new.txt").exists(), "the bare answer did not reach the worker", 60)
+
+    # answered at the worker's own screen first: its request closes and the window's answer finds nothing
+    for run in sorted((w.root / ".herdr-flow" / "runs").glob("j*")):
+        w.hctrl("stop", run.name)
+    wait_agent(w.h, "x1", ("idle", "done"), 60)
+    rc, out, err = w.hctrl("send", "x1", "[CMD]echo ask-three > live_screen.txt[/CMD]", "--detach")
+    assert rc == 0, out + err
+    seen = {q["id"], q2["id"]}
+    q3 = w.until(lambda: next((x for x in w.pending() if x["id"] not in seen), None), "no third request", 60)
+    wait_agent(w.h, "x1", ("blocked",), 60)
+    time.sleep(2)
+    w.h.agent_send_keys("x1", "enter")  # the dialog's first choice: allow once
+    w.until(lambda: (w.root / "live_screen.txt").exists(), "the screen's answer did not run the command", 60)
+    w.until(lambda: not w.pending(), "the request answered at the screen stayed in the list", 30)
+    closed = next(x for x in w.questions() if x["id"] == q3["id"])
+    print(closed["status"], closed.get("closed_reason"))
+    assert closed["status"] == "expired" or w.major == 2
