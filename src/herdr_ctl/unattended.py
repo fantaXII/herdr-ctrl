@@ -471,7 +471,7 @@ def orch_bypass(ctx, tab) -> str | None:  # kept for callers that only care abou
 
 
 def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | None = None,
-            steps: int | None = None, flood_guard: bool = True, actor_kind: str = "user") -> dict:
+            steps: int | None = None, flood_guard: bool = True, actor_kind: str = "user", argv: list | None = None) -> dict:
     """`hctrl auto on` (also the UI's button, run as the user). Raises ValueError/ScopeError."""
     from .config import parse_duration
     from .orchestrator import ScopeError
@@ -479,6 +479,12 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
         raise ValueError("모드는 answer 또는 approve입니다")
     if (answers is not None or steps is not None) and for_text is not None:
         raise ValueError("끝나는 기준은 하나만 고르세요: 시간(--for) 또는 횟수(--answers/--steps)")
+    from . import autoticket
+    shell = autoticket.opencode_shell()
+    if shell is not None and not autoticket.ticket_rule(ctx, tab):
+        shell = None  # a 1.x orchestrator: judged as before
+    if shell is not None:  # an opencode shell is a model's, whoever the pane variables say it is
+        actor_kind = "orch"
     why = orch_permission_refusal(ctx, tab, actor_kind)
     if why:
         if "bypass" in why or "permission: bypass" in why:
@@ -496,6 +502,8 @@ def auto_on(ctx, tab, by: str, mode_word: str, for_text=None, answers: int | Non
         for_s = parse_duration(for_text) if for_text is not None else float(DEFAULT_INTERVAL_S)
         if for_s is None or not 60 <= for_s <= MAX_INTERVAL_S:
             raise ValueError("--for는 1분 이상 24시간 이하여야 합니다 (예: 90m, 6h)")
+    if shell is not None:  # last: a one-time ticket is not spent on a command that fails anyway
+        autoticket.require(ctx, tab, shell, argv)
     st = start_interval(ctx, tab, by, CLI_MODES[mode_word], for_s=for_s, answers=answers, steps=steps,
                         flood_guard=flood_guard)
     span = human_span(for_s) if for_s is not None else " · ".join(
@@ -1016,12 +1024,14 @@ def pre_hook_command(ctx, m) -> str:
     from .explicit import prefilter_path
     env, hctrl = _hctrl_sh(ctx, "_safety-hook", m.name)
     python = shlex.quote(sys.executable)
-    run = f"{python} {shlex.quote(str(prefilter_path(ctx.project)))} {PRE_LIMIT_S} {hctrl}"
+    orch = m.type == "orch"
+    fallback = safety.candidate_regex() + ("|hctrl|herdr_ctl|auto" if orch else "")
+    run = f"{python} {shlex.quote(str(prefilter_path(ctx.project)))} {'--shell-all ' if orch else ''}{PRE_LIMIT_S} {hctrl}"
     message = ("[hctrl 거절] 명령 판정기를 실행하지 못해 위험할 수 있는 명령은 실행하지 않았습니다. "
                "결과 파일에 적고 다른 일을 계속하세요.")
     return (f'i=$(cat); T=; command -v timeout >/dev/null && T="timeout {PRE_OUTER_S}"; '
             f'printf %s "$i" | {env} $T {run}; r=$?; [ $r = 0 ] && exit 0; [ $r = {prefilter.BLOCKED} ] && exit 2; '
-            f'printf %s "${{i#*\\"tool_name\\":}}" | grep -qE {shlex.quote(safety.candidate_regex())} || exit 0; '
+            f'printf %s "${{i#*\\"tool_name\\":}}" | grep -qE {shlex.quote(fallback)} || exit 0; '
             f'echo {shlex.quote(message)} >&2; exit 2')
 
 
@@ -1106,6 +1116,8 @@ def safety_hook(ctx, agent: str, payload: str) -> str:
     scope = explicit.scope_for(ctx, tab, m, cwd)
     verdict = safety.judge_tool(tool, given, scope)
     command = given.get("command") if tool in ("Bash", "Monitor") else None
+    if m.type == "orch" and command and verdict.kind not in (safety.REFUSE, safety.HOLD):
+        verdict = safety.claude_auto_on(tool, command) or verdict
     what = command or str(given.get("file_path") or given.get("notebook_path") or given.get("path") or "")
     message = explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, shell=command is not None)
     if message is None:
@@ -1148,6 +1160,8 @@ def _output(q: dict) -> str:
     ans = q["answer"] or {}
     if ans.get("decision") == "allow":
         dec = {"behavior": "allow"}
+        if q.get("tool_name") == "ExitPlanMode":  # a bare allow leaves the plan dialog open (measured, claude 2.1.358)
+            dec["updatedInput"] = q["tool_input"] or {}
         if q["kind"] == "choice":
             ti = q["tool_input"] or {}
             dec["updatedInput"] = {"questions": ti.get("questions"), "answers": ans["answers"]}

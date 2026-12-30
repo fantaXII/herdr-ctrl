@@ -1531,7 +1531,8 @@ def cmd_auto(args) -> int:
     if action != "on" or len(words) != 2:
         raise ValueError("사용법: hctrl auto | hctrl auto on <answer|approve> (--for 6h | --answers N --steps N) | hctrl auto off")
     ua.auto_on(ctx, tab, str(actor), words[1], for_text=args.for_, answers=args.answers, steps=args.steps,
-               flood_guard=not args.no_flood_guard, actor_kind=actor.kind)
+               flood_guard=not args.no_flood_guard, actor_kind=actor.kind,
+               argv=getattr(args, "raw_argv", None))
     print("\n".join(["무인 모드를 켰습니다."] + ua.status_lines(ctx, tab)))
     if actor.kind == "user":
         print(_approval_line(ctx, tab))

@@ -1558,6 +1558,30 @@ def _is_handoff(path: str, base: str, handoff: str) -> bool:
     return all(os.path.realpath(p) == want for p in (full, os.path.normpath(full)))
 
 
+def claude_auto_on(tool: str, command: str) -> Verdict | None:
+    """For a claude orchestrator of any permission: `hctrl auto on` runs only in the one spelling its `ask` rule sees,
+    alone and literal. None: not about turning it on (or that spelling: the dialog asks)."""
+    def refuse(message: str, reason: str) -> Verdict:
+        return Verdict(REFUSE, reason, message, command, "orchestrator")
+    try:
+        parsed = parse(command)
+    except (OSError, ValueError):
+        return None
+    calls = parsed.calls
+    def expands(w) -> bool:
+        return w.glob or w.dynamic or "$" in w.value
+    hidden = any(c.name in _HCTRL and c.args and (expands(c.args[0]) or (c.args[0].value == "auto" and any(map(expands, c.args[1:2]))))
+                 or ("$" in c.name or "$" in c.head) and [w.value for w in c.args[:2]] == ["auto", "on"] for c in calls)
+    if hidden or any(re.search(r"[$`)]\S*\s+auto\s+on\b", part) for _, part in parsed.unknown):  # `$H auto on`
+        return refuse(MSG_HCTRL_LITERAL, "펼쳐야 알 수 있는 hctrl 명령")
+    if not any(_auto_on(c) for c in calls):
+        return None
+    alone = len(calls) == 1 and not calls[0].wrapped and _quiet(calls[0])
+    if alone and tool in ("Bash", "Monitor") and any(command == p or command.startswith(p + " ") for p in _AUTO_ON_PREFIXES):
+        return None
+    return refuse(MSG_AUTO_ALONE, "확인창을 거치지 않는 `hctrl auto on`")
+
+
 def claude_orchestrator(tool: str, tool_input: dict, scope: Scope, handoff: str) -> Verdict:
     """The verdict on any tool call of a readonly claude orchestrator. refuse / hold: do not run it. Otherwise it may
     go on, and `category` says what to answer if claude still wants a confirmation: "handoff" (allow it: its own handoff

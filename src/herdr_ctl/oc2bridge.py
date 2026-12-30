@@ -37,7 +37,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from . import oc2, safety
+from . import autoticket, oc2, safety
 from .oc2 import OcError, Service
 from .project import Project
 from .selfcmd import PKG_PARENT, self_cmd
@@ -55,6 +55,7 @@ STREAM_FAIL_ALERT = 3     # consecutive failed connections before the user is to
 REPLY_RETRY_S = 1.0
 PENDING_RETRY_S = 10.0    # after a reply that could not be sent: read the open requests again this much later
 PARENT_DEPTH = 10         # how far up a subagent's session is followed
+CASCADE_S = 5.0          # an "always" resolves the other pending dialogs at once: those were not looked at
 PARENT_TIMEOUT_S = 5.0    # read in the stream thread: keep it short
 VERSION_CHECK_S = 10.0    # while connected: how often to look for a newer hctrl on disk
 MSG_UNJUDGED = ("[hctrl 거절] hctrl이 이 요청을 판정하지 못해 실행하지 않았습니다. 같은 요청을 되풀이하지 말고 "
@@ -252,6 +253,9 @@ class Bridge:
         self.threads: list[threading.Thread] = []
         self.judging: set[str] = set()    # permission requests being judged in a thread
         self.cancelled: set[str] = set()  # of those, the ones a person answered meanwhile
+        self.asked: dict[str, tuple] = {}   # open `hctrl auto on` dialogs: request id -> (orch, tab, session, argv)
+        self.replied: deque[str] = deque(maxlen=HANDLED_KEEP)  # answered by this process: never the user's yes
+        self.always: dict[str, float] = {}  # session id -> when "always" was last chosen there
         self.connected = False            # the last connection attempt reached the event stream
         self.failures = 0                 # consecutive failed connections of the event stream
         self.unsent = False               # a request is still open because answering it failed
@@ -280,7 +284,10 @@ class Bridge:
         if not isinstance(data, dict):
             return
         directory = (event.get("location") or {}).get("directory")
+        if typ == "permission.asked":
+            self._note_auto_on(data, cfg)
         if typ == "permission.replied":
+            self._grant_auto_on(data)
             self._cancel(data.get("requestID"))
         elif typ in ("form.replied", "form.cancelled"):
             self._cancel(data.get("id"))
@@ -296,6 +303,35 @@ class Bridge:
             self._record(data.get("sessionID"), {"type": "interrupted"}, cfg)
         elif typ == "session.execution.succeeded":
             self._record_turn_end(data.get("sessionID"), cfg)
+
+    # ---- the user's yes to `hctrl auto on` (autoticket)
+    def _note_auto_on(self, props: dict, cfg) -> None:
+        """Remember an orchestrator's open dialog that asks to run one plain `hctrl auto on …`."""
+        from .up import load_sessions
+        rid, sid = props.get("id"), props.get("sessionID")
+        if not isinstance(rid, str) or props.get("action") != "shell":
+            return
+        sessions = load_sessions(self.project)
+        for o in orch_agents(cfg):
+            if (sessions.get(o.name) or {}).get("id") == sid:
+                argv = autoticket.plain_auto_on(self._tool_input(props)[0] or "")
+                if argv:
+                    self.asked[rid] = (o.name, o.tab, sid, argv)
+
+    def _grant_auto_on(self, props: dict) -> None:
+        rid, sid, reply = props.get("requestID"), props.get("sessionID"), props.get("reply")
+        entry = self.asked.pop(rid, None) if isinstance(rid, str) else None
+        cascade = False
+        if reply == "always":
+            cascade = time.monotonic() - self.always.get(sid, -CASCADE_S) < CASCADE_S
+            self.always[sid] = time.monotonic()
+        if entry is None or cascade or reply not in ("once", "always") or rid in self.replied or entry[2] != sid:
+            return
+        try:
+            autoticket.grant(self.project, *entry)
+            log(self.project, f"{entry[0]} permission {rid}: 사용자가 `hctrl auto on`을 허용")
+        except OSError as e:
+            log(self.project, f"{entry[0]} permission {rid}: 확인 표를 남기지 못했습니다 {e}")
 
     def _agent_of(self, props: dict, cfg) -> str | None:
         """The agent whose session this is, or (permission requests of a subagent) descends from."""
@@ -547,6 +583,8 @@ class Bridge:
         sid, rid, svc = props["sessionID"], props["id"], self.svc
         if svc is None:
             return
+        if kind == "permission":
+            self.replied.append(rid)
         try:
             if kind == "permission":
                 decision = res.get("decision")

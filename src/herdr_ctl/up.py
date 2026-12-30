@@ -82,12 +82,14 @@ def fingerprint(project: Project, m: Member) -> dict:
         from .unattended import PRE_VERSION, pre_wanted
         if pre_wanted(m):
             fp["pre"] = PRE_VERSION  # the PreToolUse hook (absent in older state: one restart)
+            if m.type == "orch" and not m.guarded_orch:
+                fp["autoon"] = 1  # its hook also judges how `hctrl auto on` is spelled
     if m.type == "orch" and m.kind == "claude":
         fp["auto"] = 5  # 5: readonly starts in auto mode behind hctrl's hooks. The `hctrl auto on` ask rules (4: one prefix, no --project form; 3 had --project * rules, 2 was wider and stopped instructions that mention `auto on`) + /hctrl:auto plugin (absent in older state: one restart)
     if m.guarded_orch:
         fp["guard"] = 1  # this start has the hooks that make `auto` safe (unattended.orch_permission_refusal reads it)
     if m.type == "orch" and m.kind == "opencode":
-        fp["ocask"] = 4  # the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
+        fp["ocask"] = 5  # 5: the 1.x guard plugin refuses other spellings. the `hctrl auto on` ask patterns, 1.x config and 2.x session rules (4: one prefix, no --project form; absent in older state: one restart)
     if m.kind == "agy":
         fp["agy"] = 2  # the flags hctrl builds for agy (agy.permission_args): bump when they change (2: + the statusLine wrapper)
     if m.kind in ("claude", "agy") and m.type in ("agent", "orch"):

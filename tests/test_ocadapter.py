@@ -489,6 +489,10 @@ REFUSED_FORMS = [  # the ask patterns would not match these: with a permissive b
     "bash -c \"hctrl auto on approve\"", "sh -c 'hctrl auto on x'", "echo \"hctrl auto on x\" | sh", "echo \"$(hctrl auto on x)\"",
     "echo `/usr/bin/hctrl auto on x`", "xargs hctrl auto on", "env -S \"hctrl auto on x\"", "git commit -m \"docs: hctrl auto on\"",
     "  /opt/bin/herdr_ctl auto on approve", "echo ok; python3 -m herdr_ctl.cli auto on",
+    'hctrl "auto" on approve', "hctrl 'auto' 'on' approve", "hctrl auto  on approve", "hctrl  auto on approve",
+    "hctrl a\\uto on approve", "hctrl auto \\\non approve", "hctrl $'auto' on approve", "hctrl {auto,on} approve",
+    "hctrl au?o on approve", "hctrl $UNSET auto on approve", "hctrl $(echo auto) on approve", "H=hctrl; $H auto on",
+    "h\\ctrl auto on", "'hctrl' auto on", 'env hctrl "auto" on', "bash -c 'hctrl \"auto\" on'",
 ]
 ALLOWED_FORMS = [  # not turning it on
     "hctrl send coder4 \"… 'hctrl auto on' 확인 규칙을 … 'hctrl auto *on*' …\"", "hctrl send coder4 \"auto mode … on …\"",
@@ -671,8 +675,8 @@ def test_1x_and_2x_ask_patterns_are_the_same_set():
 def test_orchestrator_ask_marker_restarts_a_running_orchestrator_once(tmp_path, fake_opencode):
     ctx = oo_ctx(tmp_path)
     fp = fingerprint(ctx.project, ctx.cfg.member("x-orch"))
-    assert fp["ocask"] == 4
-    for old in (None, 2, 3):  # state from before the marker / from the wider pattern sets: one restart each
+    assert fp["ocask"] == 5
+    for old in (None, 2, 3, 4):  # state from before the marker / from the wider pattern sets: one restart each
         ctx.state["applied"]["x-orch"].pop("ocask", None)
         if old:
             ctx.state["applied"]["x-orch"]["ocask"] = old

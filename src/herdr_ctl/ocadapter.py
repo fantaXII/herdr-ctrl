@@ -906,7 +906,7 @@ const MENTION_OK = new Set(["hctrl", "herdr_ctl", "echo", "printf", "grep", "egr
 function fragments(cmd) {
   const out = [];
   let raw = "", bare = "", quoted = "", q = null, subst = false;
-  const flush = () => { if (raw.trim()) out.push({ raw: raw.trim(), bare: bare.trim(), quoted, subst }); raw = bare = quoted = ""; subst = false; };
+  const flush = (cut = "") => { if (raw.trim()) out.push({ raw: raw.trim(), bare: bare.trim(), quoted, subst, cut }); raw = bare = quoted = ""; subst = false; };
   for (let i = 0; i < cmd.length; i++) {
     const c = cmd[i];
     if (q === "'") { if (c === "'") { q = null; raw += c; bare += '""'; } else { raw += c; quoted += c; } continue; }
@@ -918,8 +918,8 @@ function fragments(cmd) {
     }
     if (c === "\\") { raw += c + (cmd[i + 1] || ""); bare += c + (cmd[i + 1] || ""); i++; continue; }
     if (c === "'" || c === '"') { q = c; raw += c; continue; }
-    if (c === "$" && cmd[i + 1] === "(") { flush(); i++; continue; }
-    if (";&|\n()`".includes(c)) { flush(); continue; }
+    if (c === "$" && cmd[i + 1] === "(") { flush("$("); i++; continue; }
+    if (";&|\n()`".includes(c)) { flush(c); continue; }
     raw += c; bare += c;
   }
   flush();
@@ -930,9 +930,55 @@ function word(f) {   // the command word: first token that is not VAR=value, wit
   return "";
 }
 // "ok" | "ask" (only the dialog form: allowed) | "refuse" (a form the dialog does not cover)
-function classify(cmd) {
-  if (!/auto\s*on/.test(cmd)) return "ok";
+// the words of a fragment as the shell would pass them, and whether each still has something to expand
+function words(raw) {
+  const out = [];
+  let v = null, x = false, q = null;
+  const add = (c) => { v = (v || "") + c; };
+  const end = () => { if (v !== null) out.push({ v, x }); v = null; x = false; };
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (q === "'") { if (c === "'") q = null; else add(c); continue; }
+    if (c === "\\") { if (raw[i + 1] !== "\n") add(raw[i + 1] || ""); i++; continue; }
+    if (q === '"') { if (c === '"') q = null; else { if (c === "$" || c === "`") x = true; add(c); } continue; }
+    if (c === "'" || c === '"') { q = c; add(""); continue; }
+    if (/\s/.test(c)) { end(); continue; }
+    if ("$*?[{".includes(c)) x = true;
+    add(c);
+  }
+  end();
+  return out;
+}
+// an hctrl whose first words are written so that the ask patterns, which read the text, cannot see `auto on`
+function disguised(cmd, frags, depth) {
+  const interp = frags.some((f) => INTERP.has(word(f)));
+  return frags.some((f) => {
+    const w = words(f.raw);
+    let i = 0;
+    while (i < w.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i].v)) i++;
+    const head = w[i];
+    if (interp && depth < 3 && w.some((a) => /\s/.test(a.v) && /hctrl|herdr_ctl/.test(a.v) && classify(a.v, depth + 1) !== "ok")) return true;
+    if (head && INTERP.has(head.v.replace(/^.*\//, ""))) {
+      const at = w.findIndex((a, n) => n > i && /(^|\/)(hctrl|herdr_ctl)$/.test(a.v));
+      if (at < 0) return false;
+      i = at;
+    }
+    if (!w[i]) return false;
+    const a = w[i + 1], b = w[i + 2];
+    if (w[i].x && a && b && a.v === "auto" && b.v === "on") return true;
+    if (!/(^|\/)(hctrl|herdr_ctl)$/.test(w[i].v)) return false;
+    if (a && a.x) return true;
+    if ((f.cut === "$(" || f.cut === "`") && w.length - i < 3 && (!a || a.v === "auto")) return true;
+    if (!a || a.v !== "auto" || !b) return false;
+    // not the literal spelling: fine only if the checks below see it (and it is not one the patterns seem to cover)
+    return b.x || (b.v === "on" && !/^(hctrl|herdr_ctl) auto on(\s|$)/.test(f.raw)
+      && (!AUTO_ON.test(f.bare) || /^(hctrl|herdr_ctl)\s/.test(f.raw)));
+  });
+}
+function classify(cmd, depth = 0) {
   const frags = fragments(cmd);
+  if (disguised(cmd, frags, depth)) return "refuse";
+  if (!/auto\s*on/.test(cmd)) return "ok";
   const dynamic = frags.some((f) => INTERP.has(word(f)) && /auto\s+on/.test(cmd));
   let res = "ok";
   for (const f of frags) {

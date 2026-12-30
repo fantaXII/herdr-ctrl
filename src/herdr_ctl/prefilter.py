@@ -43,9 +43,11 @@ def block(why: str, hint: str = "") -> int:
 
 
 def main(argv: list) -> int:
-    limit, command = float(argv[0]), argv[1:]
+    every = argv[:1] == ["--shell-all"]  # an orchestrator: any spelling of `hctrl auto on` must reach the judge
+    limit, command = float(argv[every]), argv[every + 1:]
     text = sys.stdin.buffer.read()
-    if not wanted(json.loads(text)):  # unreadable input or no candidate file: an error, the shell line decides
+    data = json.loads(text)
+    if not (every and data.get("tool_name") in ("Bash", "Monitor")) and not wanted(data):  # unreadable input or no candidate file: an error, the shell line decides
         return 0
     try:
         done = subprocess.run(command, input=text, capture_output=True, timeout=limit)
