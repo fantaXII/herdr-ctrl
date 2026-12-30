@@ -389,6 +389,7 @@ def list_models(run: Callable[..., Any] = subprocess.run, timeout: float = 30.0)
 OPTION_RE = re.compile(r"^\s*(?:>\s*)?(\d+)\.\s+(\S.*?)\s*$")
 QUESTION_RE = re.compile(r"^\s*Question\s+(\d+)/(\d+):\s*(.+?)\s*$")
 FILE_STATS_RE = re.compile(r"\s+\+\d+(?:\s+-\d+)?\s*$")  # the `+N -M` after a path
+CHECKBOX_RE = re.compile(r"^\[[ x]\]\s*")
 # an option that stores a permanent rule or covers more than this one request: never pressed
 FORBIDDEN_OPTION_RE = re.compile(r"always|persist|settings\.json|in this conversation", re.I)
 
@@ -408,13 +409,13 @@ def parse_dialog(screen: str) -> dict | None:
     if len(lines) < 4:
         return None
     nav_idx = None
-    for i in range(len(lines) - 1, max(len(lines) - 11, 0) - 1, -1):
-        if BORDER_RE.match(lines[i]):
+    for i in range(len(lines) - 1, max(len(lines) - 25, 0) - 1, -1):
+        # the status line below a dialog may draw rules of its own; an input box below means no dialog is up
+        if i and lines[i].startswith(">") and BORDER_RE.match(lines[i - 1]):
             break
-        if i < len(lines) - 1 and (
-            "↑/↓ Navigate" in lines[i]
-            or ("Navigate" in lines[i] and lines[i + 1].lstrip().startswith("esc to cancel"))
-        ):
+        # the footer may be the very last line: a status line whose command was killed draws nothing below it
+        if "↑/↓ Navigate" in lines[i] or (
+                i < len(lines) - 1 and "Navigate" in lines[i] and lines[i + 1].lstrip().startswith("esc to cancel")):
             nav_idx = i
             break
     if nav_idx is None or nav_idx < 2:
@@ -443,9 +444,12 @@ def parse_dialog(screen: str) -> dict | None:
     if qi is not None:
         qm = QUESTION_RE.match(above[qi])
         qtext = (qm.group(3) + " " + " ".join(ln.strip() for ln in above[qi + 1:])).strip()
+        # a multi-select question draws boxes; the write-in's typed text joins its line
+        touched = any(t.startswith("[x]") for _, t in opts) or any("Your answer:" in t for _, t in opts)
+        opts = [(n, CHECKBOX_RE.sub("", t)) for n, t in opts]
         labels = [(n, t) for n, t in opts if not t.lower().startswith("write-in")]
         d = {"kind": "choice", "step": f"{qm.group(1)}/{qm.group(2)}", "question": qtext,
-             "options": [t for _, t in labels], "keys": {t: n for n, t in labels}}
+             "options": [t for _, t in labels], "keys": {t: n for n, t in labels}, "touched": touched}
         d["text"] = f"Question {d['step']}: {qtext} " + " / ".join(d["options"])
         d["key"] = digest_of(d["text"])
         return d

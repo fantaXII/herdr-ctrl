@@ -218,7 +218,8 @@ def test_start_continues_the_conversation_and_puts_it_before_the_flags(agyctx):
     assert start_agent(agyctx, m, rec["pane_id"], resume="ecdb7f94-161c-464f-9edf-17b610bc4fb0") is None
     call = [c for c in agyctx.h.calls if c[0] == "agent_start" and c[1] == "a2"][-1]
     assert call[4][:3] == ("--conversation=ecdb7f94-161c-464f-9edf-17b610bc4fb0", "--mode", "accept-edits")
-    assert call[4][3] == "--settings" and '"statusLine"' in call[4][4] and len(call[4]) == 5  # the statusLine wrapper (hctrl statusline)
+    assert call[4][3] == "--settings" and '"statusLine"' in call[4][4]  # the statusLine wrapper (hctrl statusline)
+    assert call[4][5:7] == ("--no-server", "--add-dir") and len(call[4]) == 8  # the tool hooks (agywork)
 
 
 def test_resume_id_needs_a_conversation_agy_knows(agyctx, tmp_path, monkeypatch):

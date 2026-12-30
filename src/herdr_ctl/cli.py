@@ -23,7 +23,7 @@ from .up import Ctx
 
 SUBCOMMANDS = {"init", "check", "up", "down", "status", "zoom", "run", "loop", "send", "wait", "stop",
                "resume", "ask", "role", "changes", "restart", "watch", "pending", "answer",
-               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_prompt-hook", "_ran-hook", "_hold-run", "_oc-prompt", "_oc-guard", "_oc-hook", "_agy-hook", "_agy-prompt", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
+               "_worker", "_perm-hook", "_safety-hook", "_orch-hook", "_prompt-hook", "_ran-hook", "_hold-run", "_oc-prompt", "_oc-guard", "_oc-hook", "_agy-hook", "_agy-prompt", "_agy-tool", "_oc2-bridge", "_sync-manifests", "ui", "shell-init", "update", "_update-check", "tab", "template", "auto", "task", "diff", "verdict", "hold"}
 
 
 class Fail(Exception):
@@ -1596,6 +1596,20 @@ def cmd_agy_prompt(args) -> int:
     return 0
 
 
+def cmd_agy_tool(args) -> int:
+    """The tool hooks of an agy work agent (agywork): always prints JSON; a failure never stops the turn."""
+    from . import agywork
+    from .project import Project
+    out: dict = {}
+    try:
+        ctx = load_ctx(args)
+        out = agywork.hook(ctx.project, args.agent, sys.stdin.read())
+    except Exception as e:  # noqa: BLE001
+        print(f"hctrl _agy-tool: {e}", file=sys.stderr)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def cmd_agy_hook(args) -> int:
     """agy unattended mode (agyresp): the common request on stdin, the same judgement as the claude hook (unattended.run_hook);
     prints the hook's JSON answer or nothing (= the person decides)."""
@@ -2321,6 +2335,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("agent")
     s = sub.add_parser("_agy-prompt")
     s.add_argument("agent")
+    s = sub.add_parser("_agy-tool")
+    s.add_argument("agent")
     s = sub.add_parser("_agy-hook")
     s.add_argument("agent")
     sub.add_parser("_oc2-bridge")
@@ -2335,7 +2351,7 @@ HANDLERS = {"init": cmd_init, "check": cmd_check, "up": cmd_up, "down": cmd_down
             "zoom": cmd_zoom, "run": cmd_run, "loop": cmd_loop, "send": cmd_send, "wait": cmd_wait, "stop": cmd_stop,
             "resume": cmd_resume, "ask": cmd_ask, "role": cmd_role, "changes": cmd_changes,
             "restart": cmd_restart, "watch": cmd_watch, "pending": cmd_pending, "answer": cmd_answer, "hold": cmd_hold,
-            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_prompt-hook": cmd_prompt_hook, "_ran-hook": cmd_ran_hook, "_hold-run": cmd_hold_run, "_oc-prompt": cmd_oc_prompt, "_oc-guard": cmd_oc_guard, "_agy-hook": cmd_agy_hook, "_agy-prompt": cmd_agy_prompt, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
+            "_worker": cmd_worker, "update": cmd_update, "_update-check": cmd_update_check, "_sync-manifests": cmd_sync_manifests, "_perm-hook": cmd_perm_hook, "_oc-hook": cmd_oc_hook, "_safety-hook": cmd_safety_hook, "_orch-hook": cmd_orch_hook, "_prompt-hook": cmd_prompt_hook, "_ran-hook": cmd_ran_hook, "_hold-run": cmd_hold_run, "_oc-prompt": cmd_oc_prompt, "_oc-guard": cmd_oc_guard, "_agy-hook": cmd_agy_hook, "_agy-tool": cmd_agy_tool, "_agy-prompt": cmd_agy_prompt, "_oc2-bridge": cmd_oc2_bridge, "ui": cmd_ui, "shell-init": cmd_shell_init,
             "tab": cmd_tab, "template": cmd_template, "auto": cmd_auto, "task": cmd_task, "diff": cmd_diff, "verdict": cmd_verdict}
 
 

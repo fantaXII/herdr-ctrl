@@ -45,6 +45,9 @@ def active(ctx, tab, member) -> bool:
         if member.type != "agent" or major not in (1, 2):
             return False
         return major == 2 or (ctx.state.data.get("applied") or {}).get(member.name, {}).get("oc", 0) >= WINDOW_ADAPTER
+    if member.kind == "agy":  # its screen is read by the watcher (agyresp), its hooks say what a dialog asks (agywork)
+        return (member.type == "agent" and ua.effective_mode(ctx, tab) == "off"  # unattended mode: as it was
+                and bool((ctx.state.data.get("applied") or {}).get(member.name, {}).get("agyw")))
     return member.kind == "claude"
 
 
@@ -582,7 +585,7 @@ def _scan_stuck(ctx, tab) -> list[str]:
     for m in tab.agents:
         mine = [q for q in ua.all_questions(ctx.project) if q["agent"] == m.name and q["kind"] != "text"]
         try:
-            blocked = agent_status(ctx.h, m.name) == "blocked"
+            blocked = agent_status(ctx.h, m.name) == "blocked" or (not on and m.kind == "agy" and _agy_waits(ctx, m.name))
         except HerdrError:
             if m.name in old:
                 now[m.name] = old[m.name]
@@ -646,6 +649,16 @@ def _skip_survey(ctx, name: str, pane: str) -> bool:
     except HerdrError:
         return False
     return True
+
+
+def _agy_waits(ctx, name: str) -> bool:
+    """herdr calls only agy's shell dialog `blocked`: its other dialogs and the trust screen are read from the screen."""
+    from . import agy
+    pane = (ctx.state.member(name) or {}).get("pane_id")
+    if not pane:
+        return False
+    screen = ctx.h.pane_read(pane, lines=60, source="visible")
+    return agy.parse_dialog(screen) is not None or agy.trust_prompt(screen)
 
 
 def notify(ctx) -> list[str]:

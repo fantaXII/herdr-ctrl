@@ -2,7 +2,8 @@
 
 상태: **구현함(v2.48.0, opencode orchestrator와 1.x 작업 agent는 v2.49.0, agy orchestrator는 v2.50.0)**. 실제 동작은 README의 "orchestrator 창에서 답하기"를 본다. 아래 §3~§6은 설계 때의 글이고, 다르게 만든 것은 다음과 같다.
 
-- 되는 범위는 claude·opencode(1.x·2.x)·agy orchestrator + claude·opencode(1.x·2.x) 작업 agent다. agy 작업 agent는 각 창에서 답한다(**다음 일**).
+- 되는 범위는 claude·opencode(1.x·2.x)·agy orchestrator + claude·opencode(1.x·2.x)·agy 작업 agent다(agy 작업 agent는 v2.51.0, 무인 모드가 꺼진 탭).
+- agy 작업 agent: 화면을 읽는 `agyresp`가 `run_hook`으로 요청을 만든다. 무엇을 묻는지는 화면이 아니라 `--add-dir` 훅(`hctrl _agy-tool`)이 적어 둔 호출 원문을 쓰되, 공백을 뺀 글이 화면의 창과 같은 호출이 하나뿐일 때만이다(agy의 `PostToolUse`는 거절된 호출에는 오지 않는다). 키를 넣기 직전에 창과 호출 id를 다시 본다. 훅이 없거나 죽으면 요청을 만들지 않고 그 창에서 기다린다고 알린다. 실측(agy 1.6.6): `accept-edits`는 작업 폴더 밖 파일 쓰기도 묻지 않아 hctrl 작업 agent에 파일 승인 창은 거의 뜨지 않는다. 거절 이유는 `No` 선택지에서 `tab`으로 여는 입력줄이며 agy에는 새 사용자 글로 들어간다. 복수 선택은 번호가 체크를 바꾸고 `enter`가 제출한다.
 - agy orchestrator는 `--add-dir`의 hook(`PreInvocation`·`PreToolUse`)이 `hctrl _agy-prompt`에 묻는다. 인정 조건: 훅과 agy 사이에는 hook 명령을 돌리는 셸만 있고 둘이 같은 세션(sid)일 것(모델 도구는 자기 터미널의 새 세션에서 돈다), agy가 orchestrator pane의 셸이 직접 띄운 foreground 프로세스이고 print 모드가 아닐 것, 대화 id가 statusline이 알려 준 지금 대화일 것, 글이 대화 기록의 아직 처리하지 않은 새 행일 것. 모델 도구가 띄운 agy와 밖의 `agy -p --conversation`은 이 조건에서 걸러진다. 한계: agy의 설문 팝업은 watcher가 그 모양만 알아보고 `0`으로 닫는다. agy는 시작 직후 입력을 버리므로 `up`은 표시 글자가 실제로 보일 때까지 기다렸다가 안내를 보낸다. 훅은 fail-open이라 훅이 죽으면 창구가 조용히 지나간다. agy 작업 agent가 다른 대화에 글을 넣는 명령은 막지 않는다(그 글은 창구와 허락에서 인정되지 않는다).
 - opencode orchestrator는 §4 표의 `hctrl answer` 방식이 아니라 TUI plugin을 쓴다. plugin이 Enter를 가로채 `hctrl _oc-prompt`에 묻고, 답이면 모델에 보내지 않는다. 목록은 watcher가 파일로 주고 plugin이 모델 호출 없이 보인다. id 없는 `1번`은 plugin이 "목록이 화면에 보인 뒤 다른 Enter가 없었다"고 알리고, orchestrator의 마지막 답에 번호 질문이 없음을 읽었을 때만 인정한다.
 - 한계(opencode orchestrator): 긴 붙여넣기는 입력창에 요약만 보여 답·허락으로 보지 않는다. 제출 키를 바꾸면 가져가지 못한다. herdr가 복원한 pane은 재시작 전까지 창구가 꺼진다.

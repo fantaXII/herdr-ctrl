@@ -903,7 +903,8 @@ claude·opencode·agy orchestrator 탭에서는 작업 agent의 질문과 승인
 | `1번` | 목록이 방금 보였고 요청이 하나일 때 |
 | `h0001 실행` / `h0001 버리기` / `보류` | 보류한 명령 처리, 목록 보기 |
 
-- **되는 범위**: claude·opencode(1.x·2.x)·agy orchestrator + claude·opencode(1.x·2.x) 작업 agent. agy 작업 agent는 각 창에서 답합니다. agent 창에서 직접 답하는 것은 어디서나 됩니다.
+- **되는 범위**: claude·opencode(1.x·2.x)·agy orchestrator + claude·opencode(1.x·2.x)·agy 작업 agent. agent 창에서 직접 답하는 것은 어디서나 됩니다.
+- **agy 작업 agent**: 무인 모드가 꺼져 있을 때 셸·파일 승인 창과 선택 질문이 올라옵니다(무인 모드의 agy 처리는 그대로입니다). agy 화면은 긴 명령을 줄 바꿈해 원문과 구별되지 않으므로, hctrl이 `--add-dir` 폴더의 hook(`PreToolUse`·`PostToolUse`)으로 원문을 받아 화면의 창과 맞을 때만 올립니다. 계속 허용하는 선택지는 내지 않습니다. 원문을 모두 보일 수 없는 긴 명령, 모르는 형태의 창, 폴더 신뢰 화면은 "그 창에서 답해 주세요"로 알립니다. 긴 파일 내용은 경로와 함께 내용이 보이지 않는다고 적습니다. 직접 입력(write-in) 답은 agy 창에서 하세요. 거절 이유를 넣지 못하면 거절만 전달하고 그렇다고 알립니다.
 - **opencode orchestrator**: hctrl이 TUI plugin을 함께 띄웁니다. 답 형식의 글은 Enter 때 plugin이 가져가 모델에 가지 않고, 목록과 결과는 모델 호출 없이 창에 보입니다. 2.x는 `cli.json`의 plugin을 함께 불러옵니다(시작할 때 읽으므로 바꾸면 재시작해야 반영됩니다). `cli.json`을 읽을 수 없거나 모르는 형태이거나, `OPENCODE_TUI_CONFIG`(1.x)·`OPENCODE_CLI_CONFIG_CONTENT`(2.x)를 직접 쓰고 있으면 창구를 켜지 않고 각 창에서 답합니다.
 - **opencode orchestrator의 한계**: 긴 붙여넣기(`[Pasted ~N lines]`)는 답으로도 push·배포 허락으로도 보지 않으니 짧게 쓰세요. 제출 키를 Enter가 아닌 것으로 바꾸면 답을 가져가지 못합니다. herdr가 pane을 복원하면 `hctrl restart <orchestrator>` 전까지 창구가 꺼집니다. `oh-my-openagent`처럼 TUI를 바꾸는 다른 plugin과의 조합은 확인하지 못했습니다. opencode 2.x의 push·배포 허락은 창에 직접 친 글만 근거로 씁니다.
 - **agy orchestrator**: hctrl이 agy를 `--no-server`로 띄우고 hook만 든 폴더를 `--add-dir`로 더합니다(전역 설정은 바꾸지 않습니다). 답은 모델 호출 없이 전달하고 결과를 `⚠` 줄로 보여 줍니다. 이 pane의 agy에서 직접 친 글만 받고, `agy -p --conversation`처럼 밖에서 넣은 글은 답으로도 push·배포 허락으로도 보지 않습니다. 창을 띄운 뒤 첫 글(시작 안내)이 전송돼야 창구가 켜집니다. agy의 설문 팝업(`How's the CLI experience…`)이 알림을 가로막으면 hctrl이 `0`(Skip)으로 닫습니다. orchestrator의 작업 폴더는 agy가 신뢰한 폴더여야 합니다(처음 보는 폴더는 agy가 묻습니다).
