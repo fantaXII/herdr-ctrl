@@ -707,6 +707,119 @@ def wait_agy_input(ctx: Ctx, m: Member, pane_id: str) -> bool:
     return False
 
 
+def oc_input_wait_s() -> float:
+    return float(os.environ.get("HC_OC_INPUT_WAIT_S", "60"))  # measured under load: 1.x draws its TUI tens of seconds late
+
+
+def _oc_screen(h, pane_id: str) -> str:
+    try:
+        return h.pane_read(pane_id, lines=80, source="visible", ansi=True)
+    except HerdrError:
+        return ""
+
+
+OC_CLEAN_READS = 4  # the box must stay empty this many looks (~2 s): a mark sent late may still arrive
+OC_CLEAN_LOOKS = 30  # bound of the clean-up (~15 s)
+
+
+def oc_only_marks(h, pane_id: str) -> bool:
+    """opencode's input box holds nothing but hctrl's input mark."""
+    from . import orchresume
+    held = "".join(orchresume.opencode_box(_oc_screen(h, pane_id)).split())
+    return bool(held) and set(held) <= {AGY_PROBE[0]}
+
+
+def wait_oc_input(ctx: Ctx, m: Member, pane_id: str, seen: list | None = None) -> bool:
+    """opencode reads no key for a while after it looks ready (a prompt sent then is lost, or only its Enter is). Type a
+    mark until it shows in the input box, then take it back (bounded; then send as before). A mark is typed only into a
+    drawn, empty box of an idle agent, so no approval, question or login screen gets a key, and nothing of a person's text
+    is erased. True when the box is not clean (a person's text, or a mark that could not be taken back): nothing may
+    be typed then. `seen` gets an entry when the mark showed: only then is it known that keys are read."""
+    from . import orchresume
+    from .herdr import READY_STATES, agent_status
+    mark = AGY_PROBE[0]
+    end = time.time() + oc_input_wait_s()
+    typed = False
+
+    def erase(n: int) -> None:
+        try:
+            ctx.h.pane_send_keys(pane_id, *["backspace"] * n)
+        except HerdrError:
+            pass
+        time.sleep(0.5)
+
+    while time.time() < end:
+        screen = _oc_screen(ctx.h, pane_id)
+        held = "".join(orchresume.opencode_box(screen).split())
+        if held and set(held) <= {mark}:
+            if typed and seen is not None:
+                seen.append(True)
+            break  # the mark shows: keys are read
+        if held:  # a person's text. Marks of ours behind it are taken back; one they typed past stays (never guessed at)
+            trailing = len(held) - len(held.rstrip(mark))
+            if typed and trailing:
+                erase(trailing)
+            return True
+        status = agent_status(ctx.h, m.name)
+        if status in ("working", "blocked"):  # it has started, or a dialog is up: nothing to wait for and no key
+            break
+        if orchresume.opencode_box_shown(screen) and status in READY_STATES:
+            try:
+                ctx.h.pane_send_text(pane_id, AGY_PROBE)
+            except HerdrError:
+                break
+            typed = True
+        time.sleep(0.5)
+    if not typed:
+        return False
+    clean = 0
+    for _ in range(OC_CLEAN_LOOKS):  # a backspace may be dropped and the screen may be late
+        held = "".join(orchresume.opencode_box(_oc_screen(ctx.h, pane_id)).split())
+        if not held:
+            clean += 1
+            if clean >= OC_CLEAN_READS:
+                return False
+            time.sleep(0.5)
+        elif set(held) <= {mark}:
+            clean = 0
+            erase(len(held))
+        else:  # a person started typing
+            trailing = len(held) - len(held.rstrip(mark))
+            if trailing:
+                erase(trailing)
+            return True
+    return oc_only_marks(ctx.h, pane_id)
+
+
+_OC_PASTED_RE = re.compile(r"\[Pasted~(\d+)lines?\]")
+
+
+def oc_box_holds_only(screen: str, text: str) -> bool:
+    """opencode's input box holds what hctrl just typed and nothing else: the whole text (or a long end of it), or the
+    fold of a paste with exactly as many lines."""
+    from . import orchresume
+    held = "".join(orchresume.opencode_box(screen).split())
+    fold = _OC_PASTED_RE.fullmatch(held)
+    if fold:
+        return int(fold.group(1)) == len(text.strip().split("\n"))
+    sent = "".join(text.split())
+    return bool(held) and (held == sent or (len(held) >= 24 and sent.endswith(held)))
+
+
+def press_if_unsent_oc(ctx: Ctx, m: Member, pane_id: str, text: str) -> bool:
+    """opencode: the text just typed still sits in the input box (only its Enter was eaten): press Enter, never type it
+    again. Only for an idle agent whose box holds exactly that text. True when pressed."""
+    from .herdr import READY_STATES, agent_status
+    if m.kind != "opencode" or not oc_box_holds_only(_oc_screen(ctx.h, pane_id), text) \
+            or agent_status(ctx.h, m.name) not in READY_STATES:
+        return False
+    try:
+        ctx.h.pane_send_keys(pane_id, "Enter")
+    except HerdrError:
+        return False
+    return True
+
+
 def dismiss_agy_notice(ctx: Ctx, m: Member, pane_id: str) -> None:
     """agy draws a dismissable notice over its first screen ("Auto is now the default agent mode … esc to dismiss"): send
     Escape (up to 3 times) until it is gone, so the first prompt is not taken by it."""
@@ -729,6 +842,11 @@ def resend_enter_if_unsent(ctx: Ctx, m: Member, pane_id: str, text: str = "", dr
 
     An orchestrator's Enter sends what is there as the user's own words unless it starts with "[hctrl]": a prompt whose
     beginning was lost is erased and sent once more instead."""
+    if m.kind == "opencode":
+        time.sleep(submit_check_s())
+        if not draft:
+            press_if_unsent_oc(ctx, m, pane_id, text)
+        return
     if m.kind != "agy":
         return
     from . import agy
@@ -906,6 +1024,7 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
         ctx.state["attention"][m.name] = reason
         ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
         return reason
+    untold = None
     # claude has its brief in the system prompt (args), an armed opencode through OPENCODE_CONFIG
     # (without the handoff: that one is told once); the rest get it as a first prompt.
     # A continued conversation already has both. "[hctrl]": not counted as the user's instruction.
@@ -930,8 +1049,15 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
             ctx.state["applied"][m.name] = fingerprint(ctx.project, m)
             return reason
         draft = wait_agy_input(ctx, m, pane_id)
+        if m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ:
+            draft = wait_oc_input(ctx, m, pane_id)
         dismiss_agy_notice(ctx, m, pane_id)
         try:
+            if draft and m.kind == "opencode":  # never added to what is in the box
+                if not prompt_brief_target:
+                    untold = (f"입력창에 보내지 않은 글이 있어 인수인계 안내를 보내지 않았습니다. 창에서 그 글을 지우고 "
+                              f"'{handoff} 를 먼저 읽고 이어서 작업하세요'라고 입력하세요")
+                raise HerdrError("draft", "the input box holds unsent text")  # a pending brief is delivered later
             h.agent_prompt(m.name, prompt, wait=False)
             resend_enter_if_unsent(ctx, m, pane_id, prompt, draft)
         except HerdrError:
@@ -950,7 +1076,9 @@ def start_agent(ctx: Ctx, m: Member, pane_id: str, handoff: Path | None = None,
     if not model:  # started with the configured model: no fallback is in force any more
         from . import fallback
         fallback.clear(ctx.project, m.name)
-    return None
+    if untold:  # nothing delivers this one later (the brief is armed, only the handoff note was to be typed): say so
+        ctx.state["attention"][m.name] = untold
+    return untold
 
 
 FOREIGN_TUI = ("창에서 손으로 띄운 opencode가 hctrl의 대화가 아니라 역할·권한이 없어 이 agent로 쓰지 않습니다 "

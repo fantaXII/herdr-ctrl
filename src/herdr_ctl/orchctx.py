@@ -130,14 +130,20 @@ class CtxGuard:
         self.h.notify("hctrl: orchestrator 재시작", f"orchestrator '{o.name}'가 context 한도로 새 대화로 재시작됨")
         said.append(f"[hctrl watch] orchestrator '{o.name}'가 context 한도로 새 대화로 재시작됨 ({reason[:100]})")
         try:
-            wait_ready_grace(ctx, o.name)
+            unclean = wait_ready_grace(ctx, o.name)
             explicit.carry_in(ctx, tab, o.name, carried)
             pb = pending_brief_path(ctx, o.name)
             waiting = review.pending_reviews(self.project, tab.name)
             prompt = ctxlimit.orch_prompt(texts, ctxlimit.work_files(self.project, tab.name), ctxlimit.job_lines(self.project, o.name),
                                           ctxlimit.question_lines(self.project, tab.name), ctxlimit.git_status_lines(self.project.root), brief=pb,
                                           reviews=[line for _, line in waiting])
+            if unclean:
+                raise RuntimeError("입력창에 보내지 않은 글이 있어 넣지 않았습니다. 창에서 지우고 지시하세요")
             self.h.agent_prompt(o.name, prompt, wait=False)
+            pane = (ctx.state.member(o.name) or {}).get("pane_id")
+            if o.kind == "opencode" and pane:  # just started: its Enter may have been eaten
+                from .up import resend_enter_if_unsent
+                resend_enter_if_unsent(ctx, o, pane, prompt)
             for rid, _ in waiting:
                 review.mark_run_told(self.project, rid)
             if pb:

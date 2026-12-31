@@ -33,6 +33,7 @@ READY_GRACE_S = 8.0  # a freshly started TUI agent may report idle before it acc
 # opencode (with plugins/MCP servers) drops every key for ~10-12 s after herdr's `agent start` returns
 # (measured on opencode 1.19 / herdr 0.9.5): interactive_ready is true long before input is read
 READY_GRACE_BY_KIND = {"opencode": 15.0}
+OC_RESENDS = 2  # a prompt a starting opencode dropped is typed again at most this often
 SETTLE_S = 3.0  # claude can flash idle/done between thinking and a tool call (seen live)
 ORCH_IDLE_S = 60.0  # an orchestrator resting this long while its review waits is told (again)
 
@@ -71,16 +72,27 @@ def _since(step: dict) -> float:
     return max(float(step.get("sent_at") or 0) - 5, float(step.get("llm_floor") or 0))
 
 
-def wait_ready_grace(ctx, name: str) -> None:
-    """Sleep out what is left of `name`'s ready grace after hctrl started it."""
-    started = (ctx.state.member(name) or {}).get("started_at")
-    if started:
-        m = ctx.cfg.member(name)
-        if m and m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ and wait_plugin_ready(ctx, m, started):
-            return
+OC_FRESH_S = 120.0  # an opencode this young may not read keys yet: ask its input box before sending
+
+
+def wait_ready_grace(ctx, name: str) -> bool:
+    """Sleep out what is left of `name`'s ready grace after hctrl started it. A freshly started opencode is then asked
+    whether it reads keys (up.wait_oc_input); an older one is not, so its sends are as fast as before.
+    True when its input box is not clean: nothing may be typed then."""
+    rec = ctx.state.member(name) or {}
+    started = rec.get("started_at")
+    if not started:
+        return False
+    m = ctx.cfg.member(name)
+    oc = m is not None and m.kind == "opencode" and "HC_READY_GRACE_S" not in os.environ
+    if not (oc and wait_plugin_ready(ctx, m, started)):
         wait_s = ready_grace_s(m.kind if m else None) - (time.time() - started)
         if wait_s > 0:
             time.sleep(wait_s)
+    if oc and rec.get("pane_id") and time.time() - started < OC_FRESH_S:
+        from .up import wait_oc_input
+        return wait_oc_input(ctx, m, rec["pane_id"])
+    return False
 
 
 def _probe_line(text: str) -> str | None:
@@ -785,7 +797,23 @@ class Runner:
             screen = self.h.pane_read(rec["pane_id"], lines=200, source="visible")
         except HerdrError:
             return False
-        return probe not in screen and "[Pasted text" not in screen  # claude folds long pastes
+        return probe not in screen and "[Pasted text" not in screen and "[Pasted ~" not in screen  # claude's, opencode's folds
+
+    def _may_resend(self, name: str, text: str, resent: bool, drops: int) -> bool:
+        """The prompt never reached the agent (see _dropped) and may be typed again: once, or for an opencode (still
+        starting) up to OC_RESENDS times, each after its input box showed that it reads keys and holds nothing. A screen
+        without that box (1.x not drawn yet) tells nothing: typed keys may still be waiting, so nothing is typed again."""
+        m = self.ctx.cfg.member(name)
+        if m is None or m.kind != "opencode":
+            return not resent and self._dropped(name, text)
+        if drops >= OC_RESENDS or not self._dropped(name, text):
+            return False
+        pane = (self.ctx.state.member(name) or {}).get("pane_id")
+        if not pane or "HC_READY_GRACE_S" in os.environ:
+            return drops == 0 and not resent
+        from .up import wait_oc_input
+        seen: list = []
+        return not wait_oc_input(self.ctx, m, pane, seen) and bool(seen) and self._dropped(name, text)
 
     def _llm_blocked(self, step: dict, name: str, since: float | None = None):
         """('auth'|'retry', reason) when the opencode agent `name` is `blocked` only because of an LLM error: herdr
@@ -837,7 +865,12 @@ class Runner:
         if ready_only and self._status(name) not in READY_STATES:
             return None  # a dialog is no input box: herdr refuses the prompt and the approval wait takes over
         self.no_retry = True
-        msg = f"agent '{name}'의 입력창에 보내지 않은 글이 있어 지시를 보내지 않았습니다. 창에서 보내거나 지우세요"
+        from .up import oc_only_marks
+        if m and m.kind == "opencode" and oc_only_marks(self.h, self.ctx.state.member(name)["pane_id"]):
+            msg = (f"agent '{name}'의 입력창에 hctrl의 입력 확인 표시(~~)가 남아 있어 지시를 보내지 않았습니다. "
+                   "창에서 지우세요")
+        else:
+            msg = f"agent '{name}'의 입력창에 보내지 않은 글이 있어 지시를 보내지 않았습니다. 창에서 보내거나 지우세요"
         if not self._answering:  # an answer is delivered by a plain `resume`; --resend would send the instruction instead
             msg += f". 그 뒤 hctrl resume {self.rec['id']} --resend"
         return "failed", msg
@@ -880,7 +913,7 @@ class Runner:
         return (res.get("agent") or {}).get("agent_status") == "blocked", None
 
     def _prompt(self, name: str, text: str, out: Path, timeout_ms: int, resent: bool = False, step: dict | None = None,
-                llm_since: float | None = None, typed: bool = False):
+                llm_since: float | None = None, typed: bool = False, drops: int = 0):
         """Send one prompt and wait for the turn. Returns (blocked, None) or (False, final result). `typed`: the agent is
         known to be stuck (see _stuck), so the text is typed into its window instead of `herdr agent prompt`, which
         refuses a `blocked` agent."""
@@ -918,9 +951,10 @@ class Runner:
                 st, err = self._after_stall(name, out, timeout_ms, text=text)
                 if st == "ok":
                     return False, None  # the turn did run: verify the result normally
-                if st == "failed" and not self._stall_turned and not resent and self._dropped(name, text):
+                if st == "failed" and not self._stall_turned and self._may_resend(name, text, resent, drops):
                     self.no_retry = False
-                    return self._prompt(name, text, out, timeout_ms, resent=True, step=step, llm_since=llm_since)
+                    return self._prompt(name, text, out, timeout_ms, resent=True, step=step, llm_since=llm_since,
+                                        drops=drops + 1)
                 return (True, None) if st == "blocked" else (False, (st, err))
             self.no_retry = True  # delivery state unknown: never re-send automatically
             if e.code in PROMPT_NOT_DELIVERED:
@@ -1777,6 +1811,15 @@ class Runner:
             time.sleep(1)
             st = agent_status(self.h, name)
         m = self.ctx.cfg.member(name)
+        if st in READY_STATES and text and m is not None and m.kind == "opencode" and not self._ready(out):
+            from .up import press_if_unsent_oc
+            pane = (self.ctx.state.member(name) or {}).get("pane_id")
+            if pane and press_if_unsent_oc(self.ctx, m, pane, text):  # once: only its Enter was eaten
+                end = min(time.time() + stall_arrived_s(), time.time() + timeout_ms / 1000.0)
+                while st in READY_STATES and time.time() < end and not self._ready(out):
+                    self._check_stop()
+                    time.sleep(1)
+                    st = agent_status(self.h, name)
         if st in READY_STATES and text and m is not None and m.kind == "opencode" and not self._ready(out) \
                 and not self._dropped(name, text):
             end = min(time.time() + stall_arrived_s(), time.time() + timeout_ms / 1000.0)

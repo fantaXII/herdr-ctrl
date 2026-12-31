@@ -296,6 +296,12 @@ def opencode_box(screen: str) -> str:
     return "" if not joined or _oc_is_placeholder(joined) else joined
 
 
+def opencode_box_shown(screen: str) -> bool:
+    """opencode's input box is drawn on this screen (empty or not): no dialog or loading screen is in its place."""
+    lines = [ESCAPE_RE.sub("", ln).replace("\r", "") for ln in screen.splitlines()]
+    return any(_OC_BOTTOM_RE.match(ln) or _OC_STATUS_RE.match(ln) for ln in lines)
+
+
 def input_has_text(kind: str, screen: str) -> bool:
     """True when the TUI's input box holds text the user typed and did not send (a resume typed now would be appended to
     it and sent along). False for an empty box and whenever the box cannot be found: then nothing is assumed."""
