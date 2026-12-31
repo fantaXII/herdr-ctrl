@@ -379,6 +379,8 @@ class Herdr:
 
     def agent_prompt(self, target: str, text: str, wait: bool = True,
                      timeout_ms: int | None = None) -> dict:
+        from .draft import remember_sent  # here: draft imports this module
+        remember_sent(self.session, text)
         args = ["agent", "prompt", target, text]
         if wait:
             args.append("--wait")

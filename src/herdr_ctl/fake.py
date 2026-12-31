@@ -306,6 +306,8 @@ class FakeHerdr:
             self.drop_prompts = dict(self.drop_prompts, **{a.name: self.drop_prompts[a.name] - 1})
             self.calls.append(("agent_prompt_dropped", a.name, text))
             raise HerdrError("agent_prompt_stalled", "no observed working state")
+        from .draft import remember_sent
+        remember_sent(self.session, text)
         a.prompts.append(text)
         self._pane(a.pane_id).output += text + "\n"  # a delivered prompt shows on screen
         self.calls.append(("agent_prompt", a.name, text))

@@ -11,6 +11,7 @@ from herdr_ctl.watch import notify_role, restart
 BORDER = "─" * 30
 EMPTY = f"{BORDER}\n❯ \n{BORDER}\n"
 DRAFT = f"{BORDER}\n❯ 멈춘 지시\n{BORDER}\n"
+FOLDED = f"{BORDER}\n❯ [Pasted text #1 +3 lines]\n{BORDER}\n"  # cannot be read whole: left alone and refused
 ORCH = "x-orch"
 
 
@@ -99,7 +100,7 @@ def test_a_claude_pane_is_read_with_its_attributes(live):  # noqa: F811
 
 def test_a_handoff_is_not_asked_over_a_draft(live):  # noqa: F811
     old = live.h.agents["x1"]
-    show(live, "x1", DRAFT)
+    show(live, "x1", FOLDED)
     with pytest.raises(RuntimeError, match="인수인계를 요청하지 않았습니다"):
         restart(live, "x1", handoff=True, resume=False)
     assert live.h.agents["x1"] is old and not any("인수인계" in p for p in prompts(live, "x1"))
@@ -141,11 +142,11 @@ def test_a_draft_that_is_sent_a_moment_later_does_not_stop_the_handoff(live, mon
 def test_a_draft_that_stays_still_refuses_the_handoff_and_stays(live, monkeypatch):  # noqa: F811
     from herdr_ctl.watch import collect_handoff
     _quick_recheck(monkeypatch)
-    show(live, "x1", DRAFT)
+    show(live, "x1", FOLDED)
     before = prompts(live, "x1")
     with pytest.raises(RuntimeError, match="보내지 않은 글이 있어 인수인계를 요청하지 않았습니다"):
         collect_handoff(live, "x1", timeout_s=10)
-    assert prompts(live, "x1") == before and live.h._pane(live.h.agents["x1"].pane_id).output == DRAFT
+    assert prompts(live, "x1") == before and live.h._pane(live.h.agents["x1"].pane_id).output == FOLDED
     assert not any(c[0] == "pane_send_text" for c in live.h.calls)
 
 
@@ -213,7 +214,7 @@ def test_a_new_draft_appearing_while_the_agent_works_refuses_the_handoff(live, m
         return real(pane, **k)
 
     def agent_wait(target, until=None, timeout_ms=None):
-        show(live, "x1", DRAFT)  # the user typed something new while the turn ran
+        show(live, "x1", FOLDED)  # the user typed something new while the turn ran
         return {"agent": {"agent_status": "idle"}}
     live.h.pane_read = pane_read
     live.h.agent_wait = agent_wait

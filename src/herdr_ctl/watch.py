@@ -17,7 +17,7 @@ from typing import Callable
 import yaml
 
 from .config import check_file, format_issues
-from . import agyresp, llmwait, orchresume
+from . import agyresp, draft, llmwait, orchresume
 from . import progress as progress_mod
 from .herdr import PROMPT_NOT_DELIVERED, READY_STATES, HerdrError, agent_status
 from .state import LockBusy, State, acquire, digest, lock_holder, read_json, release, write_json
@@ -219,43 +219,89 @@ DRAFT_RECHECK_STEP_S = 0.5
 
 
 def _clear_of_draft(ctx: Ctx, name: str, kind: str | None, timeout_s: float,
-                    recheck_s: float | None = None) -> None:
-    """Refuse (RuntimeError) while text sits unsent in `name`'s input box: a handoff request typed there would be sent
-    together with it. Text that is only just being sent (hctrl's own notice, a turn about to start) goes within moments,
-    so the box is looked at again for `recheck_s` first; once it is gone, wait for the agent's turn to end. Never types or
-    deletes anything."""
+                    recheck_s: float | None = None) -> draft.Draft | None:
+    """A handoff request typed into a box with unsent text would be sent together with it. Text that is only just being
+    sent (hctrl's own notice, a turn about to start) goes within moments, so the box is looked at again for `recheck_s`
+    first; once it is gone, wait for the agent's turn to end. Text that stays is saved to a file, the box is emptied and
+    the text returned, to be typed back later (draft.py). RuntimeError, with nothing deleted, when that cannot be done
+    for certain."""
     pane = (ctx.state.member(name) or {}).get("pane_id")
+    kind = kind or "claude"
 
-    def refuse():
-        raise RuntimeError(f"'{name}' 입력창에 보내지 않은 글이 있어 인수인계를 요청하지 않았습니다. 보내거나 지운 뒤 다시 하거나 "
-                           f"hctrl restart {name} --no-handoff (글은 지워집니다)")
-    if not orchresume.draft_in_pane(ctx.h, pane, kind):
-        return
+    def refuse(why: str):
+        raise RuntimeError(f"'{name}' 입력창에 보내지 않은 글이 있어 인수인계를 요청하지 않았습니다: {why}. 보내거나 지운 뒤 다시 하거나 "
+                           f"hctrl restart {name} --no-handoff (보이는 글을 저장하고 입력창은 지워집니다)")
+
+    def busy() -> bool:
+        if orchresume.draft_in_pane(ctx.h, pane, kind):
+            return True
+        found, d = draft.inspect(ctx.h, pane, kind)
+        return not found and d is not None and bool(d.why)  # taller than the screen
+
+    def wait_turn():
+        st = agent_status(ctx.h, name)
+        if st is not None and st not in READY_STATES:  # the sent text started a turn: let it end first
+            if st != "blocked":
+                res = ctx.h.agent_wait(name, timeout_ms=int(timeout_s * 1000))
+                st = (res.get("agent") or {}).get("agent_status")
+            if st == "blocked":
+                raise RuntimeError(f"'{name}'가 승인 대기 중이라 인수인계를 요청하지 않았습니다. 화면에서 먼저 처리하세요")
+
+    if not busy():
+        return None
     wait = DRAFT_RECHECK_S if recheck_s is None else recheck_s
     for _ in range(max(1, math.ceil(wait / DRAFT_RECHECK_STEP_S))):
         _sleep(DRAFT_RECHECK_STEP_S)
-        if not orchresume.draft_in_pane(ctx.h, pane, kind):
+        if not busy():
             break
-    else:
-        refuse()
-    st = agent_status(ctx.h, name)
-    if st is not None and st not in READY_STATES:  # the sent text started a turn: let it end first
-        if st == "blocked":
-            raise RuntimeError(f"'{name}'가 승인 대기 중이라 인수인계를 요청하지 않았습니다. 화면에서 먼저 처리하세요")
-        res = ctx.h.agent_wait(name, timeout_ms=int(timeout_s * 1000))
-        if ((res.get("agent") or {}).get("agent_status")) == "blocked":
-            raise RuntimeError(f"'{name}'가 승인 대기 중이라 인수인계를 요청하지 않았습니다. 화면에서 먼저 처리하세요")
-        if orchresume.draft_in_pane(ctx.h, pane, kind):
-            refuse()
+    wait_turn()
+    if not busy():
+        return None
+    _, d = draft.inspect(ctx.h, pane, kind)
+    if kind not in draft.CLEARABLE:
+        refuse(f"{kind}의 입력창은 안전하게 비울 방법이 없습니다")
+    if d is None:
+        refuse("입력창의 글을 읽지 못했습니다")
+    if d.why:
+        refuse(d.why)
+    if d.text and not draft.only_marks(d):
+        try:
+            draft.save(ctx.project, name, d)
+        except OSError as e:
+            refuse(f"글을 저장하지 못했습니다 ({e})")
+    _, now = draft.inspect(ctx.h, pane, kind)  # right before the key: still the text that was saved?
+    if now is None or now.why or draft.compact(now.text) != draft.compact(d.text):
+        refuse("읽는 사이에 글이 바뀌었습니다")
+    if not draft.clear(ctx.h, pane, kind):
+        refuse("입력창이 비워지지 않았습니다" + (f" (저장한 글: {d.path})" if d.path else ""))
+    return d if d.path else None
 
 
-def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800) -> Path:
+def collect_handoff(ctx: Ctx, name: str, timeout_s: float = 1800, keep: list | None = None) -> Path:
     """Ask live agent `name` (idle) to write its handoff file and wait for it. Raises HandoffMissing
-    (or RuntimeError) when no file came."""
+    (or RuntimeError) when no file came. Unsent text in its box is taken out for the request and typed back
+    afterwards; with `keep`, it is appended there instead (the caller types it back, into the restarted agent)."""
+    m = ctx.cfg.member(name)
+    pane = (ctx.state.member(name) or {}).get("pane_id")
+    taken = _clear_of_draft(ctx, name, m.kind if m else None, timeout_s)
+    try:
+        hp = _ask_handoff(ctx, name, timeout_s)
+    except BaseException as e:
+        if taken is not None:
+            note = draft.put_back(ctx, name, pane, taken)
+            e.args = (f"{e.args[0] if e.args else e} — {note}", *e.args[1:])
+        raise
+    if taken is not None:
+        if keep is None:
+            draft.put_back(ctx, name, pane, taken)
+        else:
+            keep.append(taken)
+    return hp
+
+
+def _ask_handoff(ctx: Ctx, name: str, timeout_s: float) -> Path:
     hp = (ctx.project.handoff_dir / f"{name}.md").resolve()
     ctx.project.handoff_dir.mkdir(parents=True, exist_ok=True)
-    m = ctx.cfg.member(name)
-    _clear_of_draft(ctx, name, m.kind if m else None, timeout_s)
     # an earlier handoff of this agent: it may answer "already written, nothing changed"
     previous = hp.read_text() if hp.exists() else ""
     hp.unlink(missing_ok=True)
@@ -327,7 +373,7 @@ def _nothing_open(ctx: Ctx, m) -> bool:
 
 def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True,
             timeout_s: float = 1800, resume: bool = False, tell: bool = True, lock_owner: str | None = None,
-            model: str | None = None, notices: list[str] | None = None) -> str:
+            model: str | None = None, notices: list[str] | None = None, keep_draft: bool = True) -> str:
     """Stop agent `name` and start it again in the same pane with the current config.
     resume: continue the same conversation (reloads skills/MCP/settings, keeps the context); when the
     agent's CLI cannot, falls back to a handoff (or a fresh start with handoff=False).
@@ -336,7 +382,9 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
     lock_owner: the caller (a run's step, runner.py) already holds the agent's lock under this owner and keeps it: restart
     neither takes nor drops the lock then (dropping and retaking it would let another run in between).
     model: continue the conversation on this model instead of the configured one (resume only: refused before anything is
-    stopped when there is no conversation to continue)."""
+    stopped when there is no conversation to continue).
+    keep_draft: unsent text in the input box is saved and typed back into the restarted agent, without Enter (not for a
+    run's step, which sends its prompt next: the file is only named)."""
     m = ctx.cfg.member(name)
     if m is None or not m.is_agent:
         raise KeyError(f"'{name}'는 설정된 agent가 아닙니다")
@@ -390,63 +438,89 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         if rid:
             update_sessions(ctx.project, lambda rec: rec.update({name: {"agent": m.kind, "id": rid, "at": time.time()}}))
         handoff_path = None
+        held: list = []  # unsent text taken from the box, to type back
+        newer = None  # typed while the handoff ran
         hp = (ctx.project.handoff_dir / f"{name}.md").resolve()
         # a hand-started agent with no conversation yet has nothing to hand off
         if handoff and st is not None and not rid and not (adopted and sess is None):
             if stuck:
                 raise RuntimeError(f"'{name}'가 blocked로 멈춰 있어 인수인계를 요청할 수 없습니다. 인수인계 없이 새로 시작: "
                                    f"hctrl restart {name} --no-handoff")
-            handoff_path = collect_handoff(ctx, name, timeout_s)
+            handoff_path = collect_handoff(ctx, name, timeout_s, keep=held)
         elif handoff and st is None and hp.exists() and hp.read_text().strip() \
                 and hp.stat().st_mtime > float(rec.get("started_at") or 0):
             handoff_path = hp  # an earlier attempt got the handoff written, then failed to start
-        if st is not None:
-            from .runner import wait_ready_grace
-            wait_ready_grace(ctx, name)  # just started: /exit and ctrl+c would be dropped
-            _stop_agent(ctx, name, pane, typed=stuck, kind=m.kind)
-        elif not ctx.h.pane_shell_idle(pane):
-            _stop_stray_agent(ctx, pane)  # an agent CLI herdr lost track of (or started by hand)
-        if not ctx.h.pane_shell_idle(pane):
-            names = _foreground(ctx, pane)
-            running = ", ".join(names) or "다른 프로그램"
-            from .herdr import AGENT_KINDS
-            cli = next((n for n in names if n in AGENT_KINDS), None)
-            what = (f"{cli} 종료 훅 실행 중일 수 있습니다: {running}" if cli and _exit_hooks(ctx, pane)
-                    else f"{running} 실행 중")
-            raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
-                               "창에서 직접 종료한 뒤 다시 반영하세요")
-        _wait_agent_gone(ctx, name, pane)
-        if not rid:
-            update_sessions(ctx.project, lambda rec: rec.pop(name, None))
-        other = {"model": model} if model else {}
-        why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
-        if why and why.startswith("시작 실패"):  # one more try: herdr may still be settling the pane
-            _sleep(2.0)
-            if ctx.h.pane_shell_idle(pane):
-                _wait_agent_gone(ctx, name, pane)
-                why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
-        if why is None and not _started_alive(ctx, name, pane):
-            if rid and ctx.h.pane_shell_idle(pane):
-                # the conversation could not be continued (e.g. past the context limit): a new one
-                _wait_agent_gone(ctx, name, pane)
+        try:
+            if st is not None:
+                from .runner import wait_ready_grace
+                wait_ready_grace(ctx, name)  # just started: /exit and ctrl+c would be dropped
+                if keep_draft:
+                    found = _save_before_stop(ctx, name, pane, m.kind)  # ctrl+c below would wipe it
+                    if found is not None and held:
+                        newer = found
+                    elif found is not None:
+                        held.append(found)
+                _stop_agent(ctx, name, pane, typed=stuck, kind=m.kind)
+            elif not ctx.h.pane_shell_idle(pane):
+                _stop_stray_agent(ctx, pane)  # an agent CLI herdr lost track of (or started by hand)
+            if not ctx.h.pane_shell_idle(pane):
+                names = _foreground(ctx, pane)
+                running = ", ".join(names) or "다른 프로그램"
+                from .herdr import AGENT_KINDS
+                cli = next((n for n in names if n in AGENT_KINDS), None)
+                what = (f"{cli} 종료 훅 실행 중일 수 있습니다: {running}" if cli and _exit_hooks(ctx, pane)
+                        else f"{running} 실행 중")
+                raise RuntimeError(f"'{name}' 창이 쉘 프롬프트로 돌아오지 않았습니다 ({what}). "
+                                   "창에서 직접 종료한 뒤 다시 반영하세요")
+            _wait_agent_gone(ctx, name, pane)
+            if not rid:
                 update_sessions(ctx.project, lambda rec: rec.pop(name, None))
-                rid, resume_failed = None, True
-                why = start_agent(ctx, m, pane, handoff_path)
-                if why is None and not _started_alive(ctx, name, pane):
+            other = {"model": model} if model else {}
+            why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
+            if why and why.startswith("시작 실패"):  # one more try: herdr may still be settling the pane
+                _sleep(2.0)
+                if ctx.h.pane_shell_idle(pane):
+                    _wait_agent_gone(ctx, name, pane)
+                    why = start_agent(ctx, m, pane, handoff_path, resume=rid, **other)
+            if why is None and not _started_alive(ctx, name, pane):
+                if rid and ctx.h.pane_shell_idle(pane):
+                    # the conversation could not be continued (e.g. past the context limit): a new one
+                    _wait_agent_gone(ctx, name, pane)
+                    update_sessions(ctx.project, lambda rec: rec.pop(name, None))
+                    rid, resume_failed = None, True
+                    why = start_agent(ctx, m, pane, handoff_path)
+                    if why is None and not _started_alive(ctx, name, pane):
+                        why = "시작 실패: agent가 시작 직후 종료됐습니다"
+                else:
                     why = "시작 실패: agent가 시작 직후 종료됐습니다"
+            ctx.state.save()
+            if why and why.startswith("시작 실패"):
+                raise RuntimeError(f"'{name}' {why}. 창은 쉘 상태입니다. 다시 반영하면 "
+                                   + ("이미 써 둔 인수인계 파일로 " if handoff_path else "") + "시작합니다")
+        except BaseException as e:
+            if held:  # back into an agent that is still there, else say where it is
+                note = draft.put_back(ctx, name, pane, held[0]) if agent_status(ctx.h, name) is not None \
+                    else f"입력창의 글: {held[0].path}"
+                e.args = (f"{e.args[0] if e.args else e} — {note}", *e.args[1:])
+            raise
+        kept = None
+        if held:
+            if newer is not None:
+                kept = f"그 사이 새로 친 글이 있어 다시 넣지 않았습니다: {held[0].path}, {newer.path}"
+            elif why or lock_owner is not None:
+                kept = f"입력창의 글은 다시 넣지 않았습니다: {held[0].path}"
             else:
-                why = "시작 실패: agent가 시작 직후 종료됐습니다"
-        ctx.state.save()
-        if why and why.startswith("시작 실패"):
-            raise RuntimeError(f"'{name}' {why}. 창은 쉘 상태입니다. 다시 반영하면 "
-                               + ("이미 써 둔 인수인계 파일로 " if handoff_path else "") + "시작합니다")
+                kept = draft.put_back(ctx, name, pane, held[0])
+            if not held[0].restored or "다시 넣었습니다" not in kept:
+                ctx.h.notify("hctrl: 입력창의 글", f"{name}: {kept}")
     finally:
         if lock_owner is None:
             release(ctx.project, name, "restart")
     if tell or notices is not None:
         text = (f"[hctrl] '{name}'가 " + ("같은 대화로 다시 시작됐습니다 (설정·skill·MCP 다시 불러옴)."
                                           if rid else "새 설정으로 재시작됐습니다.") +
-                (f" 인수인계: {handoff_path}" if handoff_path else ""))
+                (f" 인수인계: {handoff_path}" if handoff_path else "") +
+                (f" {kept}" if kept and "다시 넣었습니다" not in kept else ""))
         if tell:
             _tell_orchestrator(ctx, m, text)
         else:
@@ -458,9 +532,26 @@ def restart(ctx: Ctx, name: str, handoff: bool = True, wait_working: bool = True
         how += " — 이어 갈 대화를 찾지 못해 " + ("인수인계로 새로 시작" if handoff_path else "새로 시작")
     if notice and not rid:
         how += f" — {notice}"
+    text_note = f" — {kept}" if kept else ""
     if why:
-        return f"{name}: 재시작했지만 확인 필요 — {why}"
-    return f"{name}: 재시작 완료{how}"
+        return f"{name}: 재시작했지만 확인 필요 — {why}{text_note}"
+    return f"{name}: 재시작 완료{how}{text_note}"
+
+
+def _save_before_stop(ctx: Ctx, name: str, pane: str, kind: str | None) -> draft.Draft | None:
+    """What is unsent in the box, saved, as far as it can be read; None when there is nothing to keep. A failing save
+    raises: nothing is to be wiped then."""
+    _, d = draft.inspect(ctx.h, pane, kind)
+    if (d is None or not (d.text or d.shell)) and orchresume.draft_in_pane(ctx.h, pane, kind) \
+            and not (kind != "opencode" and agent_status(ctx.h, name) == "blocked"):  # a dialog is no one's text
+        d = draft.visible(ctx.h, pane, kind)  # something is there that cannot be read for certain
+    if d is None or not d.text or draft.only_marks(d):
+        return None
+    try:
+        draft.save(ctx.project, name, d)
+    except OSError as e:
+        raise RuntimeError(f"'{name}' 입력창의 글을 저장하지 못해 재시작하지 않았습니다: {e}") from e
+    return d
 
 
 def _stop_agent(ctx: Ctx, name: str, pane: str, typed: bool = False, kind: str | None = None) -> None:

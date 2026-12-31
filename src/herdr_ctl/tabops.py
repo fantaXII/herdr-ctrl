@@ -443,7 +443,8 @@ def reopen(ctx: Ctx, name: str, resume: bool = True) -> list[str]:
     return reopen_report(ctx, name, resume).lines()
 
 
-def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True, tell: bool = True) -> list[str]:
+def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True, tell: bool = True,
+                keep_draft: bool = True) -> list[str]:
     """Restart every agent of a tab: work agents first, the orchestrator last."""
     from .state import LockBusy
     from .watch import _tell_orchestrator, busy_message, restart
@@ -455,16 +456,17 @@ def restart_tab(ctx: Ctx, name: str, resume: bool = True, handoff: bool = True, 
     notices: list[str] | None = [] if tell and orch_turn else None
     orch_failed = False
     out = []
+    wipe = {} if keep_draft else {"keep_draft": False}
     for m in order:
         if ctx.state.member(m.name) is None:
             out.append(f"{m.name}: 창 없음 (건너뜀)")
             continue
         try:
             if m is tab.orchestrator:
-                out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell))
+                out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell, **wipe))
             else:
                 out.append(restart(ctx, m.name, handoff=handoff, resume=resume, tell=tell and notices is None,
-                                   notices=notices))
+                                   notices=notices, **wipe))
         except LockBusy as e:
             orch_failed = orch_failed or m is tab.orchestrator
             out.append(f"{m.name}: ✘ {busy_message(e)}")
@@ -501,5 +503,6 @@ def reset_tab(ctx: Ctx, name: str, verbose: bool = True) -> list[str]:
         if st == "blocked" and not _nothing_open(ctx, m):
             raise TabOpError(f"'{m.name}'가 승인 대기 중이라 초기화하지 않습니다. 화면에서 먼저 처리하세요")
     out = clean(ctx, tab, verbose=verbose)
-    out += restart_tab(ctx, tab.name, resume=False, handoff=False, tell=False)
+    out += restart_tab(ctx, tab.name, resume=False, handoff=False, tell=False,
+                       keep_draft=False)  # a new topic: unsent text of the old one is not typed back
     return out

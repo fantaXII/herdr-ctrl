@@ -814,7 +814,7 @@ def test_a_work_agent_and_a_writable_orchestrator_still_hand_off(live_agy, monke
     from herdr_ctl.watch import restart
     got = []
 
-    def fake_collect(ctx, name, timeout_s):
+    def fake_collect(ctx, name, timeout_s, keep=None):
         got.append(name)
         p = ctx.project.handoff_dir / f"{name}.md"
         p.parent.mkdir(parents=True, exist_ok=True)

@@ -155,13 +155,35 @@ def _check_main_folder_quiet(ctx: Ctx, tab: TabCfg) -> None:
                               + ". 끝난 뒤 다시 반영하세요")
 
 
-def _handoffs(ctx: Ctx, tab: TabCfg, timeout_s: float) -> dict[str, str]:
-    from .watch import collect_handoff
+def _handoffs(ctx: Ctx, tab: TabCfg, timeout_s: float, drafts: dict) -> dict[str, str]:
+    """`drafts` gets name -> unsent text taken out of that agent's box (its window is closed by the move)."""
+    from .watch import _save_before_stop, collect_handoff
     out = {}
-    for m in [m for m in tab.agents] + ([tab.orchestrator] if tab.orchestrator else []):
-        if ctx.state.member(m.name) and agent_status(ctx.h, m.name) is not None:
-            out[m.name] = str(collect_handoff(ctx, m.name, timeout_s))
+    try:
+        for m in [m for m in tab.agents] + ([tab.orchestrator] if tab.orchestrator else []):
+            if ctx.state.member(m.name) and agent_status(ctx.h, m.name) is not None:
+                keep: list = []
+                out[m.name] = str(collect_handoff(ctx, m.name, timeout_s, keep=keep))
+                found = keep[0] if keep else _save_before_stop(ctx, m.name, ctx.state.member(m.name)["pane_id"], m.kind)
+                if found is not None:
+                    drafts[m.name] = found
+    except BaseException as e:  # nothing moves: give the text back
+        _give_back(ctx, drafts, e)
+        raise
     return out
+
+
+def _give_back(ctx: Ctx, drafts: dict, e: BaseException) -> None:
+    """The move stops with the windows still there: each agent gets its unsent text back; `e` says how that went."""
+    from . import draft
+    notes = []
+    for name, d in drafts.items():
+        note = f"{name}: " + draft.put_back(ctx, name, ctx.state.member(name)["pane_id"], d)
+        notes.append(note)
+        if not d.restored:
+            ctx.h.notify("hctrl: 입력창의 글", note)
+    if notes:
+        e.args = (f"{e.args[0] if e.args else e} — " + "; ".join(notes), *e.args[1:])
 
 
 # ------------------------------------------------------------------ checks before anything changes
@@ -232,6 +254,7 @@ def _finish(ctx: Ctx, tab: TabCfg, job: dict) -> list[str]:
         down(ctx, tab.name)
     rep = up(ctx, tab=tab.name, start_watch=False, handoffs={n: Path(p) for n, p in job["handoffs"].items()})
     out += rep.lines()
+    out += _type_back(ctx, job)
     if job["to"] == "to_main":
         wt = Path(job["wt"])
         if wt.is_dir():
@@ -253,6 +276,23 @@ def _finish(ctx: Ctx, tab: TabCfg, job: dict) -> list[str]:
             out.append(f"참고: git에 없는 파일은 프로젝트 폴더에 남았습니다: {_few(job['left'])}")
     ctx.state["relocating"].pop(tab.name, None)
     ctx.state.save()
+    return out
+
+
+def _type_back(ctx: Ctx, job: dict) -> list[str]:
+    """The unsent text of the closed windows, into the new ones (not sent); the file is named when that cannot be done."""
+    from . import draft
+    out = []
+    for name, (kind, path, why) in (job.pop("drafts", None) or {}).items():
+        try:
+            d = draft.Draft(kind, Path(path).read_text(encoding="utf-8"), why, path=Path(path))
+        except OSError:
+            out.append(f"{name}: 입력창의 글: {path}")
+            continue
+        note = draft.put_back(ctx, name, (ctx.state.member(name) or {}).get("pane_id"), d)
+        out.append(f"{name}: {note}")
+        if not d.restored:
+            ctx.h.notify("hctrl: 입력창의 글", f"{name}: {note}")
     return out
 
 
@@ -278,14 +318,20 @@ def relocate_tab(ctx: Ctx, name: str, timeout_s: float = 1800) -> list[str]:
             acquire(ctx.project, n, "relocate")
             held.append(n)
         if job is None:
-            hand = _handoffs(ctx, tab, timeout_s)  # still nothing changed if an agent cannot write one
+            drafts: dict = {}
+            hand = _handoffs(ctx, tab, timeout_s, drafts)  # still nothing changed if an agent cannot write one
             out = []
-            if how == "to_main":
-                pre = _preflight_to_main(ctx, tab)  # again: the handoff turns may have touched files
-                out.append(_merge(ctx.project.root, pre["branch"], pre["base"]))
-            job = {"to": how, "handoffs": hand, "wt": pre.get("wt"), "left": left}
-            ctx.state["relocating"][tab.name] = job
-            ctx.state.save()
+            try:  # until the job (with the texts) is recorded, a stop leaves the windows as they are
+                if how == "to_main":
+                    pre = _preflight_to_main(ctx, tab)  # again: the handoff turns may have touched files
+                    out.append(_merge(ctx.project.root, pre["branch"], pre["base"]))
+                job = {"to": how, "handoffs": hand, "wt": pre.get("wt"), "left": left,
+                       "drafts": {n: [d.kind, str(d.path), d.why] for n, d in drafts.items()}}
+                ctx.state["relocating"][tab.name] = job
+                ctx.state.save()
+            except BaseException as e:
+                _give_back(ctx, drafts, e)
+                raise
             return out + _finish(ctx, tab, job)
         return ["이전에 멈춘 옮기기를 이어서 진행합니다"] + _finish(ctx, tab, job)
     except LockBusy as e:

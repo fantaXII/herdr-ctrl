@@ -314,7 +314,7 @@ def input_has_text(kind: str, screen: str) -> bool:
     lines = screen.splitlines()
     if "\x1b" in screen:
         lines = without_dim(screen).splitlines()
-    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln)]
+    borders = [i for i, ln in enumerate(lines) if BORDER_RE.match(ln) and not ln[0].isspace()]  # a typed rule is indented
     if len(borders) < 2:
         return False
     box = " ".join(ln.strip() for ln in lines[borders[-2] + 1:borders[-1]]).lstrip("❯>").strip()  # `❯ Try "fix lint errors"` is the placeholder
