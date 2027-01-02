@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import threading
 import time
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from .selfcmd import PKG_PARENT, self_cmd
 from .state import file_lock, read_json, write_json
 
 VERSION = 1  # fingerprint of an agy work agent: one started without the hooks restarts once
-HOOK_TIMEOUT_S = 20
+HOOK_TIMEOUT_S = 20  # agy kills a hook after this
+DEADLINE_S = 15.0  # the judgement is over by then, with room to print the answer
 KEEP = 30  # a refused call gets no PostToolUse: old records leave by number
 WRITE_TOOLS = ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content")
 PATH_ARGS = ("Path", "TargetFile", "file_path", "AbsolutePath")
@@ -48,8 +50,13 @@ def launch_args(ctx, m) -> list[str]:
     return ["--no-server", "--add-dir", str(d)]  # as measured: the hooks run below this process
 
 
-def hook(project, name: str, payload: str) -> dict:
-    """Body of `hctrl _agy-tool <name>`: record the call; {} = no opinion about it."""
+def hook(ctx, name: str, payload: str, started: float | None = None) -> dict:
+    """Body of `hctrl _agy-tool <name>`: record the call, then judge it like claude's and opencode's calls are judged
+    (`safety`, `explicit.conclude`: a held or refused one is denied with what to do instead, and a held one goes on the
+    hold list). {} = no opinion: agy's own permission dialog, if any, stays as it is (measured: an "allow" does not skip
+    it). `started` (time.monotonic()) is when the process began: the whole hook keeps to DEADLINE_S of it, and a call
+    that is not judged by then is held, never let through."""
+    project = ctx.project
     data = json.loads(payload)
     call = data.get("toolCall")
     if not isinstance(call, dict) or not call.get("id"):
@@ -62,11 +69,52 @@ def hook(project, name: str, payload: str) -> dict:
         if data.get("hookEventName") == "PreToolUse":
             calls.append({"id": call["id"], "tool": tool, "args": args, "at": time.time()})
         write_json(path, calls[-KEEP:])
-    if data.get("hookEventName") == "PreToolUse" and tool in WRITE_TOOLS:
+    if data.get("hookEventName") != "PreToolUse":
+        return {}
+    if tool in WRITE_TOOLS:
         said = json.dumps(args, ensure_ascii=False)
         if str(state_home()) in said or str(project.secure_dir) in said:
             return {"decision": "deny", "reason": MSG_STATE}
-    return {}
+        what = _path_of(args)
+    elif tool == "run_command" and isinstance(args.get("CommandLine"), str):
+        what = args["CommandLine"]
+    else:
+        return {}
+    if not what:
+        return {}
+    message = _judge(ctx, name, data, tool in WRITE_TOOLS, what, started)
+    return {"decision": "deny", "reason": message} if message else {}
+
+
+def _judge(ctx, name: str, data: dict, is_file: bool, what: str, started: float | None) -> str | None:
+    """What to refuse the call with, None to let it go on."""
+    from . import explicit, safety
+    from .up import member_cwd
+    m = ctx.cfg.member(name)
+    tab = ctx.cfg.tab(m.tab)
+    cwd = data.get("cwd") or member_cwd(ctx, tab, m)
+    exact = bool(data.get("cwd"))
+    scope = explicit.scope_for(ctx, tab, m, cwd, cwd_exact=exact)
+    box: list = []
+
+    def work():
+        try:
+            verdict = safety.judge_tool("edit", {"file_path": what}, scope) if is_file else safety.judge(what, scope)
+            box.append(("ok", explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, cwd_exact=exact,
+                                                shell=not is_file)))
+        except BaseException as e:  # noqa: BLE001 - handed to the caller, which lets the call go and audits it
+            box.append(("error", e))
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(max(0.5, DEADLINE_S - (time.monotonic() - (started if started is not None else time.monotonic()))))
+    if not box:  # not judged in time (the user's words could not be read, git is slow): what is not known is held
+        why = f"제한 시간({DEADLINE_S:.0f}초) 안에 판정하지 못했습니다"
+        verdict = safety.Verdict(safety.HOLD, why, safety.MSG_HOLD.format(why=why), what[:200], "unknown")
+        return explicit.conclude(ctx, tab, m, verdict, what, cwd, scope, cwd_exact=exact, shell=not is_file)
+    kind, value = box[0]
+    if kind == "error":
+        raise value
+    return value
 
 
 def _bare(s) -> str:

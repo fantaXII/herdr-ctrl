@@ -74,6 +74,18 @@ def test_mixed_or_twice_is_refused(text):
     ("npm publish", True), ("git push --force origin main", False), ("git push origin :old", False),
     ("git push origin main && rm -rf build", False), ("git reset --hard HEAD~1", False), ("rm -rf build", False),
     ("git push origin main && mv a b", False), ("./deploy-everything.sh", False), ("git push $REMOTE", False),
+    ('yarn release-it minor --ci 2>&1 | tail -60; echo "EXIT=${PIPESTATUS[0]}"', True),
+    ("yarn release-it minor --ci 2>&1 | tail -60", True), ("git push origin main | head -5", True),
+    ("yarn release-it minor --ci | sh", False), ("yarn release-it minor --ci | xargs rm", False),
+    ("yarn release-it minor --ci | tail -60; rm -rf x", False), ("yarn release-it minor --ci | tail && git push -f", False),
+    ("yarn release-it minor --ci | tee out.txt", False), ("yarn release-it minor --ci | tail -f x", False),
+    ("yarn release-it minor --ci; echo $(rm -rf x)", False),
+    ('git branch --show-current && git log --oneline -1 && yarn release-it minor --ci 2>&1 | tail -80; echo "EXIT=${PIPESTATUS[0]}"', True),
+    ("git status && git diff --stat && git tag -l && git remote -v && git rev-parse HEAD && npm publish", True),
+    ("git config x y && yarn release-it minor --ci", False), ("git -c a=b log && yarn release-it minor --ci", False),
+    ("git branch -D x && yarn release-it minor --ci", False), ("git tag v1 && yarn release-it minor --ci", False),
+    ("git diff --output=x && yarn release-it minor --ci", False), ("git log > out.txt && yarn release-it minor --ci", False),
+    ("git --git-dir=/x log && yarn release-it minor --ci", False), ("git remote add o u && yarn release-it minor --ci", False),
 ])
 def test_what_one_answer_runs(off, command, safe):
     from herdr_ctl import explicit
@@ -128,7 +140,17 @@ def test_dangerous_item_needs_the_answer_twice(off, monkeypatch, inline):
     assert state(off, hid) == "done" and not Path(off.project.root, "junk").exists()
 
 
-@pytest.mark.parametrize("between", ["잠깐, 다른 얘기", "[hctrl] 다른 알림", "changed", "late"])
+@pytest.mark.parametrize("between", ["잠깐, 다른 얘기", "[hctrl] 다른 알림", "h0002 실행해줘", "진행중이야?"])
+def test_another_message_between_does_not_cancel_the_first_confirmation(off, monkeypatch, inline, between):
+    """Decision of 2027-01-02: what the user typed in between (or hctrl's own notice) no longer starts the two answers over."""
+    Path(off.project.root, "junk").mkdir()
+    hid = held(off, "rm -rf junk")
+    assert "한 번 더" in say(off, monkeypatch, f"{hid} 실행")["systemMessage"]
+    say(off, monkeypatch, between)
+    assert "시작했습니다" in say(off, monkeypatch, f"{hid} 실행")["systemMessage"] and len(inline) == 1
+
+
+@pytest.mark.parametrize("between", ["changed", "late"])
 def test_the_second_answer_does_not_count(off, monkeypatch, inline, between):
     hid = held(off, "rm -rf junk")
     say(off, monkeypatch, f"{hid} 실행")
@@ -136,11 +158,9 @@ def test_the_second_answer_does_not_count(off, monkeypatch, inline, between):
         item = hold.load(off.project, hid)
         item["command"] = "rm -rf other"
         hold._save(off.project, item)
-    elif between == "late":
+    else:
         real = time.time
         monkeypatch.setattr(relayhold.time, "time", lambda: real() + 601)
-    else:
-        say(off, monkeypatch, between)
     assert "한 번 더" in say(off, monkeypatch, f"{hid} 실행")["systemMessage"] and not inline
 
 
@@ -230,3 +250,53 @@ def test_a_prompt_without_a_newline_is_shown_but_a_split_value_is_not(tmp_path):
     assert code == 0 and seen[0][1] == "Password: " and seen[0][0] - start < 1.4
     text = "".join(t for _, t in seen)
     assert "superse" not in text + tail and "key=***" in text
+
+
+def test_the_model_is_told_what_really_happened(off, monkeypatch, inline):
+    note = lambda text: relayhold.take(off, "X", text)[1]  # noqa: E731
+    safe = held(off, "git push origin main")
+    dangerous = held(off, "rm -rf junk")
+    spare = held(off, "rm -rf spare")
+    recoverable_(monkeypatch)
+    started = note(f"{safe} 실행")
+    assert f"{safe}: 실행을 시작했습니다" in started and "아직 실행하지 않았습니다" not in started
+    recoverable_(monkeypatch, False)
+    waiting = note(f"{dangerous} 실행")
+    assert f"{dangerous}: 아직 실행하지 않았습니다" in waiting and f"`{dangerous} 실행`을 한 번 더" in waiting
+    assert "10분 안에" in waiting and "다른 글이 와도" in waiting and "확인창은 없습니다" in waiting and "시작했습니다" not in waiting
+    dropped = note(f"{spare} 버리기")
+    assert f"{spare}: 버렸습니다" in dropped and "실행을 시작" not in dropped
+    assert "처리하지 못했습니다" in note("h9999 실행")
+    mixed = note(f"{dangerous} 실행, {spare} 실행")
+    assert f"- {dangerous}: 실행을 시작했습니다" in mixed
+    assert "직접 실행하지 마세요" in started and "화면에 보여 줬습니다" not in started
+
+
+def test_the_second_confirmation_says_other_messages_do_not_matter(off, monkeypatch, inline):
+    hid = held(off, "rm -rf junk")
+    first = say(off, monkeypatch, f"{hid} 실행")["systemMessage"]
+    assert "처음부터" not in first and "10분 안에" in first
+
+
+@pytest.mark.parametrize("text,want", [
+    ("h0002 실행.", [("h0002", "실행")]), ("h0002 실행!", [("h0002", "실행")]), ("h0002 실행。", [("h0002", "실행")]),
+    ("h0002 실행~", [("h0002", "실행")]), ("  h0002 실행 . ", [("h0002", "실행")]),
+    ("h0002 실행. , h0001 버리기.", [("h0002", "실행"), ("h0001", "버리기")]),
+    ("h0002 실행.\nh0001 실행!", [("h0002", "실행"), ("h0001", "실행")]), ("보류.", "list"),
+])
+def test_trailing_marks_are_ignored(text, want):
+    assert relayhold.parse(text) == want and relay.is_answer(text)
+
+
+@pytest.mark.parametrize("text", ["h0002 실행해줘", "h0002 실행?", "h0002 실행 ㅇㅇ", "h0002 실행.그리고"])
+def test_other_trailing_text_is_not_an_answer(text):
+    assert relayhold.parse(text) is None and not relay.is_answer(text)
+
+
+def test_an_answer_with_a_period_keeps_the_first_confirmation(off, monkeypatch, inline):
+    hid = held(off, "rm -rf junk")
+    Path(off.project.root, "junk").mkdir()
+    say(off, monkeypatch, f"{hid} 실행")
+    say(off, monkeypatch, f"{hid} 실행.")
+    finish(off, inline)
+    assert state(off, hid) == "done"

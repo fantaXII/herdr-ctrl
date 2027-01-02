@@ -56,7 +56,8 @@ _TARGETS = {PUSH: rf"(?:{_LATIN.format('push')}|푸시|푸쉬)",
             DEPLOY: rf"(?:{_DEPLOY_MARK}|배포|릴리스|릴리즈|{_LATIN.format('deploy|publish|release')})"}
 
 _PARTICLE = r"(?:\s*(?:까지만|까지도|까지|도|를|을|은|는|만|좀))?"
-_FILLER = r"(?:\s*(?:같이|함께|바로|꼭|좀|다시|한\s*번|마저|먼저)(?=\s))*"
+_FILLER = (r"(?:\s*(?:같이|함께|바로|꼭|좀|다시|한\s*번|마저|먼저|쭉|쭈욱|계속|계속해서|끝까지|전부|모두|이어서|차례로|차근차근|알아서|"
+           r"자동으로)(?=\s))*")  # "release 까지 쭉 진행해줘": an adverb between the word and the verb
 _REMOTE = r"(?:\s+(?:to\s+)?(?:origin|upstream)(?![A-Za-z0-9_-])(?:\s+[A-Za-z0-9_./-]+)?)?"
 _VERB = (r"(?:(?:해\s?(?:줘요|줘|주세요|주라|주고|라|둬요|둬|두세요|놔)|하고|하자|하세요|할\s?것|바랍니다|바람|"
          r"해서\s?올려\s?(?:줘요|줘|주세요|둬|놔)|해야\s?(?:해요|해|돼요|돼|함|한다)|"
@@ -249,9 +250,41 @@ def not_sent(project: Project, agent: str, messages: list) -> list:
     return [(at, t) for at, t in messages if _hash(unwrap_pasted(t)) not in sent]
 
 
+def _grants_path(project: Project) -> Path:
+    return project.secure_dir / "human-grants.json"
+
+
+def grant(project: Project, tab: str, kind: str, now: float | None = None) -> None:
+    """The user let a held push (PUSH) or deployment (DEPLOY) run: for GRANT_S, that kind is allowed in `tab` without a
+    word of request (a deployment allows a push too). hctrl's own state: an agent cannot write it. Never raises."""
+    if kind not in (PUSH, DEPLOY):
+        return
+    try:
+        with _lock(project):
+            rows = read_json(_grants_path(project), {})
+            rows.setdefault(tab, {})[kind] = time.time() if now is None else now
+            write_json(_grants_path(project), rows)
+    except (OSError, AttributeError):
+        pass
+
+
+def granted(project: Project, tab: str, kind: str, now: float | None = None) -> bool:
+    """Did the user let `kind` ("push" | "deploy" | "deploy-push", as `allows` takes them) run in `tab` within GRANT_S?"""
+    now = time.time() if now is None else now
+    try:
+        row = (read_json(_grants_path(project), {}) or {}).get(tab) or {}
+        needed = {PUSH: (PUSH, DEPLOY), DEPLOY: (DEPLOY,), "deploy-push": (PUSH, DEPLOY)}.get(kind, ())
+        return any(0 <= now - float(row.get(k, -GRANT_S * 2)) <= GRANT_S for k in needed)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def remove_tab(project: Project, tab: str) -> None:
     with _lock(project):
         records_path(project, tab).unlink(missing_ok=True)
+        rows = read_json(_grants_path(project), {}) or {}
+        if rows.pop(tab, None) is not None:
+            write_json(_grants_path(project), rows)
 
 
 def rename_tab(project: Project, old: str, new: str, agents: dict) -> None:
@@ -259,6 +292,13 @@ def rename_tab(project: Project, old: str, new: str, agents: dict) -> None:
         rows = records(project, old)
         records_path(project, old).unlink(missing_ok=True)
         records_path(project, new).unlink(missing_ok=True)  # one left by a deleted tab of that name
+        grants = read_json(_grants_path(project), {}) or {}
+        moved = grants.pop(old, None)
+        grants.pop(new, None)
+        if moved is not None:
+            grants[new] = moved
+        if moved is not None or old != new:
+            write_json(_grants_path(project), grants)
         if rows:
             _write(project, new, [{**r, "target": agents.get(r["target"], r["target"])} for r in rows])
 
@@ -371,7 +411,10 @@ def latest(ctx, tab, member, unverified: list | None = None) -> str | None:
 
 
 class Explicit:
-    """``Scope.explicit``: reads the user's text only when a push or deploy command asks, once, within a time limit."""
+    """``Scope.explicit``: may this agent push / deploy without the hold list? Yes when its permission is `bypass`
+    (it is the user's choice to skip every check), when the user let one run in this tab within the last GRANT_S
+    (`grant`: a held push / deployment run with `h… 실행`), or when the user's latest request asks for it in so many
+    words (`latest`, read only then, once, within a time limit)."""
 
     def __init__(self, ctx, tab, member):
         self.ctx, self.tab, self.member = ctx, tab, member
@@ -394,9 +437,11 @@ class Explicit:
         return out[0] if out else set()
 
     def __call__(self, kind: str) -> bool:
-        if self._kinds is None:
-            self._kinds = self._read()
-        ok = allows(self._kinds, kind)
+        ok = self.member.permission == "bypass" or granted(self.ctx.project, self.tab.name, kind)
+        if not ok:
+            if self._kinds is None:
+                self._kinds = self._read()
+            ok = allows(self._kinds, kind)
         self.granted = self.granted or ok
         return ok
 
@@ -433,7 +478,7 @@ def conclude(ctx, tab, member, verdict: safety.Verdict, what: str, cwd: str, sco
         message = verdict.message
         if verdict.kind == safety.HOLD:
             rec = hold.record(ctx.project, ctx.h, tab=tab.name, agent=member.name, command=what, cwd=cwd,
-                              reason=verdict.reason, cwd_exact=cwd_exact)
+                              reason=verdict.reason, cwd_exact=cwd_exact, category=verdict.category)
             message = hold.refusal(message, rec)
             if getattr(scope.explicit, "unverified", None) and not scope.explicit.granted:
                 message += ("\n사용자 글 가운데 창에서 직접 친 것으로 확인되지 않은 글(긴 붙여넣기 등)은 허락의 근거가 아닙니다. "

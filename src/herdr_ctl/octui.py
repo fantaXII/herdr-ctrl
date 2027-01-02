@@ -223,8 +223,6 @@ def prompt(ctx, agent: str, payload: str, parent: int) -> dict:
     if stripped.startswith("[hctrl]"):  # hctrl's own line goes to the model: nothing is taken or shown for it
         relay.interrupted(ctx.project, tab.name)
         return {"eat": False}
-    if not fresh:
-        relayhold.forget(ctx.project, tab.name)  # a dangerous hold is shown again before it runs
     asked = False
     if re.match(r"\d", stripped):  # a number without an id
         reply = _last_reply(ctx, data.get("sid") or "") if fresh else None

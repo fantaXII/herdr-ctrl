@@ -18,7 +18,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .project import state_home
@@ -1233,6 +1233,9 @@ class _Judge:
     # ------------------------------------------------------------ deploy
     def deploy(self, c: Call, matched: str):
         argv = [c.name, *(w.value for w in c.args)]
+        if argv[:3] == ["gh", "release", "delete"]:  # takes a published release away: not a release, and not undone
+            self.hold("force-push", "원격 release 삭제", matched)
+            return
         release = _release_call(argv)
         if release:
             tool, _, options, _ = release
@@ -1319,7 +1322,7 @@ class _Judge:
             return "deploy", not _only_tells(options)
         for command in deploy_commands(self.scope.deploy):
             words = _deploy_words(command)
-            if [c.name, *args][:len(words)] != words:
+            if [c.name, *args][:len(words)] != words or words[:3] == ["gh", "release", "delete"]:
                 continue
             if c.head not in (c.name, command.split()[0]):  # a program of the same name somewhere else
                 return None
@@ -1395,14 +1398,66 @@ def judge(command: str, scope: Scope) -> Verdict:
     return verdict
 
 
+_TAIL_ARG_RE = re.compile(r"-?\d+|-n|-c")
+_ECHO_ARG_RE = re.compile(r"(?:[\w=:./ -]|\$\{PIPESTATUS\[\d+\]\}|\$\?)*")
+
+
+_GIT_LIST_OPTIONS = {"-a", "-r", "-v", "-vv", "--all", "--remotes", "--verbose", "--list", "-l", "--show-current"}
+_GIT_READS = {"status", "log", "show", "diff", "rev-parse", "describe"}
+_GIT_WRITES_RE = re.compile(r"--(?:output|ext-diff|textconv|exec|open-files-in-pager|git-dir|work-tree|upload-pack)\b|^-O")
+
+
+def _reads_git(args: list) -> bool:
+    """`git status|log|show|diff|rev-parse|describe`, `git branch` / `git tag` that only list, `git remote -v`: read-only.
+    A global option before the subcommand (`-c`, `--git-dir`) or an option that writes a file or runs a program is not."""
+    if not args or args[0].startswith("-"):
+        return False
+    sub, rest = args[0], args[1:]
+    if sub in _GIT_READS:
+        return not any(_GIT_WRITES_RE.match(a) for a in rest)
+    if sub in ("branch", "tag"):
+        return all(a in _GIT_LIST_OPTIONS for a in rest)
+    if sub == "remote":
+        return rest in ([], ["-v"], ["--verbose"])
+    return False
+
+
+def _only_shows(c: Call) -> bool:
+    """A call that only shows output and changes nothing: `tail -60`, `head -n 5`, `cat` (of the pipe), `echo "EXIT=$?"`,
+    and the read-only `git` lookups (`_reads_git`)."""
+    if c.wrapped or c.peeled or c.moved or c.shell or c.head != c.name:
+        return False
+    if c.name == "git":
+        return not c.redirects and not any(a.dynamic or a.glob for a in c.args) and _reads_git([a.value for a in c.args])
+    for op, target in c.redirects:
+        if not (op in (">&", "<&") and re.fullmatch(r"\d+|-", target.value)):
+            return False
+    args = [a.value for a in c.args]
+    if c.name in ("tail", "head"):
+        return all(_TAIL_ARG_RE.fullmatch(a) for a in args)
+    if c.name == "cat":
+        return not args
+    return c.name == "echo" and not any(a.glob for a in c.args) and all(_ECHO_ARG_RE.fullmatch(a) for a in args)
+
+
+def _without_output_only(parsed: Parsed) -> Parsed:
+    """`parsed` without the calls that only show output (`| tail -60`, `; echo "EXIT=${PIPESTATUS[0]}"`): a push /
+    deployment with those after it is still a plain one. Anything else is left in, and then decides."""
+    kept = [c for c in parsed.calls if not _only_shows(c)]
+    if len(kept) == len(parsed.calls):
+        return parsed
+    return replace(parsed, calls=kept, piped=any(c.from_pipe for c in kept))
+
+
 def recoverable(command: str, scope: Scope) -> bool:
     """True only when `command` is nothing but plain pushes / deployments (with `.env` loaded or not), none of them
-    forced or deleting: what the user may run with one answer. Anything else, or anything unreadable, is not."""
+    forced or deleting: what the user may run with one answer. Output-only additions (`2>&1`, `| tail -60`,
+    `; echo "EXIT=${PIPESTATUS[0]}"`, read-only `git branch --show-current`) do not change that. Anything else, or anything unreadable, is not."""
     j = _Judge(scope, command)
     try:
         parsed = parse(command)
         j.assigned = parsed.assigned
-        loads, ships, safe = j.env_loads(parsed)
+        loads, ships, safe = j.env_loads(_without_output_only(parsed))
         j.loading = {id(c) for c in loads}
         for c in parsed.calls:
             j.call(c)

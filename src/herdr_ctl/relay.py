@@ -380,10 +380,8 @@ NO_QUESTION = " 이 턴에서 사용자에게 번호로 고르는 질문을 하�
 
 
 def interrupted(project, tab: str) -> None:
-    """Something else went into the window: a bare `1번` and a dangerous hold's confirmation no longer count."""
-    from . import relayhold
+    """Something else went into the window: a bare `1번` no longer counts (a dangerous hold's confirmation still does)."""
     _disarm(project, tab)
-    relayhold.forget(project, tab)
 
 
 def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None,
@@ -393,8 +391,6 @@ def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None
     from . import relayhold
     t = (prompt or "").strip()
     if t.startswith("[hctrl]"):
-        if t != NOTICE:
-            relayhold.forget(project, tab)
         text = show(project, tab)
         if t != NOTICE:  # another notice: the model works on it and may ask the user something of its own
             _disarm(project, tab)
@@ -409,7 +405,6 @@ def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None
     items = parse(t)
     if items is None:
         _disarm(project, tab)
-        relayhold.forget(project, tab)  # something else came between: a dangerous item is shown again
         return None
     if isinstance(items, list) and items[0][0] is None:
         armed = bool(read_json(_shown_path(project, tab), []))
@@ -421,7 +416,6 @@ def take(project, tab: str, prompt: str, transcript: str | None = None, ctx=None
             why = _which(qs)
             return (f"[hctrl] 아무것도 전달하지 않았습니다. {why}",
                     f"사용자의 이 글은 기다리는 요청에 전달되지 않았습니다({why}). 당신이 물은 것에 대한 답이면 {PASS_ON}.")
-    relayhold.forget(project, tab)
     done = items if isinstance(items, str) else deliver(project, tab, items)
     if isinstance(done, str):
         listing = show(project, tab)

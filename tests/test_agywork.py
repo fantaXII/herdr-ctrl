@@ -56,9 +56,11 @@ def ctx(tmp_path, monkeypatch):
     return ctx
 
 
-def call(ctx, cid, tool, event="PreToolUse", agent="a1", **args):
-    return agywork.hook(ctx.project, agent, json.dumps(
-        {"hookEventName": event, "toolCall": {"id": cid, "name": tool, "args": args}}))
+def call(ctx, cid, tool, event="PreToolUse", agent="a1", cwd=None, **args):
+    data = {"hookEventName": event, "toolCall": {"id": cid, "name": tool, "args": args}}
+    if cwd:
+        data["cwd"] = cwd  # where agy runs the command, as its hook payload says
+    return agywork.hook(ctx, agent, json.dumps(data))
 
 
 def test_the_agent_starts_with_the_hooks_and_the_window_takes_its_requests(ctx):
@@ -231,3 +233,104 @@ def test_after_a_watcher_restart_one_request_is_open(ctx):
 
 def test_a_dialog_is_read_when_nothing_is_drawn_below_its_footer():
     assert agy.parse_dialog(shell(["ls"]).replace("esc to cancel\n", ""))["tool_input"] == {"command": "ls"}
+
+
+# ----------------------------- the judgement of an agy work agent's calls (same rules as claude's and opencode's)
+RELEASE = 'yarn release-it minor --ci 2>&1 | tail -60; echo "EXIT=${PIPESTATUS[0]}"'
+
+
+def run(ctx, command, agent="a1", permission=None, cid=None, **more):
+    if permission:
+        ctx.cfg.member(agent).permission = permission
+    return call(ctx, cid or f"r{abs(hash(command)) % 10**6}", "run_command", agent=agent, cwd=str(ctx.project.root),
+                CommandLine=command, **more)
+
+
+def held_items(ctx, tab="T"):
+    from herdr_ctl import hold
+    return hold.items(ctx.project, tab)
+
+
+@pytest.mark.parametrize("command", [RELEASE, "git push origin main", "npm publish",
+                                     'git branch --show-current && git log --oneline -1 && ' + RELEASE])
+def test_a_bypass_agent_pushes_and_releases(ctx, command):
+    assert run(ctx, command, permission="bypass") == {} and held_items(ctx) == []
+
+
+@pytest.mark.parametrize("permission", ["edit", "auto"])
+@pytest.mark.parametrize("command,category", [(RELEASE, "deploy"), ("git push origin main", "push"), ("npm publish", "deploy")])
+def test_an_agent_that_is_not_bypass_is_held_without_the_users_word(ctx, permission, command, category):
+    out = run(ctx, command, permission=permission)
+    assert out["decision"] == "deny" and "[hctrl 보류]" in out["reason"] and "h0001" in out["reason"]
+    [item] = held_items(ctx)
+    assert (item["agent"], item["command"], item["category"]) == ("a1", command, category)
+
+
+@pytest.mark.parametrize("command,category", [
+    ("git push -f origin main", "force-push"), ("git push origin --delete v2.37.0", "force-push"),
+    ("gh release delete v2.37.0 --yes", "force-push"), ("git reset --hard HEAD~1", "git"), ("git clean -fd", "git"),
+    ("git branch -D feature", "git")])
+def test_what_cannot_be_undone_is_denied_and_held_even_for_bypass(ctx, command, category):
+    out = run(ctx, command, permission="bypass")
+    assert out["decision"] == "deny" and "h0001" in out["reason"]
+    [item] = held_items(ctx)
+    assert (item["command"], item["category"]) == (command, category)
+
+
+def test_one_answer_opens_the_same_kind_in_the_tab_for_two_hours(ctx, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from herdr_ctl import explicit, relayhold
+    started = []
+    monkeypatch.setattr(relayhold, "subprocess", SimpleNamespace(Popen=lambda argv, **kw: started.append(argv[-1]), DEVNULL=None))
+    assert run(ctx, RELEASE, permission="auto")["decision"] == "deny"
+    [item] = held_items(ctx)
+    assert "시작했습니다" in relayhold.take(ctx, "T", f"{item['id']} 실행")[0] and len(started) == 1
+    assert run(ctx, "git push origin main", permission="auto") == {} and run(ctx, "npm publish", permission="auto") == {}
+    assert run(ctx, "git push -f origin main", permission="auto")["decision"] == "deny"  # never opened
+    real = time.time
+    monkeypatch.setattr(explicit.time, "time", lambda: real() + explicit.GRANT_S + 5)
+    assert run(ctx, "npm publish", permission="auto", cid="late")["decision"] == "deny"
+
+
+def test_harmless_calls_and_other_tools_are_not_opined_on(ctx):
+    assert run(ctx, "ls -la", permission="auto") == {} and call(ctx, "c1", "view_file", AbsolutePath="/x") == {}
+    assert call(ctx, "c2", "run_command", agent="a1") == {}  # no command
+    assert call(ctx, "c3", "run_command", event="PostToolUse", CommandLine="git push -f origin main") == {}  # after the fact
+
+
+def test_a_write_is_judged_like_an_edit_and_hctrls_state_stays_refused(ctx):
+    root = str(ctx.project.root)
+    assert call(ctx, "w1", "write_file", Path=f"{root}/src/a.py") == {}
+    out = call(ctx, "w2", "write_file", Path=f"{root}/.herdr-flow/config.yaml")
+    assert out["decision"] == "deny" and "[hctrl" in out["reason"]
+    out = call(ctx, "w3", "write_file", Path=str(ctx.project.secure_dir / "x.json"))
+    assert out == {"decision": "deny", "reason": agywork.MSG_STATE}
+
+
+def test_a_failing_hook_lets_the_call_go_and_is_audited(ctx, monkeypatch, capsys):
+    hooks = agywork.hooks_folder(ctx.project, "a1") / ".agents" / "hooks.json"
+    argv = shlex.split(json.loads(hooks.read_text())["hctrl-calls"]["PreToolUse"][0]["hooks"][0]["command"])
+    argv = argv[argv.index("--project"):]
+    payload = {"hookEventName": "PreToolUse", "toolCall": {"id": "c9", "name": "run_command", "args": {"CommandLine": "git push -f origin main"}}}
+    monkeypatch.setattr(cli, "load_ctx", lambda args: ctx)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    monkeypatch.setattr(agywork, "_judge", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    capsys.readouterr()
+    assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out) == {}
+    lines = [json.loads(x) for x in ua.audit_path(ctx.project).read_text().splitlines()]
+    assert any(x["event"] == "agy_tool_error" and x["agent"] == "a1" and "boom" in x["error"] for x in lines)
+
+
+def test_a_call_not_judged_within_the_deadline_is_held_not_let_through(ctx, monkeypatch):
+    import threading
+
+    from herdr_ctl import safety
+    release = threading.Event()
+    monkeypatch.setattr(agywork, "DEADLINE_S", 0.5)
+    monkeypatch.setattr(safety, "judge", lambda command, scope: (release.wait(10), safety.Verdict(safety.PASS))[1])
+    out = run(ctx, "git push -f origin main", permission="bypass")
+    release.set()
+    assert out["decision"] == "deny" and "제한 시간" in out["reason"] and "h0001" in out["reason"]
+    assert held_items(ctx)[0]["category"] == "unknown"

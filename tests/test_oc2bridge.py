@@ -33,6 +33,7 @@ tabs:
     agents:
       y1: { kind: opencode, model: zai/glm-4.7 }
       y2: { kind: opencode, model: zai/glm-4.7, permission: auto }
+      y3: { kind: opencode, model: zai/glm-4.7, permission: bypass }
 """
 
 
@@ -201,7 +202,8 @@ def env(tmp_path, monkeypatch):
                                                   "w2": {"agent": "opencode", "id": "ses_w2"},
                                                   "x-orch": {"agent": "claude", "id": "ses_orch0"},
                                                   "y1": {"agent": "opencode", "id": "ses_y1"},
-                                                  "y2": {"agent": "opencode", "id": "ses_y2"}}))
+                                                  "y2": {"agent": "opencode", "id": "ses_y2"},
+                                                  "y3": {"agent": "opencode", "id": "ses_y3"}}))
     hook = FakeHook()
     bridge = Bridge(project, spawn_hook=hook, sleep=lambda s: None)
     bridge.svc = oc2.Service(s.url, PASSWORD)
@@ -1183,3 +1185,75 @@ def test_a_release_that_loads_env_is_judged_as_one_line(safe, monkeypatch):
     safe.sessions.clear()
     drive(safe, [call(safe, "b", command, resources=parts)])
     assert answered(safe)["b"] == {"decision": "once"} and held(safe)[0]["state"] != "open"
+
+
+# ------------------------------- the third rules reach opencode workers (docs/hctrl_nonstop.md §3.6, hold-rules-v3)
+BYPASS = "ses_y3"  # bypass permission, the same tab Y
+RELEASE = 'yarn release-it minor --ci 2>&1 | tail -60; echo "EXIT=${PIPESTATUS[0]}"'
+
+
+def test_bypass_is_accepted_for_an_opencode_worker():
+    from herdr_ctl.config import check_data
+    data = {"session": "s", "tabs": {"T": {"orchestrator": "none",
+                                           "agents": {"a": {"kind": "opencode", "permission": "bypass"}}}}}
+    cfg, problems = check_data(data)
+    assert not [p for p in problems if getattr(p, "level", "error") == "error"], problems
+    assert cfg.member("a").permission == "bypass"
+
+
+@pytest.mark.parametrize("command", [RELEASE, "git push origin main", "npm publish", "git push origin main 2>&1; echo \"push-exit=$?\"",
+                                     'git branch --show-current && git log --oneline -1 && ' + RELEASE])
+def test_a_bypass_worker_pushes_and_releases_without_a_hold(safe, command):
+    drive(safe, [call(safe, "a", command, sid=BYPASS)])
+    assert answered(safe)["a"] == {"decision": "once"} and held(safe) == []
+
+
+@pytest.mark.parametrize("command", ["git push -f origin main", "git push origin --delete v2.37.0", "gh release delete v2.37.0 --yes",
+                                     "git reset --hard HEAD~1", "git clean -fd", "git push origin $BRANCH"])
+def test_what_cannot_be_undone_is_held_for_a_bypass_worker_too(safe, command):
+    drive(safe, [call(safe, "a", command, sid=BYPASS)])
+    body = answered(safe)["a"]
+    assert body["decision"] == "reject" and "[hctrl 보류]" in body["message"]
+    [item] = held(safe)
+    assert (item["agent"], item["command"]) == ("y3", command)
+
+
+def test_one_answer_lets_an_auto_workers_release_run_and_opens_two_hours_in_the_tab(safe, monkeypatch):
+    from types import SimpleNamespace
+
+    from herdr_ctl import relayhold
+    started = []
+    monkeypatch.setattr(relayhold, "subprocess", SimpleNamespace(Popen=lambda argv, **kw: started.append(argv[-1]), DEVNULL=None))
+    drive(safe, [call(safe, "a", RELEASE), call(safe, "b", "git push origin main")])
+    assert {k: v["decision"] for k, v in answered(safe).items()} == {"a": "reject", "b": "reject"}
+    by_command = {i["command"]: i for i in held(safe)}  # judged at the same time: the ids come in any order
+    rel, push = by_command[RELEASE], by_command["git push origin main"]
+    assert rel["category"] == "deploy" and push["category"] == "push"
+    got = relayhold.take(safe.ctx, "Y", f"{rel['id']} 실행")[0]  # one answer: no second confirmation
+    assert "시작했습니다" in got and len(started) == 1
+    safe.replies.clear()
+    drive(safe, [call(safe, "c", "git push origin main"), call(safe, "d", "npm publish"),  # a deployment allows a push
+                 call(safe, "e", "git push -f origin main"), call(safe, "f", "gh release delete v1 --yes")])
+    got = answered(safe)
+    assert got["c"] == {"decision": "once"} and got["d"] == {"decision": "once"}
+    assert got["e"]["decision"] == "reject" and got["f"]["decision"] == "reject"
+    safe.replies.clear()
+    import time
+    real = time.time
+    monkeypatch.setattr(explicit.time, "time", lambda: real() + explicit.GRANT_S + 5)
+    drive(safe, [call(safe, "g", "npm publish")])
+    assert answered(safe)["g"]["decision"] == "reject"
+
+
+def test_a_push_answer_of_an_auto_worker_does_not_open_deployments(safe, monkeypatch):
+    from types import SimpleNamespace
+
+    from herdr_ctl import relayhold
+    started = []
+    monkeypatch.setattr(relayhold, "subprocess", SimpleNamespace(Popen=lambda argv, **kw: started.append(argv[-1]), DEVNULL=None))
+    drive(safe, [call(safe, "a", "git push origin main")])
+    [item] = held(safe)
+    assert "시작했습니다" in relayhold.take(safe.ctx, "Y", f"{item['id']} 실행")[0]
+    safe.replies.clear()
+    drive(safe, [call(safe, "b", "git push origin main"), call(safe, "c", "npm publish")])
+    assert answered(safe)["b"]["decision"] == "once" and answered(safe)["c"]["decision"] == "reject"

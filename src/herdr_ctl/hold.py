@@ -142,7 +142,7 @@ def brief(command: str) -> str:
 
 
 def record(project: Project, h, *, tab: str, agent: str, command: str, cwd: str, reason: str,
-           tool_name: str = "Bash", cwd_exact: bool = True) -> Recorded:
+           tool_name: str = "Bash", cwd_exact: bool = True, category: str = "") -> Recorded:
     """Put a refused command on the hold list; a repeat of an unresolved one only raises its count. `h` (herdr, may be
     None) tells the user once, on the first time."""
     try:
@@ -158,7 +158,7 @@ def record(project: Project, h, *, tab: str, agent: str, command: str, cwd: str,
                     return Recorded(item["id"])
             item = {"id": _next_id(project), "tab": tab, "agent": agent, "run_id": run_id, "tool_name": tool_name,
                     "command": command, "cwd": cwd, "cwd_exact": cwd_exact, "branch": branch, "git_head": head,
-                    "reason": reason, "state": OPEN, "created": now, "updated": now, "finished": None, "count": 1,
+                    "reason": reason, "category": category, "state": OPEN, "created": now, "updated": now, "finished": None, "count": 1,
                     "exit_code": None, "summary": None, "runner": None}
             _save(project, item)
     except Exception as e:  # noqa: BLE001 - the refusal must stand, whatever went wrong here

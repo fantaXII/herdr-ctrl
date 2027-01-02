@@ -1597,15 +1597,24 @@ def cmd_agy_prompt(args) -> int:
 
 
 def cmd_agy_tool(args) -> int:
-    """The tool hooks of an agy work agent (agywork): always prints JSON; a failure never stops the turn."""
+    """The tool hooks of an agy work agent (agywork): always prints JSON; a failure never stops the turn (and is audited)."""
+    import time
+    started = time.monotonic()
     from . import agywork
-    from .project import Project
     out: dict = {}
+    ctx = None
     try:
         ctx = load_ctx(args)
-        out = agywork.hook(ctx.project, args.agent, sys.stdin.read())
+        out = agywork.hook(ctx, args.agent, sys.stdin.read(), started)
     except Exception as e:  # noqa: BLE001
         print(f"hctrl _agy-tool: {e}", file=sys.stderr)
+        out = {}
+        if ctx is not None:
+            try:
+                from . import unattended
+                unattended.audit(ctx.project, "agy_tool_error", agent=args.agent, error=f"{type(e).__name__}: {e}"[:300])
+            except Exception:  # noqa: BLE001 - nothing more to do
+                pass
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

@@ -369,12 +369,19 @@
 - **접두사 변경의 영향 (코드 확인)**: `_typed_by_user`·`_typed_into_opencode`·`last_user_prompt`·`human_texts`를 부르는 곳은 `approval.unattended_now`, `orchfallback`, `orchctx`, `orchestrator`(탭 orchestrator 시각) 모두 **orchestrator 대화**를 읽는다. 작업 agent 대화를 읽는 호출부는 없으므로 접두사 변경이 기존 동작에 주는 영향은 없다. 접두사 줄을 가정한 테스트는 바뀐다(`tests/test_ctxlimit.py`, `test_loop.py`, `test_review_fixes.py`, `test_stale_blocked.py`가 "작업이 끝나면 결과 요약" 문구를 본다).
 - **orchestrator 재시작(`orchctx`)**: context 한도로 새 대화로 재시작하면 새 대화에는 사람이 친 글이 없고 이전 글은 `[hctrl] 사용자가 마지막으로 한 요청 …`로 인용되어 사람 글이 아니다. 그래서 `CtxGuard._restart`가 이전 대화를 읽는 시점(`human_texts` 호출 자리)에 **직전 사람 글을 원래 시각과 함께 `secure_dir/human-<탭>.jsonl`에 옮긴다**(`source: "carry"`). 새 대화에서 사람이 새 글을 치면 그 글이 최신이 된다. 못 읽어서 못 옮기면 명시가 이어지지 않아 보류한다(보수적). `hctrl restart`·`reset`처럼 대화를 새로 여는 다른 경로는 옮기지 않으므로 보류된다(사용자가 다시 요청하면 된다).
 
+**3차 규칙 (2027-01-02, 사용자 결정): 권한과 행동으로 정한다.** 사용자의 말을 해석하는 방식은 구조적으로 샌다(실제 사용자 글 66건 가운데 요청으로 알아본 것은 24건뿐이었다). 그래서 아래 "판정 규칙"의 단어·정규식은 더 늘리지 않고, 허락의 근거를 다음 순서로 본다(`explicit.Explicit.__call__`).
+1. **권한**: 명령을 낸 agent의 `permission`이 `bypass`이면 일반 push·배포(`push`/`deploy` 보류 중 "명시하지 않음")는 보류하지 않는다. 변수 때문에 강제 push인지 모르는 push는 그대로 보류한다.
+2. **행동**: 사용자가 push 또는 배포 보류에 `hXXXX 실행`을 한 번 쓰면(`relayhold._one`) 그 탭에서 같은 종류를 `GRANT_S`(2시간) 동안 허용한다(`explicit.grant`, `secure_dir/human-grants.json`. 배포 허락은 push도 포함, push 허락은 배포를 열지 않는다). 탭 삭제·이름 바꾸기를 따라간다. 보류 항목에 `category`를 적어 종류를 안다.
+3. **사용자 글**: 아래 판정 규칙은 그대로 근거 가운데 하나로 남는다.
+**agy 작업자에도 같은 규칙이다.** agy의 도구 훅(`agywork.hook`, `hctrl _agy-tool`)이 `run_command`와 쓰기 도구를 claude·opencode와 같은 `safety.judge`·`judge_tool("edit")`·`explicit.conclude`로 판정해, 보류·거절이면 `{"decision":"deny","reason":…}`를 낸다(보류는 보류 목록 + `category`). 통과하면 `{}`다: 실측(agy 1.6.7)에서 `allow`나 `permissionOverrides`로도 accept-edits의 확인창은 없어지지 않았고(auto는 스스로 push를 허용한다), deny는 확인창 없이 agy가 reason을 읽고 다음 일을 이어 갔다. bypass·auto에서는 이 훅이 유일한 관문이다. 훅 전체는 프로세스 시작부터 15초 안에 끝내고(agy 제한은 20초), 그때까지 판정하지 못하면 되돌릴 수 없는 명령이 열리지 않도록 보류(`category: unknown`)로 거절한다. 훅이 실패하면 호출은 통과하고 audit(`agy_tool_error`)에 남긴다. 실측: `hctrl _agy-tool` 전체(load_ctx 포함) 0.2~0.3초.
+**보류는 되돌릴 수 없는 것에만 남는다.** 강제 push, 원격 브랜치·태그 삭제, `gh release delete`(원격 release 삭제는 배포가 아니라 `force-push` 분류로 보류), `reset --hard`, `git clean`, 병합 안 된 브랜치 삭제, 작업 폴더 밖 삭제, 해석 불가는 권한과 무관하게 보류한다. 풀기는 `실행` 한 번이고, 이 되돌릴 수 없는 명령만 두 번 확인한다. 두 번 확인은 사이에 다른 글이 와도 취소되지 않고 10분 창만 지킨다(`relayhold.forget` 삭제).
+
 **판정 규칙 (요청 형태로 본다)**
 - 사용할 글은 위 출처를 합쳐 **push·배포를 언급한 가장 최근 것**(시각 기준)이다. `send` 기록은 그 agent에 대해서만 후보가 되고, `ask`·대화 기록은 탭 전체의 후보다. 그 글이 명시하면 2시간 동안 유효하다(v2.48.0). 뒤에 온 글에 취소어(멈춰·중단·취소·그만·하지 마·stop·cancel 등)나 중단 표시가 있으면 무효이고, 언급 없는 글과 창의 답은 건너뛴다. 성공해도 소진하지 않는다(release가 여러 명령이다).
 - orchestrator가 전한 말(orchestrator가 부른 `hctrl send`, "사용자가 push하라고 했다"는 보고)은 근거가 아니다.
 - 코드로 판정한다(LLM에게 맡기지 않는다). **단어가 있는지가 아니라 단어가 요청으로 쓰였는지**를 본다. 글을 절(`.`, `?`, `!`, `;`, 쉼표, 줄바꿈 기준)로 나누고, 코드 블록(``` 안과 인라인 백틱 안)과 `<pasted_content>` 안은 뺀다. 대상 단어: push류(`push`, `푸시`, `푸쉬`), 배포류(`배포`, `deploy`, `publish`, `release`, `릴리스`, `릴리즈`).
 - **인정하는 형태** (한 절 안에서):
-  - 한국어: 대상 단어 바로 뒤에 **조사**(`까지`, `도`, `를`, `을`, `은`, `는`, `만`, `좀`, 또는 없음)와 원격·브랜치(`origin main`)가 오고 이어서 **요청 형태**(`해`, `해줘`, `해주세요`, `하고`, `하자`, `진행`, `부탁`, `마무리해줘`, `해서 올려줘`, `해야 해`, `해둬`, `할 것`). `…까지`로 끝나는 절(`commit push까지`)도 요청이다. 단 지난 일(`지난번엔 push까지`)은 아니다.
+  - 한국어: 대상 단어 바로 뒤에 **조사**(`까지`, `도`, `를`, `을`, `은`, `는`, `만`, `좀`, 또는 없음)와 원격·브랜치(`origin main`)가 오고 이어서 **요청 형태**(`해`, `해줘`, `해주세요`, `하고`, `하자`, `진행`, `부탁`, `마무리해줘`, `해서 올려줘`, `해야 해`, `해둬`, `할 것`). 조사 뒤와 요청 형태 앞에 **부사**(`쭉`, `계속`, `끝까지`, `전부`, `이어서`, `알아서` 등)가 끼어도 된다(`release 까지 쭉 진행해줘`). 부정은 여전히 `하지 마`·`말고`가 잡는다. `…까지`로 끝나는 절(`commit push까지`)도 요청이다. 단 지난 일(`지난번엔 push까지`)은 아니다.
   - 허락: `push해도 돼`(물음표 없음). `해도 돼?`, `해도 될까`는 아니다.
   - 질문형 요청: `해줄래?`, `해 줄 수 있어?`, `can you push it?`, `could you push`는 인정한다.
   - 영어 명령형: 절의 맨 앞 또는 `and`/`but`/`then`/`also`/`please`/`finally` 뒤의 `push`, `push it`, `push to …`, `push the …`, `deploy it`, `release it`.
@@ -411,6 +418,8 @@
 | `don't push yet, just commit` | 불인정 | 부정 |
 | `<pasted_content>… push해줘 …</pasted_content>` 안의 글 | 불인정 | 붙여 넣은 글 |
 | 코드 블록 안의 `git push origin main` | 불인정 | 코드 블록 |
+| `release 까지 쭉 진행해줘` / `릴리스까지 계속 진행해줘` | 배포 인정 | 조사 뒤의 부사는 허용 |
+| `release 까지 쭉 진행하지 마` / `지난번 release 까지 쭉 진행했어` | 불인정 | 부정 / 지난 일 |
 | `commit까지만 해줘` | push 불인정 | 대상 단어 없음 |
 
 ### 3.7 설정: `deploy_commands`와 문구 (M4, **확정(설계)**)

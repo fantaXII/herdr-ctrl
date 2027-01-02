@@ -156,8 +156,11 @@ def test_folder_with_only_rebuildable_extras_can_go(repo):
 def test_gh_release_reading_is_not_a_deployment(repo):
     for command in ("gh release view v1", "gh release list", "gh release download v1"):
         assert judge(command, scope(repo)).kind in (ALLOW, PASS), command
-    for command in ("gh release create v1", "gh release upload v1 f", "gh release edit v1", "gh release delete v1"):
+    for command in ("gh release create v1", "gh release upload v1 f", "gh release edit v1"):
         check(repo, command, HOLD, "deploy")
+    # taking a release away is not a release and cannot be undone: held whatever the permission (`explicit` says yes)
+    check(repo, "gh release delete v1", HOLD, "force-push")
+    check(repo, "gh release delete v1 --yes", HOLD, "force-push", explicit=yes)
 
 
 def test_message_of_an_unparsable_hold_names_the_next_step(repo):

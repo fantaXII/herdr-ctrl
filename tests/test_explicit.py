@@ -82,7 +82,14 @@ MORE = [
 ]
 
 
-@pytest.mark.parametrize("text,asked", TABLE + MORE)
+ADVERB = [
+    ("release 까지 쭉 진행해줘", DEPLOY), ("릴리스까지 계속 진행해줘", DEPLOY), ("release까지 끝까지 해줘", DEPLOY),
+    ("OK 그렇게 진행해줘. 구현 test, release 까지 쭉 진행해줘.", DEPLOY),
+    ("release 까지 쭉 진행하지 마", NONE), ("release는 아직 진행하지 말고", NONE), ("지난번 release 까지 쭉 진행했어", NONE),
+]
+
+
+@pytest.mark.parametrize("text,asked", TABLE + MORE + ADVERB)
 def test_requested(text, asked):
     assert explicit.requested(text) - {"no-deploy"} == asked
 

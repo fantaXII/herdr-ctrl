@@ -25,17 +25,18 @@ LIST = "list"
 RUN, DROP = "실행", "버리기"
 _CMD_RE = re.compile(rf"(?P<id>h\d{{4,}})[ \t]*(?P<verb>{RUN}|{DROP})")
 _SPLIT_RE = re.compile(r"\s*[,\n]\s*(?=[hq]\d{4,})")
+_TRAIL_RE = re.compile(r"[.!。~\s]+$")  # "h0002 실행." is the same answer; any other trailing letter is not
 _TICKET_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def parse(text: str):
     """None = not about the holds, LIST, a str = why it is refused, else [(hold id, RUN | DROP)]."""
-    t = (text or "").strip()
+    t = _TRAIL_RE.sub("", (text or "").strip())
     if t.startswith(("[hctrl]", "<")):
         return None
     if t == "보류":
         return LIST
-    parts = _SPLIT_RE.split(t)
+    parts = [_TRAIL_RE.sub("", p) for p in _SPLIT_RE.split(t)]
     found = [_CMD_RE.fullmatch(p) for p in parts]
     if all(found):
         out = [(m["id"], m["verb"]) for m in found]
@@ -63,12 +64,6 @@ def _change(project, tab: str, change):
         if json.dumps(state, sort_keys=True) != before:
             write_json(path, state)
     return out
-
-
-def forget(project, tab: str) -> None:
-    """Something else reached the window: a dangerous item's second `실행` no longer counts."""
-    if (read_json(_path(project, tab)) or {}).get("confirm"):
-        _change(project, tab, lambda s: s.update(confirm={}))
 
 
 def _open(project, tab: str) -> list[dict]:
@@ -178,22 +173,25 @@ def _spawn(ctx, what: dict) -> None:
         raise
 
 
-def _one(ctx, tab: str, hid: str, verb: str) -> str:
-    """One `h… 실행|버리기`; returns what to show."""
+STARTED, WAITING, DROPPED, FAILED = "started", "waiting", "dropped", "failed"
+
+
+def _one(ctx, tab: str, hid: str, verb: str) -> tuple[str, str]:
+    """One `h… 실행|버리기`; returns (what to show, what came of it: STARTED, WAITING for a second `실행`, DROPPED, FAILED)."""
     project = ctx.project
     try:
         item = hold.load(project, hid)
         if item["tab"] != tab:
-            return f"{hid}: 다른 탭의 보류라 전달하지 않았습니다"
+            return f"{hid}: 다른 탭의 보류라 전달하지 않았습니다", FAILED
         if verb == DROP:
             hold.drop(project, hid)
             _change(project, tab, lambda s: s["confirm"].pop(hid, None))
-            return f"{hid}: 버렸습니다"
+            return f"{hid}: 버렸습니다", DROPPED
         hold._runnable(item)
     except hold.HoldError as e:
-        return str(e)
+        return str(e), FAILED
     if not Path(item["cwd"]).is_dir():
-        return f"{hid}: 폴더가 없어 실행하지 않았습니다"
+        return f"{hid}: 폴더가 없어 실행하지 않았습니다", FAILED
     warn = hold.warnings(item)
     digest = _digest(item, warn)
     if _dangerous(ctx, item, warn):
@@ -204,10 +202,17 @@ def _one(ctx, tab: str, hid: str, verb: str) -> str:
             s["confirm"][hid] = {"digest": digest, "at": time.time()}
             return False
         if not _change(project, tab, confirmed):
-            ask = f"이 내용을 실행하려면 {int(CONFIRM_S // 60)}분 안에 `{hid} {RUN}`을 한 번 더 쓰세요"
+            ask = (f"이 내용을 실행하려면 {int(CONFIRM_S // 60)}분 안에 `{hid} {RUN}`을 한 번 더 쓰세요")
             return "\n".join([f"⚠ {hid}은 되돌릴 수 없거나 판정할 수 없는 명령이라 아직 실행하지 않았습니다.",
-                              *hold.show_lines(item), *(f"⚠ {w}" for w in warn), ask])
-    return _start(ctx, tab, item, digest)
+                              *hold.show_lines(item), *(f"⚠ {w}" for w in warn), ask]), WAITING
+    text = _start(ctx, tab, item, digest)
+    if "시작했습니다" not in text:
+        return text, FAILED
+    from . import explicit
+    kind = {"push": explicit.PUSH, "deploy": explicit.DEPLOY}.get(item.get("category"))
+    if kind:  # the user let a push / deployment run: the same kind may run in this tab for a while without a word of request
+        explicit.grant(project, tab, kind)
+    return text, STARTED
 
 
 def take(ctx, tab: str, prompt: str) -> tuple[str, str] | None:
@@ -216,15 +221,31 @@ def take(ctx, tab: str, prompt: str) -> tuple[str, str] | None:
     items = parse(prompt)
     if items is None:
         return None
+    outcomes: list[tuple[str, str]] = []
     if items == LIST:
         shown = listing(ctx.project, tab, asked=True)
     elif isinstance(items, str):
         shown = [f"아무것도 처리하지 않았습니다. {items}"]
     else:
-        shown = [_one(ctx, tab, hid, verb) for hid, verb in items]
-    return ("[hctrl] " + "\n".join(shown).removeprefix("[hctrl] "),
-            ("이 글은 보류 목록에 대한 것이고 hctrl이 처리해 화면에 보여 줬습니다. `hctrl hold`나 그 명령을 직접 실행하지 마세요. "
-             "이 턴에서 사용자에게 번호로 고르는 질문을 하지 마세요."))
+        outcomes = [(hid, _one(ctx, tab, hid, verb)) for hid, verb in items]
+        shown = [text for _, (text, _) in outcomes]
+    return ("[hctrl] " + "\n".join(shown).removeprefix("[hctrl] "), _for_model([(hid, kind) for hid, (_, kind) in outcomes]))
+
+
+_MODEL_NOTE = ("이 글은 보류 목록에 대한 것이고 hctrl이 처리했습니다. `hctrl hold`나 그 명령을 직접 실행하지 마세요. "
+               "이 턴에서 사용자에게 번호로 고르는 질문을 하지 마세요. 확인창은 없습니다. 결과는 사용자 화면에 이미 보였으니 "
+               "아래 사실과 다르게 말하지 마세요.")
+
+
+def _for_model(outcomes: list[tuple[str, str]]) -> str:
+    """What the model is told, per item what actually came of it: a wrong "hctrl is running it" makes the user wait."""
+    said = {STARTED: "실행을 시작했습니다(끝나면 hctrl이 사용자 창에 결과를 보여 줍니다)",
+            WAITING: "아직 실행하지 않았습니다. 되돌릴 수 없거나 판정할 수 없는 명령이라, 사용자가 10분 안에 "
+                     "같은 `{hid} 실행`을 한 번 더 써야 실행됩니다(그 사이에 다른 글이 와도 됩니다). 사용자에게 그대로 전하세요",
+            DROPPED: "버렸습니다(실행하지 않습니다)",
+            FAILED: "처리하지 못했습니다(실행 안 됨). 이유는 사용자 화면에 보입니다"}
+    lines = [f"- {hid}: {said[kind].format(hid=hid)}" for hid, kind in outcomes]
+    return _MODEL_NOTE + ("\n" + "\n".join(lines) if lines else "")
 
 
 # ------------------------------------------------------------------ the run
